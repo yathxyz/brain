@@ -167,7 +167,7 @@ cluster-wide, and each item below needs handling.
    must not collide.
 7. **No new network exposure.** The brain service runs on ex44 and connects
    over the Unix socket with peer auth. Clients reach the service on ex44's
-   WireGuard address (`10.100.0.2:7676`), never PostgreSQL.
+   private network address, never PostgreSQL.
 
 ## The v1 service
 

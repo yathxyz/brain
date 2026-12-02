@@ -2,7 +2,7 @@
 and agents). Run `brain guide` for how and when to use it.
 
 Configuration (environment):
-  BRAIN_URL               the service, e.g. http://ex44.wg:7676
+  BRAIN_URL               the service, e.g. http://brain.example:7676
   BRAIN_TOKEN_FILE        the token used by default (agent trust on nova)
   BRAIN_OWNER_TOKEN_FILE  the token used with --owner
   BRAIN_SESSION           this session's id; otherwise taken from
