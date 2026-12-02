@@ -1,0 +1,147 @@
+"""A throwaway PostgreSQL cluster and a brain service on a free port, for
+tests that need the real database: row-level security, triggers and the
+change feed only exist there.
+
+Needs initdb and pg_ctl on PATH, with pgvector (brain/flake.nix's dev shell,
+or the check in brain/nix/tests.nix).
+"""
+
+import base64
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC))
+
+import brain_server  # noqa: E402
+
+# The tags that hide a record here, as a deployment would configure them.
+# Every other tag in the tests is free: brain's code names none.
+HIDING = {"prv": "the owner and the agents", "own": "the owner", "roam": "the owner and the note reader"}
+TOKENS = {
+    "owner": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv", "own", "roam"], "trust": "owner"},
+    "agents": {"actor": {"kind": "agent", "name": "agents@test"}, "clearance": ["prv"], "trust": "agent"},
+    "laptop": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": [], "trust": "owner"},
+    "chatbots": {"actor": {"kind": "agent", "name": "chatbots@test"}, "clearance": [], "trust": "agent"},
+    "projector": {"actor": {"kind": "agent", "name": "edwind@test"},
+                  "clearance": ["prv", "own", "roam"], "trust": "owner", "projector": True},
+    "reader": {"actor": {"kind": "agent", "name": "edwind@test"},
+               "clearance": ["prv", "own", "roam"], "trust": "external", "readOnly": True},
+    "notes-reader": {"actor": {"kind": "agent", "name": "edwind@test"},
+                     "clearance": ["roam"], "trust": "external", "readOnly": True},
+    "tasks": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv"], "trust": "owner", "tasks": True},
+    "notes": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv"], "trust": "owner", "notes": True},
+    "agent-notes": {"actor": {"kind": "agent", "name": "agents@test"},
+                    "clearance": ["prv"], "trust": "agent", "notes": True},
+}
+
+
+def secret(label):
+    return f"{label}-token-for-the-tests-only-0123456789"
+
+
+@pytest.fixture(scope="session")
+def cluster():
+    if not shutil.which("initdb"):
+        pytest.skip("initdb is not on PATH")
+    root = Path(tempfile.mkdtemp(prefix="brain-test-"))
+    data, sockets = root / "data", root / "run"
+    sockets.mkdir()
+    subprocess.run(["initdb", "-D", data, "-U", "postgres", "--auth=trust", "-E", "UTF8",
+                    "--locale=C"], check=True, capture_output=True)
+    subprocess.run(["pg_ctl", "-D", data, "-l", root / "log", "-w", "start", "-o",
+                    f"-c listen_addresses='' -c unix_socket_directories={sockets} -c fsync=off"],
+                   check=True, capture_output=True)
+
+    def psql(sql, db="postgres"):
+        subprocess.run(["psql", "-h", sockets, "-U", "postgres", "-d", db, "-X", "-v", "ON_ERROR_STOP=1",
+                        "-qc", sql], check=True, capture_output=True)
+
+    psql("CREATE ROLE brain LOGIN")
+    psql("CREATE DATABASE brain OWNER brain")
+    psql("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db="brain")
+    try:
+        yield {"root": root, "sockets": sockets, "psql": psql}
+    finally:
+        subprocess.run(["pg_ctl", "-D", data, "-m", "immediate", "stop"], capture_output=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.fixture(scope="session")
+def service(cluster):
+    tokens = {}
+    for label, token in TOKENS.items():
+        path = cluster["root"] / f"{label}.token"
+        path.write_text(secret(label))
+        tokens[label] = {**token, "file": str(path)}
+    config = {
+        "listen": {"address": "127.0.0.1", "port": 0},
+        "database": f"host={cluster['sockets']} dbname=brain user=brain",
+        "migrations": str(SRC / "migrations"),
+        "hiding": HIDING,
+        "tokens": tokens,
+    }
+    brain_server.migrate(config)
+    server = brain_server.make_server(config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+
+
+class Response:
+    def __init__(self, status, headers, body):
+        self.status, self.headers, self.body = status, headers, body
+
+    def json(self):
+        return json.loads(self.body)
+
+
+def request(url, method, path, *, token="owner", body=None, headers=None, basic=False, raw=None):
+    data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+    req = urllib.request.Request(url + path, data=data, method=method)
+    if token:
+        if basic:
+            pair = base64.b64encode(f"yanni:{secret(token)}".encode()).decode()
+            req.add_header("Authorization", f"Basic {pair}")
+        else:
+            req.add_header("Authorization", f"Bearer {secret(token)}")
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    for key, value in (headers or {}).items():
+        req.add_header(key, value)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return Response(response.status, response.headers, response.read())
+    except urllib.error.HTTPError as error:
+        return Response(error.code, error.headers, error.read())
+
+
+@pytest.fixture
+def api(service):
+    """api(method, path, ...) -> Response; .ok(...) asserts a 2xx and returns the JSON."""
+
+    class Api:
+        url = service
+
+        def __call__(self, method, path, **kwargs):
+            return request(service, method, path, **kwargs)
+
+        def ok(self, method, path, **kwargs):
+            response = request(service, method, path, **kwargs)
+            assert 200 <= response.status < 300, (response.status, response.body)
+            return response.json() if response.body else None
+
+    return Api()
+

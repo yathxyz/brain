@@ -1,0 +1,848 @@
+# brain API (0.15)
+
+The contract between brain and its clients: Edwin (edwind), Workbench, the
+`brain` command, agents over MCP, and task apps over CalDAV. A change here
+is a change to every client, so add to it rather than change it.
+
+`brain --version` reports the installed client's package version without an
+API request or token. MCP's `serverInfo.version` reports the server's package
+version; the client and server can be checked independently.
+
+brain replaces org-roam, org-agenda, CalDAV and agent memory. Edwin is the
+editor and uses brain where it used org-roam; Workbench is the richer
+interface around Edwin, and its task handling is a view onto brain.
+
+## 1. Who writes what
+
+One writer per fact, not per file.
+
+| Fact | Its one writer | Everyone else |
+|---|---|---|
+| Text of a note kept in a file | the files in `~/work/notes` on ex44; any editor writes them | reads the files |
+| Note structure in brain (notes kept in files, their links, org ids) | ex44's edwind, the one projector (§11) | reads brain |
+| Notes that hold their own text | brain (§11) | write through `/v1/nodes`, `brain new`, `brain edit` |
+| Tasks | brain | write through §5: CLI, MCP, CalDAV, Edwin, Workbench |
+| Flashcard reviews | edwind's `.reviews/<host>.jsonl`, forwarded to brain (§8, planned) | |
+| Agent memory, decisions, references | brain | |
+| Coding sessions | `brain import`, hourly where a host sets `programs.brain.importSessions.user` (no host does) | |
+
+edwind keeps its own notes index as an editor cache (offline use, unsaved
+text). brain answers the questions that cross kinds and hosts: a note's
+tasks, what links to a task, the Workbench graph.
+
+## 2. Access
+
+Every request carries a token: `Authorization: Bearer <token>`, or HTTP
+Basic with any user name and the token as the password (CalDAV clients).
+Tokens are declared in Nix (`services.brain.tokens.<label>`), each with:
+
+- `actor`: the person or agent its writes are attributed to;
+- `clearance`: the hiding tags it sees past (below); none by default;
+- `trust`: the most its writes are believed (`external < agent < owner`).
+
+Who reads a record (0.9). Every record carries tags (§3), free words that
+brain's code knows none of. A record is open to every token, read and
+write, unless one of its tags is a hiding tag. Those are declared in Nix
+beside the tokens (`services.brain.hiding.<tag>`, each with a line saying
+who sees one), and a token sees and writes a record only when its
+clearance lists every hiding tag the record carries. So a record with no
+tags is public among brain's clients, a hiding tag is added to a record
+like any other tag, and a new level of privacy is a line of configuration
+and no change to brain. A hidden record answers 404, as one that does not
+exist. `GET /v1/whoami` returns the hiding tags the token is cleared for
+(`hiding`: tag to who sees one); a token is told of no tag it cannot use.
+
+There is no `scope` any more: a request that carries one, in its body or
+its query, is refused (400), so a client written for the scopes fails
+rather than writes records more open than it meant.
+
+The database enforces clearance (row-level security) and trust (an agent
+cannot change or delete an owner's record). A task is the exception (0.8):
+anyone cleared for it changes and closes it (§5). Dropping a hiding tag
+from a record takes owner trust (403 otherwise), tasks included: an agent
+hides a record and does not open one. `X-Brain-Session` names the
+caller's session; writes record it.
+
+A token declared with `projector = true` is for `POST /v1/projection` and
+nothing else: brain refuses it on every other route, and refuses every
+other token on that one (403 both ways).
+
+A token declared with `readOnly = true` only reads: it is good for the
+`GET` routes under `/v1` and refused (403) on everything else, MCP and
+CalDAV included. It is for a program that shows brain's records to its
+user and writes none, as edwind does for Edwin's node finder.
+
+A token declared with `tasks = true` is for tasks: it is good for
+`/v1/tasks` and `/v1/agenda` (§5) and refused (403) on everything else,
+the other reads, MCP and CalDAV included. It is for a program that holds a
+token where others can reach it and has tasks to write, as edwind does for
+Edwin's agenda: with owner trust it adds, changes, closes and deletes the
+owner's tasks within its clearance, and touches no other record. So it
+sends a task's own fields only (`title`, `body`, `tags`, the
+props of §5, and on a change `add_tags`, `remove_tags`, `deleted`,
+`expect_revision` and `base_revision`): a request with `links`, `identifiers`, `props`,
+`set_props` or `client_id` is refused (400), and a reference to a record
+that is not a task answers 404, as one to no record does.
+For this token the last eight hex digits need to be unique only among
+tasks within its clearance. A matching note does not make a task ambiguous.
+Writing `body` with this token stores the text but does not create or
+retract edges, even if the text contains a link.
+It cannot attach, detach or apply a checklist source. Completing a repeat
+with it unticks the task's existing steps without reading the note (§5).
+
+A token declared with `notes = true` is for notes. It finds nodes by name
+with `GET /v1/titles` (without `q`, a list) and opens them with
+`GET /v1/nodes/{ref}`, as Edwin's finder does through edwind. It can
+add a note held in brain (§11) with `POST /v1/nodes`: send `kind: "note"`
+and only `title`, `body` and `tags` beside it. With `PATCH /v1/nodes/{ref}`
+it changes only those three fields on a held note, and must send the
+integer `expect_revision` that the read showed as `revision`.
+
+It cannot delete, change a kind or trust, give a note props or identifiers
+(Org ids included), or send links by hand (links in the body still work).
+Other fields or a missing revision are refused (400); a stale revision or
+a note kept in a file answers 409, and a record of another kind answers
+404 on a change. Clearance and trust still hold. Other routes, including
+history, full-text search, MCP and CalDAV, refuse it (403) as for a task
+token. It cannot also be for tasks, read-only or the projector's.
+
+## 3. Records
+
+Everything is a node (`kind`, `title`, `body`, `props`, `tags`, `trust`,
+`revision`, times and authors) or an edge (`src`, `type`, `dst`). A
+reference to a node is any of:
+
+- its id (a UUIDv7), or the last 8 hex digits of it when those are unique;
+- an identifier written `scheme:value`: `task:20261201-151207`, `org-id:…`, `doi:…`.
+
+Identifier schemes in use:
+
+| Scheme | Meaning | Written by |
+|---|---|---|
+| `task` | the task's UTC creation-time ID, or a legacy numeric alias for lookup | brain only; refused from writers |
+| `org-id` | an Org `:ID:` | the task importer; the projector (§11), the only writer that gives a note one |
+| `ical-uid`, `ical-href` | a CalDAV client's UID and resource name | CalDAV, the task importer |
+| `org-entry` | an Org heading without an ID, by file and outline path | the task importer |
+| `control-task` | a libra control-panel work item | the task importer |
+| `client` | a client's id for a create, so a retry is not a second create | any client (`client_id`) |
+| `claude-session`, `codex-session`, `omp-session`, `…-message` | coding sessions | `brain import` |
+
+Every identifier, including `client:KEY`, is unique across the whole
+store. Reading a hidden identifier gives 404, as for a free one. A task
+create with a `client_id` held by a visible task returns that task; if
+the holder is hidden, the create gives 409 instead. This tells a caller
+who guesses a key that it is in use. Use unguessable client keys (or batch
+prefixes) where that matters.
+
+An identifier uniqueness conflict reports `identifier already exists: scheme:value`,
+using only the identifier being claimed. This applies to `identifiers` on node
+and task creates and edits, MCP's `brain_add`, session import, CalDAV `PUT`
+and projection (§11).
+
+Tags. A tag is a word of at most 64 characters with no space, none of
+`" ( ) , :` and nothing that does not show, not starting with `+`, `-` or
+`.`. brain keeps tags in lower case and in one Unicode form (NFKC), sorted,
+each once, so a tag is the same tag however it was typed. A write gives
+`tags` (the whole list; a string is split at spaces and commas) or
+`add_tags` and `remove_tags`, not both. A record made without tags has
+none.
+
+A hiding tag is not part of the whole list: one that a record carries
+stays when `tags` leaves it out, and goes only when `remove_tags` (or
+`POST /v1/tag`) names it, with owner trust. So a client that sends a
+record back without its tags (a task app that keeps no categories) opens
+nothing by omission. A whole list may add a hiding tag.
+
+## 4. Endpoints
+
+| Method and path | What |
+|---|---|
+| `GET /v1/whoami` | the token's actor, clearance, trust and hiding tags |
+| `GET /v1/kinds` | node kinds, edge types, hiding tags |
+| `GET /v1/resolve?scheme=&value=` | the node an identifier names |
+| `GET /v1/search?q=&kind=&tag=` | search by words, tags and kinds (below) |
+| `POST /v1/tag` | add and remove tags on every record a search finds (below) |
+| `GET /v1/titles?q=&kind=&tag=&limit=` | nodes by name, for a finder (below) |
+| `GET /v1/recent?kind=&tag=&session=` | recently written nodes; session messages only with `kind=message`, as in search |
+| `GET /v1/wake?project=&lines=` | the memories a session starts with |
+| `POST /v1/nodes` | add a node, with identifiers and links; answered as `GET` shows it (a task as `POST /v1/tasks` answers) |
+| `GET /v1/nodes/{ref}`, `…/history` | a node, its links; its earlier versions |
+| `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition |
+| `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
+| `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has |
+| `GET /v1/tasks?state=&tag=&q=&limit=&offset=` | tasks (§5) |
+| `POST /v1/tasks` | add a task |
+| `PATCH /v1/tasks/{ref}` | change a task |
+| `POST /v1/tasks/batch` | add, change and complete tasks in order, all or none (§5) |
+| `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions |
+| `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
+| `POST /v1/projection` | one note file's structure, from the projector (§11) |
+| `POST /mcp` | the MCP tools (§7) |
+| `/dav/…`, `/.well-known/caldav` | CalDAV (§9) |
+| `GET /v1/health` | no token needed |
+
+The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
+`/v1/tag`) is notmuch's, cut down:
+
+| Written | Finds |
+|---|---|
+| `growth cone`, `"growth cone"`, `-dish` | full text, as a web search reads it: both words stemmed, a phrase, not a word |
+| `tag:home` | records that carry the tag |
+| `kind:task` | records of that kind |
+| `task:20261201-151207` | one task by its time ID or old numeric alias |
+| `a b`, `a and b` | both |
+| `a or b` | either; `and` binds tighter |
+| `not a`, `-tag:x` | all but |
+| `( … )` | grouping |
+| `*` | everything |
+
+A word with a colon that is none of these prefixes (e.g. `10:30`)
+is a word. An empty query, or one that cannot be read, answers 400 with
+the reason. Results are ranked by the words outside any `not`, then newest
+first. Messages are left out unless the query names a kind.
+
+`POST /v1/tag` takes `{"query": "…", "add": ["a"], "remove": ["b"],
+"dry_run": false}` and changes every record the query finds, with no
+limit, in one transaction. It answers `{matched, changed, unchanged,
+refused, dry_run}`: `unchanged` already read so; `refused` are not the
+caller's to change and are left alone (a record trusted above the caller
+that is not a task; a projected note, whose tags are its file's, §11).
+With `dry_run` nothing is written and the counts say what would be.
+Removing a hiding tag takes owner trust (403).
+
+`/v1/titles` is for choosing a node by name as the name is typed, where
+`/v1/search` is for finding text. A node matches when every word of `q` is
+in its title, or every word is in one of its `props.aliases`; words match
+in any order, in any case, and as parts of words. Names that start with
+`q` come first, then shorter names; without `q` the nodes changed last.
+Each result has `id`, `kind`, `title`, `tags`, `updated_at`, `alias` (the
+alias that matched, when the title did not), `org_id` (its Org id, if it
+has one), `path` (for a projected note, the file that holds it, §11), and
+`number` (the task ID value, §5, or `null`).
+Messages are left out unless `kind=message`, as in search.
+
+Errors are JSON `{"error": "…"}` with the status that fits: 400 a bad
+request, 401 no or unknown token, 403 trust, or a route the token is not
+for, 404 not found or hidden from the token, 409 a conflict (stale revision, duplicate), 411 a
+body without a `Content-Length`, 413 one over 2 MiB (these two close the
+connection).
+A duplicate live edge returns 409 naming the submitted endpoints, type and
+key (empty if omitted). Retracting the edge frees that combination.
+A request returns 400 if the agenda window's exclusive end or a repeating
+task's next occurrence is outside the calendar range. A refused completion
+leaves the task unchanged.
+
+## 5. Tasks
+
+A task is a node of kind `task`. Its human-facing ID is
+`task:YYYYMMDD-HHMMSS`, from the node's creation time in UTC, rounded down
+to the second. If that ID is taken, the database tries each following
+second until it finds a free one, including across simultaneous writes.
+On upgrade, existing tasks get IDs in creation order; their old numeric
+IDs (e.g. `task:45`) still resolve and link but are not returned as IDs.
+The node UUID in `id` is unchanged. Task props:
+
+| Prop | Values |
+|---|---|
+| `state` | open: `todo` (default), `next`, `waiting`, `hold`, `someday`; closed: `done`, `cancelled` |
+| `priority` | `A`, `B`, `C` |
+| `due`, `scheduled` | a date `2026-10-20`, or a time `2026-10-20T10:00`; a time without an offset is local, as in Org |
+| `recur` | an Org repeater: `+1w` (from the old date), `++1w` (past today), `.+1w` (from completion); units `h d w m y`. Or weekdays (`tue,thu`) or explicit dates (`dates:2026-12-04,2026-12-18`). |
+| `waiting_on` | text |
+| `closed` | set by brain when a task closes; removed when it reopens |
+| `last_done` | stamped by brain on repeat completion; cannot be supplied on create or changed by hand |
+| `date_list_exhausted_through` | the final date brain actually completed on a published list; service-owned |
+
+A task's tags are the node's `tags` (§3), as for any record; before 0.9
+they were a prop.
+
+Other props are the writer's own and are kept (`source` from the importer,
+`ical_extra` from CalDAV).
+
+Closing a repeating task normally advances it: its dates move to the next
+occurrence, it is `todo` again, and `last_done` records when. To stop
+before the next occurrence, clear `recur` first, or delete the task.
+An hourly repeater needs at least one timed field. With an interval shorter
+than 24 hours, `+` and `++` leave a date-only `due` or `scheduled` unchanged.
+`.+` sets it to the UTC day of completion, even if the next timed occurrence
+falls on the next day. `++` advances a timed field strictly past completion;
+`.+` counts hours from the completion time, not the old clock time.
+
+For weekdays, list one or more of `mon,tue,wed,thu,fri,sat,sun`, each at
+most once, in any order. `scheduled` must be a listed day without a time.
+Done, like `++`, skips missed occurrences: choose the first listed day
+strictly after both `scheduled` and the UTC day on which brain processes
+the completion, not the phone's `COMPLETED` time. Only `scheduled` moves;
+an optional `due` is a fixed deadline for the work.
+
+For a published schedule, write `dates:` followed by 1 to 366 ISO dates
+in increasing order, with commas, no spaces and no duplicates. The same
+rules for `scheduled` and `due` apply as for weekdays, but **no dates are
+skipped**: closing consumes exactly the current scheduled entry, even when
+late. At the final entry it stays `done` (or `cancelled` if requested),
+with `closed`, `last_done`, the final date, list and ticks intact. The write
+answer includes `"date_list_ended": true`; the CLI says `date list ended`.
+Replace `recur` to add dates. Appending later dates to the exact old list
+reopens it on the first new date **only if brain recorded its final completion**.
+The marker is consumed; `last_done` stays put. Merely closing a task or
+changing its schedule to a list's last date does not exhaust that list.
+Changing the schedule or replacing the list clears the mark. An explicit
+`state` or `scheduled` on extension overrides automatic reopening. Brain
+does not infer exhaustion of pre-marker tasks from timestamps.
+
+Org export keeps native repeaters on their timestamps. Weekday and date lists
+use ordinary planning dates and a `:BRAIN_RECUR:` property in the heading's
+own drawer, directly after the heading or its consecutive planning lines. A later
+`:PROPERTIES:` example stays in the body. Brain reads the rule back; Org
+does not advance it. Export carries neither the checklist source binding
+nor the fact that a list was exhausted.
+
+When a repeat advances, checked list items in the body (`- [x]` or
+`- [X]`, for example) are unticked in the same revision as the new dates.
+Code examples and other text are left alone. The previous revision keeps
+the checklist as it stood; closing a non-repeating task leaves its body alone.
+
+**Steps from a note.** On a task create or change, `checklist_source` takes
+a reference (§3) to a live note whose text brain holds. Setting it copies
+the steps immediately. On a change, `apply_checklist: true` copies again
+without advancing the task. Every new occurrence uses the same operation.
+An edit to the note between occurrences does not itself change any task.
+Send `checklist_source: null` to detach; the current body stays. These are
+top-level task fields (also on the generic HTTP node routes for tasks and
+on MCP's `brain_task`), never entries in `props` or `set_props`.
+
+Brain uses a line-based reading of CommonMark task lists. It copies checkbox
+list items in reading order, including quoted and nested items, and flattens
+them to unchecked `- [ ]` steps. Note prose, continuation lines, ordinary
+bullets and examples inside fenced code, indented code, raw HTML blocks or
+comments do not come along. The same rules protect non-checklist text in
+the task during replacement. There are two known limits: after an indented
+or lazy paragraph continuation, a numbered checkbox whose number is not 1 can
+be mistaken for a step; a quoted HTML attribute spanning lines can also confuse
+the recogniser. A readable note with no steps clears the checklist. Ticks
+and copied text belong to the task and its history; copying never writes the note.
+
+Copies use the **writer's** note access: even a private note can supply a
+public task, so share only steps intended for that task's readers. The
+binding is not an API field, edge or history entry. Changing or removing
+it advances the task revision even when the steps are identical:
+`expect_revision` from before the change is stale. Reads (including history),
+feed entries and warnings do not return the source's identity. Copied text,
+ordinary revision numbers and whether a write was a no-op are observable.
+This guarantee applies to the API, not to direct SQL access.
+
+Attaching an absent, deleted, hidden, wrong-kind or file-backed note fails
+with 404. If an existing source is unavailable to the current writer, an
+apply leaves the steps alone; a repeat advances and unticks them. Both
+writes return `"warning": "checklist source unavailable"` (CalDAV:
+`X-Brain-Warning` on the successful `PUT`). Applying with no binding gives
+the same warning; advancing a task with no binding does not. **Anyone who
+can complete the task, including a task-only token, can therefore learn
+that it has or had a source.** A later refresh can use a restored note.
+
+Links in a task's body become `links_to` edges on create or body edit,
+under the same rules as links in a held note (§11). Unseen targets make
+no edge. An edge has at most the writer's trust: an agent editing an
+owner's task can add an agent-trust edge, not retract an owner-trust one.
+Task-only tokens write text, not edges (§2). Existing task bodies are not
+backfilled. New links are resolved on edit only if the caller can link and
+the submitted body, after any `base_revision` merge, differs from the stored body.
+The comparison comes before a repeat unticks the checklist. Unticking alone
+touches no edges. A refresh from a note retracts a retractable body edge if
+its last reference was removed; it never resolves the task's unchanged text
+or creates edges for copied-only links. If the writer also changes the
+body, new links must appear in both the submitted text and the final body.
+
+`POST /v1/tasks` takes `title` (a required string), `body`, `tags`, the props above as top-level fields,
+`props` for other props, `identifiers`, `links`, and `client_id`. For compatibility, single
+creates accept `{}` for an empty `links` list, and task creates also accept it for `identifiers`.
+Omit `client_id` for a create without a retry key. An explicit `""` gives 400.
+A repeated create with `client_id` still checks the submitted fields, including link reference
+syntax and numeric confidence (0 to 1 inclusive). It returns the first task with `"existing": true`
+without resolving those links again.
+
+`PATCH /v1/tasks/{ref}` takes any of `title`, `body`, `tags` or `add_tags`
+and `remove_tags`, the props above (`null` clears one), `set_props` for
+other props, `deleted`, and integer revision checks:
+
+- omitted or `null`: no precondition; the write applies to the task as it is now;
+- `expect_revision: N`: refused with 409 if the task is no longer at N;
+- `base_revision: N`: the write was made against revision N, and is merged
+  field by field with what changed since. A field the writer left as it was
+  at N is not written, so a stale copy does not undo a newer change; a
+  field it changed is written. Where both changed the same field, the write
+  wins and the answer lists it under `clashes`
+  (`{field, was, base, now}`); the old value stays in the history.
+
+Answers are the task's node with `number`. In 0.15, `number` keeps its
+field name but is now a string such as `"20261201-151207"`, without the
+`task:` prefix. Clients that build `task:${number}` can keep doing so;
+clients that decode it as an integer must switch to text. Node reads show
+the canonical identifier, not the numeric alias.
+Deleting one sets `deleted_at`. On success the CLI's `task set --delete`
+prints `deleted task:20261201-151207  <title>`; its `--json` output adds `"deleted": true`
+to the returned task.
+
+### Task batches
+
+`POST /v1/tasks/batch` takes up to 500 operations and two optional fields:
+
+```json
+{"client_id":"week49","dry_run":true,"operations":[
+  {"op":"add","title":"Review the drawings","scheduled":"2026-12-01","tags":["week49"]},
+  {"op":"set","ref":"task:20261201-151207","scheduled":"2026-12-03"},
+  {"op":"done","ref":"task:20261201-160415"}
+]}
+```
+
+`add` takes the task create fields and needs a nonblank title. Send lists, not empty
+objects, for `identifiers` and `links`. `set` takes a `ref` and task patch fields.
+On `add` and `set`, `recur` and `checklist_source` work as on a single task;
+`set` also accepts `apply_checklist`. Copying steps uses the caller's note
+access, including in a preview.
+Omit unused revision checks: if supplied, each must be an integer, not `null` or a boolean.
+`done` takes a `ref` and optional `"cancel": true`. References
+resolve when the operation runs: a later operation can use `client:ID`
+to change a task just added with that explicit id. Operations share one
+transaction, with the caller's normal clearance and trust. An operation
+refusal aborts it with the usual HTTP status and `line N: reason`. `line`
+may be given as a positive integer on an operation; otherwise N counts
+from 1. A failed or previewed batch consumes no task IDs or feed
+sequence values. Request-wide errors have no line number. More than 500
+operations gives HTTP 413 before the service takes the writer lock.
+Read-only and projector tokens cannot use the route, even to preview.
+Task-only tokens can batch changes and completions but cannot batch adds:
+those require `client_id`, which these tokens may not write (§2).
+
+An add's own nonempty `client_id` wins. Only **omitting the key** uses
+the batch's nonempty `client_id` as a prefix. An explicit `null` or `""` on
+the add is an error, even with a prefix. The service appends `:` and the
+hex SHA-256 of the add fields in sorted-key, compact JSON (excluding `op` and `line`).
+It hashes the parsed data, including the body text and list order, not
+the source spelling or position. The resulting id must fit 200 characters
+(a prefix of at most 135). Identical fields under one prefix reuse one
+task; use different explicit ids for intentionally identical tasks.
+The derived spelling is reserved on explicit writes: a nonempty prefix,
+`:` and exactly 64 lowercase hex digits, within the 200-character limit.
+Sending that as an explicit `client_id` or `client` identifier gives 400,
+even on a retry. A batch prefix is not itself an explicit id.
+
+**On upgrade:** If you created a task with an explicit id of this form
+before the spelling was reserved, repeating that create now returns 400.
+Find the existing task with `GET /v1/nodes/client:<id>` and use a different
+spelling for new tasks. Older rows do not distinguish explicit from derived
+ids, so an old explicit id can still match a derived retry.
+
+Only creation is deduplicated: retrying a completion of a repeating task
+can advance it twice.
+
+The reply is `{"dry_run":false,"results":[...]}` in input order. Each result
+has `line`, `status` (`created`, `existing`, `changed`, `deleted`, or
+`unchanged`), `number`, `title`, `tags`, `revision`, `trust`,
+`created_by_title`, and the task fields in `props` at that step. `clashes`
+lists the names of fields changed by both writers in a `base_revision`
+merge; otherwise it is empty. It does not include the conflicting values.
+When a list ends or a checklist source is unavailable, that result includes
+`date_list_ended` or `warning`, just as the single-task reply does.
+No body is copied into the report. An empty list succeeds with no results.
+`dry_run: true` runs the same checks and reports what would happen without
+saving tasks, revisions, links or change-feed entries. Previewed task IDs
+are not reserved.
+
+The CLI sends one request. `brain task batch [FILE|-]` reads UTF-8, stdin
+by default, with LF or CRLF endings (a bare CR is an error). It skips blank
+and whole-line `#` comments and shell-splits each remaining line into the
+usual task arguments. `--body-file -` is allowed once and only with a named
+batch file. A multi-task `done` counts once per task toward the 500-operation
+limit; each result carries the same physical line number. The CLI refuses
+oversized batches before reading any task body from a file or stdin or sending the request.
+`--dry-run` and `--client-id PREFIX` set
+the corresponding request fields; `set --base-revision N` requests a merge.
+
+### Task ownership and listing
+
+Who works on a task (0.8). A task is work for the owner or for an agent,
+so trust does not decide who changes it: every token that sees it
+changes its title, notes, dates, state and tags, and closes it, whoever
+made it and whatever its trust. brain records who did (`updated_by`, and
+each earlier version with its writer in `GET /v1/nodes/{ref}/history`).
+There is no proposal and nothing to confirm: a task an agent adds is a
+task. Three things stay with a caller trusted at least as much as the task
+is: deleting it, bringing a deleted one back, and changing its `trust`. So
+an agent deletes a task an agent made, not one the owner made, and cannot
+lower a task's trust to delete it. A task's `trust` says how it was made
+and nothing about what it holds now: in text (the command line, MCP) a
+task has no `*` mark, and its line ends with `by NAME` when it was not
+made with the owner's trust.
+
+The generic node routes (`POST`/`PATCH /v1/nodes`, `brain_add`,
+`brain_edit`) follow the same rules for a task: its fields in `props` or
+`set_props` are applied as above, so closing one stamps or repeats it.
+On update, `closed`, `last_done` and `date_list_exhausted_through` cannot be
+set or unset by hand. A whole `props` replacement preserves service stamps
+it omits. An import may supply `closed` on creation, but neither of the
+other stamps. Clients cannot change a node into or out of the `task` kind.
+
+`GET /v1/tasks` takes `state` (`open` by default, `closed`, `all`, or a
+list), `tag`, `q` (a search, §4), `limit` and `offset`. It is
+ordered open before closed, then by priority (none counts as `B`), then
+by the earlier of `due` and `scheduled` (undated last), then by title, so
+pages join into one ordered list.
+
+`GET /v1/agenda` returns `overdue` (open tasks due before `from`, or only
+scheduled before it), `dated` (by day: what is due or scheduled, with
+`why`), and `next` (open `next` tasks with no date). `from` defaults to
+today in UTC; `days` defaults to 7 and is limited to 1–366. By default
+only stored dates are returned. With `projections=1`, `dated` also shows
+later occurrences of repeating tasks in the window, even when the stored
+date is overdue. The CLI requests projections by default in text, not in
+JSON. `--projections` and `--no-projections` override either default.
+A projection contains only `id` (the original task's node UUID), `number`
+(its time ID value), `title`, `occurs_at` (the projected date or time),
+`why`, and `projected: true`. Stored dates still return the full task.
+
+With projections on, equal due and scheduled occurrences on the same calendar
+day share one row (`why: "due+scheduled"`). If a projection coincides with a
+stored date, the row stays actionable: `why` names its stored reasons and
+`projected_why` names the projected ones. Timed rows are ordered by time.
+Only the first 64 distinct projected occurrences per task in the window are
+shown. Reading them changes nothing.
+
+For `+` and `++` the agenda follows each stored date's cadence. For `.+` it
+assumes completion at each scheduled date or time, or the due date if there
+is no moving scheduled date. Both fields restart from that one completion,
+using the same rule as a write. A date without a time means midnight and a
+time without an offset uses UTC for this prediction. For a subday `.+` rule,
+the agenda shows the date-only field once per assumed UTC completion day.
+Real completion can change the forecast.
+For weekdays and explicit dates only the listed scheduled days are projected.
+Explicit dates have no projections beyond the final entry.
+
+## 6. Change feed
+
+`GET /v1/changes?after=CURSOR` returns the writes after the cursor, oldest
+first, each node once with its state now, and the cursor to ask from next:
+
+```json
+{"changes": [{"cursor": "41", "op": "changed", "at": "…",
+              "node": {"id": "…", "kind": "task", "title": "…", "props": {…},
+                       "tags": ["home"], "trust": "owner", "revision": 3,
+                       "deleted_at": null, "updated_at": "…", "number": "20261201-151207"}},
+             {"cursor": "42", "op": "linked", "at": "…",
+              "edge": {"id": "…", "src": "…", "dst": "…", "type": "links_to", "key": "", "retracted_at": null}}],
+ "cursor": "42"}
+```
+
+- `op` is `created`, `changed`, `deleted`, `restored` for nodes, `linked`,
+  `unlinked` for edges.
+- A deleted node still has a `deleted` entry with `deleted_at` set. Edges
+  with a deleted endpoint are omitted, including earlier `linked` entries.
+  Deletion hides those links without retracting them: restoring the node
+  makes its still-live links visible again without new `linked` entries.
+- `after=0` starts from the beginning; `after=now` returns only the cursor
+  to start from.
+- `kind=task,note` keeps those node kinds and drops edges.
+- `wait=N` (at most 50): when there is nothing new, wait up to N seconds for
+  the next write instead of answering at once (long poll).
+- The cursor is safe: writers hold a lock from their first write to their
+  commit, so changes become visible in cursor order and none is skipped. A
+  long write (a big import) holds up other writers and the feed until it
+  commits.
+- A node that is hidden from the caller (it got a hiding tag the caller is
+  not cleared for) drops out of the feed without a final entry. A client
+  that caches nodes it may lose re-reads now and then.
+
+## 7. MCP
+
+`POST /mcp`, JSON-RPC over Streamable HTTP, JSON answers only. Tools:
+`brain_wake`, `brain_search`, `brain_show`, `brain_add`, `brain_edit`,
+`brain_link`, `brain_tasks` (agenda or list), `brain_task` (add or change
+one), `brain_task_batch` (the structured list of §5, not command lines).
+The single task tool declares `body`, `state`, `priority`, `due`, `scheduled`,
+`recur` and `waiting_on` as strings. Only the batch tool also accepts `null`
+in its schema for those fields.
+The batch tool takes the task's own fields, tags, revision checks, deletion
+and client ids, not arbitrary props, identifiers or links. The tools that
+write take `tags`, and their descriptions name the hiding tags the caller
+is cleared for, so a chatbot cleared for none is told of none.
+`brain_edit` needs `expect_revision`; `PATCH /v1/nodes` checks it when given.
+For `brain_task_batch`, a `set` with `deleted: true` or `remove_tags`
+naming a hiding tag the caller is cleared for also needs the **current**
+`expect_revision`. `base_revision` alone is not enough. Whole-list `tags`
+preserves hiding tags; removing one still requires owner trust.
+`brain_show` cuts a body at 60,000 characters, and a body
+given to `brain_edit`, `brain_task` or a batch `set` replaces the whole of it.
+They refuse a body for a record whose body is longer than that; change it
+with the `brain` command. A batch checks this at each operation's turn.
+libra's gateway (computer's `modules/yath-remote-mcp.nix`) offers them to
+chatbots under the same names, with the `connectors` token.
+
+## 8. Planned, not built yet
+
+- **Review forwarding.** edwind forwards new lines of
+  `.reviews/<host>.jsonl` to brain as review records of the card (cards
+  have stable anchors since workbench F-A35).
+- **Workbench as a task client.** Edwin reads `/v1/tasks` and `/v1/agenda`
+  and writes `PATCH /v1/tasks` with `base_revision` from the revision it
+  showed (through edwind, with a read-only token and a task token, §2).
+  edwind follows `/v1/changes` for the tasks (`kind=task`, `wait=50`,
+  with the read-only token) while a frame shows the agenda, and tells the
+  frame only that a task changed. Workbench has no task view and follows
+  nothing.
+
+## 9. CalDAV
+
+brain serves its tasks to task apps (DAVx5 with Tasks.org or jtx Board,
+Apple Reminders, Thunderbird) at `/dav/`, and their dates to calendar apps.
+
+- Two calendar collections: `/dav/tasks/` (Tasks), and `/dav/calendar/`
+  (Calendar), a read-only view of it for calendar apps (below). Tasks
+  holds the tasks the token sees that are open or closed in the last 30
+  days. A task's categories are its tags, so a category named after a
+  hiding tag hides the task. Taking that category off in a task app does
+  not open it (§3): the tag comes back with the next fetch, and is removed
+  in brain.
+- Discovery: `/.well-known/caldav` redirects to `/dav/`, which is the
+  principal and the calendar home. The principal's user name is not used.
+- Mapping:
+
+  | VTODO | brain |
+  |---|---|
+  | `UID`, resource name | `ical-uid`, `ical-href` identifiers; for tasks made in brain, the node id |
+  | `SUMMARY`, `DESCRIPTION` | title, body |
+  | `STATUS` | `NEEDS-ACTION` an open state (kept as it was if open), `IN-PROCESS` next, `COMPLETED` done, `CANCELLED` cancelled |
+  | `PRIORITY` | 1-4 A, 5 B, 6-9 C, 0 none |
+  | `DUE`, `DTSTART` | due, scheduled; a `TZID` is dropped and the time read as local |
+  | `RRULE` | plain `FREQ` and `INTERVAL` as `+N`; weekly `BYDAY` is output only |
+  | `RDATE;VALUE=DATE` | remaining scheduled dates of a published list |
+  | `CATEGORIES` | tags |
+  | `COMPLETED` | closed |
+  | `X-BRAIN-STATE`, `X-BRAIN-RECUR`, `X-BRAIN-WAITING-ON`, `X-BRAIN-TASK` | the exact state, repeater, waiting_on, task ID |
+  | anything else (a client's alarms, `RELATED-TO` subtasks, its X- lines) | kept as written in `ical_extra`, up to 20,000 characters |
+
+- Create or change weekday and published-date series and their schedules in
+  brain (CLI, HTTP task routes, MCP or batch). A phone may edit ordinary fields,
+  not the series, `DTSTART` or `DUE`. `GET` projects brain's series only;
+  `PUT` ignores recurrence properties and rejects detached instances (`RECURRENCE-ID`).
+  To close an occurrence, send its current revision in `If-Match`, or a `DTSTART`
+  whose written day matches the current occurrence (date, floating time or `TZID`).
+  A `Z` instant alone cannot identify a local day. Without either proof, brain
+  returns 412 with a stale revision or 409 without one. If your client sends
+  only `Z` starts and no `If-Match`, it gets 409; complete the occurrence in brain.
+
+- Alarms (0.7). An open task with a date and no alarm of its own is served
+  with one `VALARM` for each date, so a phone reminds its owner whatever its
+  task app does by default. The trigger is relative to the date, so brain
+  needs no time zone: `TRIGGER;RELATED=START` for scheduled (`DTSTART`),
+  `TRIGGER;RELATED=END` for due (`DUE`); `PT0S` when the date has a time,
+  `PT9H` (09:00 on the day) when it has none; one alarm when the two dates
+  are the same. A closed task has none. The alarm is marked
+  `X-BRAIN-ALARM:default` and is made anew each time the task is read, so it
+  follows the date. When a client writes it back, with the mark or as
+  nothing more than `ACTION`, `DESCRIPTION` and the same trigger, brain does
+  not keep it. Any other alarm is the client's: it is kept in `ical_extra`
+  and brain then adds none. The ETag does not change when brain's alarm
+  does, since both follow from the revision: a client that fetched a dated
+  task from an older brain gets the alarm when the task next changes.
+
+- ETags are the task's revision. A `PUT` with an older `If-Match` normally
+  merges as a `base_revision` write (§5). A successful `PUT` carries no ETag,
+  so fetch what brain stored.
+  A `DELETE` with an older `If-Match` is refused (412): fetch, then delete.
+- The calendar (0.10). A calendar app shows events and no tasks, so
+  `/dav/calendar/` holds an event for each date of each open task the token
+  sees: `<node id>-scheduled.ics` and `<node id>-due.ics`, and only the
+  first when the two dates are the same moment. A closed task has none.
+  Nothing is stored: an event is its task, read another way, with the
+  task's revision as its ETag and the tasks' `getctag` as the collection's.
+
+  | VEVENT | from the task |
+  |---|---|
+  | `UID` | the resource name without `.ics` |
+  | `SUMMARY` | the title; `Due: ` before it on the due date's event |
+  | `DTSTART` | the date, written as in a VTODO |
+  | `DURATION` | `PT30M` when the date has a time, since a task has no end; none when it has no time, which makes the event the whole day |
+  | `DESCRIPTION` | the body |
+  | `RRULE` | the interval from the task's present date, or weekly `BYDAY` for a weekday schedule (not for its fixed due date) |
+  | `RDATE;VALUE=DATE` | remaining explicit dates, only on the scheduled event; its `DTSTART` is the current one |
+  | `X-BRAIN-TASK` | the task ID |
+
+  This rule gives calendar apps the interval, not brain's completion rules:
+  it cannot express a restart from the day of completion (`.+`) or brain's
+  clamping of a date such as January 31 to the end of February.
+
+  It has no alarm: the task has one, and a phone with a task app and a
+  calendar would ring twice. The calendar is read only. It grants `read`
+  alone, which is how a client learns not to offer an edit, and a `PUT` or
+  `DELETE` under it is refused (403): change the date on the task.
+- Not supported: `sync-collection` (clients compare ETags when the
+  collection's `getctag` changes), `MKCALENDAR`, `MOVE`, writing an event,
+  and a `time-range` in a `calendar-query` (every member is returned).
+
+The service listens on ex44's WireGuard address. The phone reaches it
+through libra's Caddy.
+
+## 10. Changes from the 2026-10-15 proposal
+
+The proposal is not part of this repository. Where this contract differs from it:
+
+1. **Notes are projected by edwind, not mirrored by brain.** The proposal
+   had brain read `~/work/roam` itself. edwind already parses those files;
+   one parser, on ex44, sends the structure (§11).
+2. **No `inbox.org` drained by brain.** Capture goes straight to brain
+   (`brain task add`, MCP, CalDAV), with `client_id` for retries. The old
+   inbox files were archived at the cutover, not imported.
+3. **CalDAV is served by brain**, two-way per field, instead of
+   public-org staying the phone's path until a late step and becoming
+   capture-only. There is still one store: CalDAV is a view with a merge,
+   not a sync between stores.
+4. **One collection, and tags instead of scopes** (0.9). The proposal had
+   a tree of scopes with fixed roots and a collection for each side of
+   it. Here records are open unless a tag hides them (§2), the hiding
+   tags are configuration, and the one list holds what the token sees.
+5. **Task IDs now**, not deferred: stable IDs come before anything that
+   links to tasks. In 0.15 they are based on UTC creation time (§5).
+6. **Hourly dumps**, not nightly, since brain holds the tasks.
+7. **MCP tools** as built (§7), not the proposal's
+   `search, show, add, link, recent, context, attention`; `recent`,
+   `context` and `attention` are not built.
+8. **Token files hold the token** (`file`), hashed by the service at
+   startup, not a `hashFile`.
+9. **Agents work on the owner's tasks** (0.8). The proposal listed a task
+   an agent made as "proposed" and let no agent close an owner's task.
+   Here a task is a task, whoever made it (§5, "Who works on a task").
+
+## 11. Notes
+
+A `note` is one of two sorts:
+
+- **Kept in a file**: projected from the files in `~/work/notes`, its
+  structure and links, never its text. It has `props.sources` (a
+  tombstoned one keeps `sources: []`) and no body, and only the
+  projection below writes it. `brain cat` and `brain edit` name its
+  file instead.
+- **Held in brain**: a note with no `sources`, whose `body` is its text in
+  Markdown. Any writer cleared for it writes it, as any record, through
+  `POST`/`PATCH /v1/nodes` and MCP. The command line reads it with
+  `brain cat <id>` (the body, byte for byte), makes one with
+  `brain new <title>` and changes it with `brain edit <id>`, both in
+  `$VISUAL` or `$EDITOR`. `brain new` gives the note the tags named with
+  `-t`, else those in `BRAIN_NOTE_TAGS` (computer's hosts set `prv` there),
+  and sends with the command's token, as every command does: a token not
+  cleared for such a tag is refused, and the text is kept in its file.
+
+`note` is a versioned kind (since 0.11; 0.4 to 0.10 kept no versions): an
+overwritten body is in the note's history, and a projected note gets
+small revisions of its title, tags and props, without a body.
+
+Only the projection gives a note an `org-id` identifier: it is how a file
+note is found, and the projection takes over the note under an id it
+sends. `POST /v1/nodes` of a note with an `org-id`, `PATCH` that adds one
+to a note or to a record it makes a note, and `PATCH` that makes a note of
+a record that has one answer 400 (since 0.11), so a note written through
+brain carries none and is never taken over. A note that got one before
+0.11 still is, when a file with that id is projected: it becomes the
+file's note, its body kept only in its history and its body links
+retracted. Other kinds keep theirs (a task imported from its heading),
+and any writer may give a record of another kind an `org-id`: the
+projection then leaves that record as it is and skips the id (`skipped`
+in its answer, below). Once a record holds an id, no other can take it.
+
+Links written in a held note's body become `links_to` edges, as a file's
+do: inline Markdown links `[label](target)`, not images and nothing in
+fenced code (three or more backticks or tildes, closed by at least as
+many of the same character), with the target read as a link name below
+(`id:<org id>`, `brain:<node id>`, or `scheme:value` such as
+`task:20261201-151207` or `doi:…`; web addresses are not names). They are read when a
+held note is created or its body changes, not when only its kind changes.
+Reading uses the writer's clearance: a link to a hidden
+record makes no edge and is answered as one to nothing. These edges carry
+`method = "body"` and the note's trust. A write retracts those its body
+no longer names, of those the writer may retract, and leaves every other
+edge alone: an edge hidden from the writer, or trusted above it (made
+while the note was trusted more), stays until a writer who may retract it
+changes the body. A note does not link to itself. A write that processes
+a body with more than 1,000 distinct link names answers 400 and changes
+nothing. A held note keeps no `props.links`: a target created later can
+be picked up on a later body edit, not by resending the same body or kind.
+
+Over MCP, `brain_edit` refuses a new body for a note (or any record)
+whose body is longer than `brain_show` shows (§7); `brain edit` changes it.
+
+### Projection
+
+ex44's edwind parses the files and sends one record per file whenever the
+saved file changes; brain makes the record true.
+
+`POST /v1/projection`, with a projector token (§2):
+
+```json
+{"path": "areas/axon.org", "tags": ["prv"],
+ "notes": [
+   {"id": "0b9a…", "title": "Axon guidance", "aliases": ["Growth cones"], "tags": ["bio"],
+    "links": ["id:77c1…", "task:20261201-151207"]},
+   {"id": "5e21…", "title": "Netrin", "parent": "0b9a…"}]}
+```
+
+- `path` names the file, relative to the notes directory. The record is
+  the whole truth about that file: a note the path listed before and does
+  not list now loses the path, and is tombstoned when no path is left, so
+  an empty `notes` removes the file's notes. A file that is renamed is sent
+  under its new path and as an empty record under the old one, in either
+  order; its notes keep their identity.
+- Each note is an Org `:ID:`: the file's own, or a heading's. `parent` is
+  the nearest id above it in the same file. A file without an id of its
+  own has no note; its headings with ids still do.
+- The node is `kind` `note`, found by `org-id:<id>`, with
+  `props = {sources, aliases?, links?}`, the tags above, no body and the projector's
+  trust (owner). `sources` are the paths whose latest record lists the id:
+  one, unless a file was copied with its ids, and then the note lives while
+  any of them holds it and shows what the last one sent said. So what
+  brain holds follows from the latest record of each path, whatever order
+  they came in. The files hold the text and its history.
+- The record's `tags` go on every note of the file, beside each note's own
+  (its Org tags, with what a tag cannot hold turned into `_`). edwind
+  sends its configured ones: `prv` on ex44, the hiding tag there, so only
+  the tokens cleared for it see the notes, and the agents and the chatbots
+  do not. A note's tags are node tags, not a prop.
+- `links` are the names the note's text links to: `id:<org id>` (with or
+  without a `::search` part) is read as `org-id:<org id>`;
+  `brain:<node id>` names a node by its whole id, which is how a file
+  links to a record that has no identifier (a memory, say); anything else
+  is `scheme:value` as in §3. A name that resolves becomes a `links_to`
+  edge; one that does not is kept in `props.links` and becomes an edge
+  when a note with that id is first projected. Links to files and web
+  addresses are not sent.
+- `parent` becomes a `contains` edge from the parent to the note.
+- Edges written here carry `method = "projection"`. A later record
+  retracts the ones it no longer implies and leaves every other edge
+  alone, so an agent's or the owner's links on a note survive.
+- An id that already names a node of another kind (an imported task) is
+  left as it is; its links and children count for the nearest note above.
+- The projector is a projected note's one writer: `PATCH` on a note that
+  has `sources` answers 409 for every caller, the owner included. Change
+  the file. Links to and from the note are anyone's, as for any node.
+  `sources` on a note is the projection's alone: `POST /v1/nodes` and
+  `PATCH` answer 400 to a note given one any other way, as they do to an
+  `org-id` (above).
+
+The answer is `{"notes": {"<org id>": "<node id>"}, "created", "deleted",
+"linked", "unlinked", "skipped"}`. Sending the same record again changes
+nothing and adds nothing to the change feed. Limits: 2,000 notes a record,
+ids of 200 characters, titles, aliases and tags of 1,000, links of 2,048;
+a record outside them, with a repeated id, with parents that form a loop,
+or with a secret-shaped title is refused whole (400).
+
+edwind keeps a ledger of what brain has acknowledged (`projector.json` in
+its state directory) and sends a file when its saved record differs from
+it. It reports a file gone only when the file is in neither its index nor
+the directory, and never while its index is empty, so a file it cannot
+read or a directory that failed to mount removes nothing. Deleting the
+ledger makes the next start send every file that exists again, which
+repairs their notes; it does not remove the notes of a file that went
+while the ledger was lost, since no path names them any more.
+
+## Known limits
+
+- A link or checklist item inside a fenced code block nested in a block quote or list item may be treated as live text.
+- Restoring a deleted task does not replay its edges to an incremental change-feed reader; read from `after=0` to see them again.

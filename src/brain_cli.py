@@ -1,0 +1,858 @@
+"""brain: the command line for the brain service (shared memory for people
+and agents). Run `brain guide` for how and when to use it.
+
+Configuration (environment):
+  BRAIN_URL               the service, e.g. http://ex44.wg:7676
+  BRAIN_TOKEN_FILE        the token used by default (agent trust on nova)
+  BRAIN_OWNER_TOKEN_FILE  the token used with --owner
+  BRAIN_SESSION           this session's id; otherwise taken from
+                          WB_SESSION or CLAUDE_CODE_SESSION_ID when set
+  BRAIN_PROJECT           the project memories are filed under; otherwise
+                          the name of the git repository around the current
+                          directory
+  XDG_STATE_HOME          where `brain import` keeps what it has read, and
+                          `brain new` and `brain edit` the text in the editor
+  VISUAL, EDITOR          the editor `brain new` and `brain edit` run
+  BRAIN_NOTE_TAGS         the tags `brain new` gives a note when -t names
+                          none, separated by spaces or commas
+"""
+
+import argparse
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import brain_bib
+import brain_format
+import brain_import
+import brain_nodes_import
+import brain_org
+import brain_task_import
+import brain_tasks
+import brain_zotero
+
+GUIDE = Path(__file__).resolve().parents[2] / "share" / "brain" / "guide.md"
+VERSION = "unpackaged"  # set by package.nix at install
+
+
+class BrainError(Exception):
+    """A request the service refused (STATUS, its HTTP status) or could not
+    be sent (STATUS None)."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+def session_id():
+    if os.environ.get("BRAIN_SESSION"):
+        return os.environ["BRAIN_SESSION"]
+    for variable, harness in (("WB_SESSION", "workbench"), ("CLAUDE_CODE_SESSION_ID", "claude-code")):
+        if os.environ.get(variable):
+            return f"{harness}:{os.environ[variable]}"
+    return ""
+
+
+def project_name():
+    if os.environ.get("BRAIN_PROJECT"):
+        return os.environ["BRAIN_PROJECT"]
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             timeout=5, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return re.sub(r"[^a-z0-9_-]+", "-", Path(top).name.lower()).strip("-") or None
+
+
+class Client:
+    def __init__(self, owner):
+        self.url = os.environ.get("BRAIN_URL", "").rstrip("/")
+        if not self.url:
+            sys.exit("brain: BRAIN_URL is not set")
+        variable = "BRAIN_OWNER_TOKEN_FILE" if owner else "BRAIN_TOKEN_FILE"
+        path = os.environ.get(variable)
+        if not path:
+            sys.exit(f"brain: {variable} is not set")
+        try:
+            self.token = Path(path).read_text().strip()
+        except OSError as error:
+            sys.exit(f"brain: cannot read the token in {path}: {error.strerror}")
+
+    def call(self, method, path, query=None, body=None):
+        url = self.url + path
+        if query:
+            url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(url, data=data, method=method)
+        request.add_header("Authorization", f"Bearer {self.token}")
+        request.add_header("X-Brain-Session", session_id())
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            try:
+                payload = json.load(error)
+            except ValueError:
+                payload = {}
+            message = payload.get("error", error.reason)
+            if payload.get("similar"):
+                message += "\n" + brain_format.similar(payload["similar"])
+            raise BrainError(f"{message} (HTTP {error.code})", error.code) from None
+        except urllib.error.URLError as error:
+            raise BrainError(f"cannot reach {self.url}: {error.reason}") from None
+
+    def resolve(self, ref):
+        """A node id, or an identifier written scheme:value (doi:10.1000/x)."""
+        if ":" in ref:
+            scheme, value = ref.split(":", 1)
+            return self.call("GET", "/v1/resolve", {"scheme": scheme, "value": value})["id"]
+        return ref
+
+
+def read_body(args):
+    if args.body_file:
+        return sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_text()
+    return args.body
+
+
+def parse_props(pairs, props_json):
+    props = json.loads(props_json) if props_json else {}
+    if not isinstance(props, dict):
+        sys.exit("brain: --props-json must be a JSON object")
+    for pair in pairs or []:
+        key, sep, value = pair.partition("=")
+        if not sep:
+            sys.exit(f"brain: --prop takes key=value, not {pair!r}")
+        try:
+            props[key] = json.loads(value)
+        except ValueError:
+            props[key] = value
+    return props
+
+
+def parse_identifiers(values):
+    identifiers = []
+    for value in values or []:
+        scheme, sep, rest = value.partition(":")
+        if not sep or not scheme or not rest:
+            sys.exit(f"brain: --id takes scheme:value, not {value!r}")
+        identifiers.append({"scheme": scheme, "value": rest})
+    return identifiers
+
+
+def hiding_text(hiding):
+    if not hiding:
+        return "no tag you may use hides a record: what you add is open to every client of brain"
+    return "\n".join(["tags that hide a record (what carries none is open to every client of brain):",
+                      *(f"  {tag:<8} from all but {who}" for tag, who in hiding.items())])
+
+
+def none_or(value):
+    return None if value == "none" else value
+
+
+def task_fields(args):
+    body = {}
+    for key in ("state", "priority", "due", "scheduled", "recur", "waiting_on", "checklist_source"):
+        value = getattr(args, key, None)
+        if value is not None:
+            body[key] = none_or(value)
+    text = read_body(args)
+    if text is not None:
+        body["body"] = text
+    return body
+
+
+def retag_words(words):
+    """`brain tag`'s arguments, as notmuch reads them: +a adds a tag, -b
+    removes one, and the query starts at -- or at the first word that is
+    neither. Returns the request for POST /v1/tag."""
+    body = {"add": [], "remove": [], "dry_run": False}
+    at = 0
+    while at < len(words) and words[at] != "--" and words[at][:1] in ("+", "-"):
+        if words[at] == "--dry-run":
+            body["dry_run"] = True
+        else:
+            body["add" if words[at][0] == "+" else "remove"].append(words[at][1:])
+        at += 1
+    if at < len(words) and words[at] == "--":
+        at += 1
+    body["query"] = " ".join(words[at:])
+    if not body["query"] or not (body["add"] or body["remove"]):
+        sys.exit("brain: tag takes changes and a query: brain tag +a -b [--dry-run] -- QUERY")
+    return body
+
+
+def file_note(node):
+    """Why a note kept in a file has no text in brain, or None for any other record."""
+    if node["kind"] != "note" or "sources" not in node["props"]:
+        return None
+    paths = ", ".join(node["props"]["sources"]) or "a file that no longer holds it"
+    return (f"brain: {node['id']} is a note kept in a file, with no text in brain: its text is in {paths},"
+            " under the notes directory of the edwind that projects it")
+
+
+def editor():
+    """The editor to run, as a command, after checking there is a terminal to run it in."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("brain: this command runs an editor and needs a terminal; without one,"
+                 " use brain add note or brain edit with --body-file")
+    command = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if not command:
+        sys.exit("brain: set VISUAL or EDITOR to the editor to write in")
+    return shlex.split(command)
+
+
+def edit_text(command, text):
+    """Run the editor on TEXT in a file only the user can read, under
+    $XDG_STATE_HOME/brain/drafts: kept text has to outlive a logout or a
+    reboot, which empty $XDG_RUNTIME_DIR. Returns the text the editor leaves
+    and the file, which the caller removes once the text is saved and keeps
+    otherwise."""
+    drafts = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "brain" / "drafts"
+    try:
+        drafts.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        drafts.mkdir(mode=0o700, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="brain-", dir=drafts))
+    except OSError as error:
+        sys.exit(f"brain: cannot make a place for the text under {drafts}: {error.strerror}")
+    path = directory / "note.md"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as file:
+        file.write(text.encode())
+    try:
+        failed = subprocess.run([*command, str(path)]).returncode != 0
+    except OSError as error:
+        sys.exit(f"brain: cannot run the editor: {error}; the text is in {path}")
+    except KeyboardInterrupt:
+        print(f"brain: interrupted; nothing was sent, and the text is in {path}", file=sys.stderr)
+        sys.exit(130)
+    if failed:
+        sys.exit(f"brain: the editor failed; nothing was sent, and the text is in {path}")
+    try:
+        return path.read_bytes().decode(), path
+    except UnicodeDecodeError:
+        sys.exit(f"brain: the text is not UTF-8; nothing was sent, and it is in {path}")
+
+
+def discard(path):
+    shutil.rmtree(path.parent)
+
+
+def note_tags(args):
+    if args.tags:
+        return args.tags
+    return [tag for tag in re.split(r"[\s,]+", os.environ.get("BRAIN_NOTE_TAGS", "")) if tag]
+
+
+def task_operations(args, *, batch=False):
+    """Translate one parsed add/set/done command for either task endpoint."""
+    if args.action == "add":
+        body = {"title": " ".join(args.title), **task_fields(args)}
+        if args.tags:
+            body["tags"] = args.tags
+        # Only in a batch does omission mean "inherit the batch prefix".
+        if args.client_id is not None and (batch or args.client_id):
+            body["client_id"] = args.client_id
+        yield {"op": "add", **body}
+    elif args.action == "set":
+        body = task_fields(args)
+        if args.title:
+            body["title"] = args.title
+        if args.tags:
+            body["add_tags"] = args.tags
+        if args.untag:
+            body["remove_tags"] = args.untag
+        if args.expect_revision is not None:
+            body["expect_revision"] = args.expect_revision
+        if args.base_revision is not None:
+            body["base_revision"] = args.base_revision
+        if args.delete:
+            body["deleted"] = True
+        if args.apply_checklist:
+            body["apply_checklist"] = True
+        if not body:
+            raise BrainError("nothing to change")
+        yield {"op": "set", "ref": args.ref, **body}
+    else:
+        for ref in args.refs:
+            yield {"op": "done", "ref": ref, "cancel": args.cancel}
+
+
+def task_command(client, args):
+    results = []
+    for body in task_operations(args):
+        action = body.pop("op")
+        if action == "add":
+            return client.call("POST", "/v1/tasks", body=body)
+        ref = urllib.parse.quote(body.pop("ref"))
+        if action == "done":
+            body = {"state": "cancelled" if body["cancel"] else "done"}
+        results.append(client.call("PATCH", f"/v1/tasks/{ref}", body=body))
+    return results if args.action == "done" else results[0]
+
+
+def parse_task_line(parser, raw):
+    line, cr, tail = raw.decode("utf-8").partition("\r")
+    if cr and tail != "\n":
+        raise BrainError("bare CR is not allowed; use LF or CRLF line endings")
+    line = line.removesuffix("\n").lstrip()
+    if not line or line.startswith("#"):
+        return
+    words = shlex.split(line)
+    # argparse normally prints and exits, including for a help option. Keep
+    # both out of batch output and surface the diagnostic at the source line.
+    diagnostic = StringIO()
+    with redirect_stderr(diagnostic), redirect_stdout(diagnostic):
+        try:
+            command = parser.parse_args(words)
+        except SystemExit as error:
+            if not error.code:
+                raise BrainError("help is not a batch operation; use brain task <action> --help") from None
+            raise BrainError(diagnostic.getvalue().strip()) from None
+    if command.action == "batch":
+        raise BrainError("a batch cannot contain another batch")
+    return command
+
+
+def batch_commands(parser, lines, *, from_stdin):
+    stdin_user = "the batch" if from_stdin else None
+    number = 1
+    try:
+        for raw in lines:
+            command = parse_task_line(parser, raw)
+            if command is not None:
+                if getattr(command, "body_file", None) == "-":
+                    if stdin_user is not None:
+                        raise BrainError(f"--body-file - cannot read stdin; {stdin_user} already uses it")
+                    stdin_user = f"line {number}"
+                yield number, command
+            number += 1
+    except (BrainError, OSError, ValueError) as error:
+        raise BrainError(f"line {number}: {error}") from None
+
+
+def task_batch(client, args, parser):
+    plan = []
+    count = 0
+    stdin = args.file == "-"
+    try:
+        source = nullcontext(sys.stdin.buffer) if stdin else open(args.file, "rb")
+        with source as lines:
+            for number, command in batch_commands(parser, lines, from_stdin=stdin):
+                count += len(command.refs) if command.action == "done" else 1
+                if count > brain_tasks.BATCH_LIMIT:
+                    raise BrainError(f"a batch may contain at most {brain_tasks.BATCH_LIMIT} operations")
+                plan.append((number, command))
+    except OSError as error:
+        raise BrainError(f"cannot read task batch: {error}") from None
+
+    # Resolving a body may open a file or block on stdin. Do it only once the
+    # whole plan fits and ownership of stdin is unambiguous.
+    operations = []
+    for number, command in plan:
+        try:
+            for operation in task_operations(command, batch=True):
+                operation["line"] = number
+                operations.append(operation)
+        except (BrainError, OSError, ValueError) as error:
+            raise BrainError(f"line {number}: {error}") from None
+    body = {"operations": operations, "dry_run": args.dry_run}
+    if args.client_id is not None:
+        body["client_id"] = args.client_id
+    return client.call("POST", "/v1/tasks/batch", body=body)
+
+
+def main():
+    try:
+        command()
+    except BrainError as error:
+        sys.exit(f"brain: {error}")
+
+
+def command():
+    parser = argparse.ArgumentParser(prog="brain", description="Shared memory for people and agents. "
+                                     "Start with `brain guide`.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--json", action="store_true", help="print the service's JSON")
+    parser.add_argument("--owner", action="store_true", help="act with the owner token (owner trust)")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    commands.add_parser("guide", help="how and when to use brain (read this first)")
+    commands.add_parser("whoami", help="this token's actor and trust, and the tags it may hide a record with")
+    commands.add_parser("kinds", help="node kinds, edge types and the tags that hide a record")
+
+    p = commands.add_parser("search", help="search: words, tag:x, kind:x, task:YYYYMMDD-HHMMSS, and, or, not, ( ), *")
+    p.add_argument("query", nargs="+")
+    p.add_argument("--kind")
+    p.add_argument("-n", "--limit", type=int, default=10)
+    p.add_argument("--deleted", action="store_true", help="include deleted nodes")
+
+    commands.add_parser("tag", help="add and remove tags on all a search finds: tag +a -b [--dry-run] -- QUERY")
+
+    p = commands.add_parser("recent", help="recently written nodes")
+    p.add_argument("--kind")
+    p.add_argument("--tag", help="only nodes that carry this tag")
+    p.add_argument("--session", help="only nodes written in this session")
+    p.add_argument("-n", "--limit", type=int, default=20)
+
+    p = commands.add_parser("wake", help="the memories to start a session with")
+    p.add_argument("--lines", type=int, help="how many memories (default 96)")
+    p.add_argument("--max-bytes", type=int, help="drop the lowest-ranked lines to fit")
+    p.add_argument("--project", help="rank this project's memories first (default: the git repository)")
+
+    p = commands.add_parser("show", help="a node with its identifiers and links")
+    p.add_argument("ref", help="node id or scheme:value identifier")
+    p.add_argument("--history", action="store_true", help="also print earlier versions")
+
+    def content_options(p):
+        p.add_argument("--body", help="body text")
+        p.add_argument("--body-file", help="read the body from a file, or - for stdin")
+        p.add_argument("--prop", action="append", metavar="KEY=VALUE",
+                       help="set a property (VALUE is parsed as JSON when it can be)")
+        p.add_argument("--props-json", help="properties as a JSON object")
+        p.add_argument("--id", action="append", dest="ids", metavar="SCHEME:VALUE",
+                       help="attach an external identifier (doi:..., url:..., org-id:...)")
+        p.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG",
+                       help="a tag to file it under (repeatable); `brain whoami` lists the tags that hide a record")
+        p.add_argument("--occurred", help="when it happened (ISO 8601), if not now")
+
+    p = commands.add_parser("add", help="add a node")
+    p.add_argument("kind")
+    p.add_argument("title", nargs="?")
+    content_options(p)
+    p.add_argument("--link", action="append", metavar="TYPE:REF",
+                   help="link the new node to REF (repeatable), e.g. about:<id>")
+    p.add_argument("--force", action="store_true",
+                   help="add a memory even though similar ones exist")
+
+    p = commands.add_parser("cat", help="print a record's body exactly as brain holds it")
+    p.add_argument("ref", help="node id or scheme:value identifier")
+
+    p = commands.add_parser("new", help="write a new note in $VISUAL or $EDITOR")
+    p.add_argument("title", nargs="+")
+    p.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG",
+                   help="a tag to file it under (repeatable); without one, the tags in BRAIN_NOTE_TAGS")
+
+    p = commands.add_parser("edit", help="change a node (keeps the old version); with no options,"
+                            " edit its body in $VISUAL or $EDITOR")
+    p.add_argument("ref")
+    p.add_argument("--title")
+    content_options(p)
+    p.add_argument("--unset", action="append", metavar="KEY", help="remove a property")
+    p.add_argument("--untag", action="append", metavar="TAG", help="remove a tag (repeatable)")
+    p.add_argument("--kind")
+    p.add_argument("--trust", choices=["external", "agent", "owner"],
+                   help="set trust (raising it to owner needs --owner)")
+    p.add_argument("--delete", action="store_true", help="tombstone the node")
+    p.add_argument("--undelete", action="store_true")
+    p.add_argument("--expect-revision", type=int,
+                   help="fail instead of overwriting if someone else changed it first")
+
+    p = commands.add_parser("link", help="add an edge: SRC TYPE DST")
+    p.add_argument("src")
+    p.add_argument("type")
+    p.add_argument("dst")
+    p.add_argument("--key", help="tells parallel edges of one type apart")
+    p.add_argument("--confidence", type=float, help="for inferred edges, 0..1")
+    p.add_argument("--method", help="manual (default), agent, embedding, ...")
+
+    p = commands.add_parser("import", help="coding sessions from Claude Code, Codex and omp logs")
+    p.add_argument("--harness", action="append", choices=list(brain_import.LOGS),
+                   help="only this harness's logs (repeatable; default all)")
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    p.add_argument("--state", type=Path, default=state_home / "brain" / "import.json",
+                   help="what was already read (default %(default)s)")
+    p.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG", required=True,
+                   help="a tag for the sessions and their messages (repeatable, at least one). A session"
+                   " brain already holds keeps its own tags, and its new messages carry them too. A hiding"
+                   " tag needs a token cleared for it (`brain whoami` lists those you may use)")
+    p.add_argument("--rate-kib", type=int, default=256, help="send at most this many KiB a second")
+    p.add_argument("--dry-run", action="store_true", help="list the sessions that would be sent")
+
+    p = commands.add_parser("unlink", help="retract an edge by its id")
+    p.add_argument("edge")
+
+    def task_options(p):
+        p.add_argument("--state", choices=["todo", "next", "waiting", "hold", "someday", "done", "cancelled"])
+        p.add_argument("--priority", "-p", choices=["A", "B", "C", "none"])
+        p.add_argument("--due", help="YYYY-MM-DD or YYYY-MM-DDTHH:MM; none clears it")
+        p.add_argument("--scheduled", help="when to start or do it; none clears it")
+        p.add_argument("--recur", help="Org interval (+1w, ++1d, .+1m), weekdays (tue,thu), or up to 366 fixed dates "
+                       "(dates:2026-12-04,2026-12-18); none clears it")
+        p.add_argument("--tag", "-t", action="append", dest="tags", help="a tag (repeatable)")
+        p.add_argument("--waiting-on", help="who or what it waits on; none clears it")
+        p.add_argument("--checklist-source", metavar="REF", help="copy a held note's steps now and on repeat; none detaches it")
+        p.add_argument("--body", help="notes")
+        p.add_argument("--body-file", help="read the notes from a file, or - for stdin")
+
+    task_parser = commands.add_parser("task", help="add or change tasks individually or in a batch")
+    actions = task_parser.add_subparsers(dest="action", required=True)
+    a = actions.add_parser("add", help="add a task")
+    a.add_argument("title", nargs="+")
+    task_options(a)
+    a.add_argument("--client-id", help="makes a retried add return the first one's task")
+    a = actions.add_parser("set", help="change a task")
+    a.add_argument("ref", help="task:YYYYMMDD-HHMMSS, a node id, or its short id")
+    a.add_argument("--title")
+    task_options(a)
+    a.add_argument("--untag", action="append", metavar="TAG", help="remove a tag (repeatable)")
+    a.add_argument("--apply-checklist", action="store_true", help="refresh the task's steps from its note now")
+    a.add_argument("--base-revision", type=int, help="merge changes against this revision")
+    a.add_argument("--expect-revision", type=int)
+    a.add_argument("--delete", action="store_true")
+    a = actions.add_parser("done", help="mark tasks done (a repeating one moves to its next date)")
+    a.add_argument("refs", nargs="+")
+    a.add_argument("--cancel", action="store_true", help="cancelled instead of done")
+    a = actions.add_parser("batch", help="apply a file of task commands as one transaction")
+    a.add_argument("file", nargs="?", default="-", metavar="FILE",
+                   help="one shell-quoted add/set/done per line; - or omitted for stdin")
+    a.add_argument("--dry-run", action="store_true", help="preview without saving changes")
+    a.add_argument("--client-id", metavar="PREFIX", help="derive stable client ids for adds without their own")
+
+    p = commands.add_parser("tasks", help="list tasks, all or those a search finds")
+    p.add_argument("query", nargs="*", help="as for search: words, tag:x, task:YYYYMMDD-HHMMSS, and, or, not")
+    p.add_argument("--state", default="open", help="open (default), closed, all, or states with commas")
+    p.add_argument("--tag", help="only tasks that carry this tag")
+    p.add_argument("-n", "--limit", type=int, default=100)
+
+    p = commands.add_parser("agenda", help="overdue, then due or scheduled by day, then next actions")
+    p.add_argument("--from", dest="start", help="first day, YYYY-MM-DD (default today, UTC)")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--tag", help="only tasks that carry this tag")
+    p.add_argument("--projections", action=argparse.BooleanOptionalAction,
+                   help="show later occurrences of repeating tasks (default: on for text, off for JSON)")
+
+    p = commands.add_parser("changes", help="writes after a cursor, oldest first (the change feed)")
+    p.add_argument("--after", default="0", help="a cursor from an earlier answer, or now")
+    p.add_argument("--kind", help="only these node kinds, with commas")
+    p.add_argument("--wait", type=int, default=0, help="seconds to wait for a change when there is none")
+    p.add_argument("--follow", action="store_true", help="keep printing changes as they come")
+    p.add_argument("-n", "--limit", type=int, default=100)
+
+    p = commands.add_parser("export", help="tasks as an Org file, or references as BibLaTeX (read-only copies)")
+    p.add_argument("format", choices=["org", "bib"])
+    p.add_argument("--state", default="all", help="tasks: open, closed or all (default)")
+    p.add_argument("--tag", help="tasks: only those that carry this tag")
+    p.add_argument("-o", "--output", help="write here (atomically) instead of to stdout")
+
+    p = commands.add_parser("import-tasks", help="Org files, VTODOs and control-panel tasks, once")
+    p.add_argument("sources", nargs="+", metavar="SOURCE[=TAG,TAG]",
+                   help="an Org file or directory, a directory of .ics files, or a tasks.json; the tags"
+                   " go on each of its tasks beside the task's own")
+    p.add_argument("--apply", action="store_true", help="write; without it, only report")
+    p.add_argument("--report", help="also write the full report here as JSON")
+
+    p = commands.add_parser("import-nodes", help="references and flashcards from the old nodes database's JSON export, once")
+    p.add_argument("export", type=Path)
+    p.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG", default=[],
+                   help="a tag for the imported nodes (repeatable)")
+    p.add_argument("--flashcards", action="store_true", help="also import the flashcards")
+    p.add_argument("--rate-kib", type=int, default=256, help="send at most this many KiB a second")
+    p.add_argument("--apply", action="store_true", help="write; without it, only report")
+
+    p = commands.add_parser("zotero-connector", help="serve the Zotero Connector's local protocol, saving into brain")
+    p.add_argument("--listen", default="127.0.0.1", help="address (default %(default)s)")
+    p.add_argument("--port", type=int, default=23119, help="port; the extension uses %(default)s")
+    p.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG", default=[],
+                   help="a tag for saved references (repeatable)")
+
+    # `brain tag` reads its own words: -b there removes a tag and is no option.
+    argv = sys.argv[1:]
+    at = next((i for i, word in enumerate(argv) if not word.startswith("-")), None)
+    retag = None
+    if at is not None and argv[at] == "tag" and not {"-h", "--help"} & {*argv[at + 1:]}:
+        retag, argv = retag_words(argv[at + 1:]), argv[:at + 1]
+    args = parser.parse_args(argv)
+
+    if args.command == "guide":
+        print(GUIDE.read_text())
+        return
+
+    client = Client(args.owner)
+    out = None
+
+    if args.command == "whoami":
+        out = client.call("GET", "/v1/whoami")
+        if not args.json:
+            print(f"{out['actor_name']} (token {out['token']}): trust {out['trust']}")
+            print(hiding_text(out["hiding"]))
+    elif args.command == "kinds":
+        out = client.call("GET", "/v1/kinds")
+        if not args.json:
+            print("kinds:")
+            for k in out["kinds"]:
+                print(f"  {k['name']:<10} {k['description']}" + ("  (immutable)" if k["immutable"] else ""))
+            print("edge types (forwards / backwards):")
+            for t in out["edge_types"]:
+                print(f"  {t['name']:<12} / {t['inverse'] or t['name']:<14} {t['description']}")
+            print(hiding_text(out["hiding"]))
+    elif args.command in ("search", "recent"):
+        query = {"limit": args.limit, "kind": args.kind}
+        if args.command == "search":
+            query.update(q=" ".join(args.query), deleted="1" if args.deleted else None)
+        else:
+            query.update(session=args.session, tag=args.tag)
+        out = client.call("GET", f"/v1/{args.command}", query)
+        if not args.json:
+            print(brain_format.results(out["results"]))
+    elif args.command == "tag":
+        if retag is None:
+            parser.parse_args(["tag", "--help"])
+        out = client.call("POST", "/v1/tag", body=retag)
+        if not args.json:
+            left = [f"{out[key]} {what}" for key, what in (("unchanged", "already read so"),
+                                                           ("refused", "are not yours to change")) if out[key]]
+            print(f"{'would retag' if out['dry_run'] else 'retagged'} {out['changed']} of {out['matched']} records"
+                  + (f" ({', '.join(left)})" if left else ""))
+    elif args.command == "wake":
+        out = client.call("GET", "/v1/wake", {"lines": args.lines, "project": args.project or project_name()})
+        if not args.json:
+            print(brain_format.wake(out, args.max_bytes))
+    elif args.command == "show":
+        nid = client.resolve(args.ref)
+        out = client.call("GET", f"/v1/nodes/{nid}")
+        if args.history:
+            out["history"] = client.call("GET", f"/v1/nodes/{nid}/history")["revisions"]
+        if not args.json:
+            print(brain_format.node(out, out.get("history", ())))
+    elif args.command == "add":
+        links = []
+        for link in args.link or []:
+            rel, sep, ref = link.partition(":")
+            if not sep:
+                sys.exit(f"brain: --link takes TYPE:REF, not {link!r}")
+            links.append({"type": rel, "to": client.resolve(ref)})
+        props = parse_props(args.prop, args.props_json)
+        if args.kind == "memory" and "project" not in props and project_name():
+            props["project"] = project_name()
+        body = {
+            "kind": args.kind,
+            "title": args.title,
+            "body": read_body(args),
+            "props": props,
+            "force": args.force,
+            "tags": args.tags or [],
+            "occurred_at": args.occurred,
+            "identifiers": parse_identifiers(args.ids),
+            "links": links,
+        }
+        out = client.call("POST", "/v1/nodes", body=body)
+        if not args.json:
+            print(brain_format.results([out]))
+    elif args.command == "cat":
+        node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
+        if file_note(node):
+            sys.exit(file_note(node))
+        if node["body"] is None:
+            sys.exit(f"brain: {node['id']} has no body")
+        sys.stdout.buffer.write(node["body"].encode())
+        sys.stdout.flush()
+        return
+    elif args.command == "new":
+        command = editor()
+        text, path = edit_text(command, "")
+        if not text.strip():
+            discard(path)
+            sys.exit("brain: nothing was written, so no note was made")
+        # Without an answer from the service (a timeout, a connection reset, an
+        # answer cut short, Ctrl-C) the note may have been made all the same.
+        unsure = (f"brain: the note may not have been saved, or may have been: look with brain recent"
+                  f" before sending its text again; it is in {path}")
+        try:
+            out = client.call("POST", "/v1/nodes", body={"kind": "note", "title": " ".join(args.title),
+                                                         "body": text, "tags": note_tags(args)})
+        except BrainError as error:
+            if error.status is None:
+                sys.exit(f"brain: {error}\n{unsure}")
+            hint = ("\nbrain: a private note needs the owner token: brain --owner new ..."
+                    if error.status == 403 and not args.owner else "")
+            sys.exit(f"brain: {error}\nbrain: the note was not saved; its text is in {path}{hint}")
+        except BaseException:
+            print(unsure, file=sys.stderr)
+            raise
+        discard(path)
+        if not args.json:
+            print(brain_format.results([out]))
+    elif args.command == "edit" and all(value is None or value is False for key, value in vars(args).items()
+                                        if key not in ("json", "owner", "command", "ref")):
+        command = editor()
+        node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
+        if file_note(node):
+            sys.exit(file_note(node))
+        if node["deleted_at"]:
+            sys.exit(f"brain: {node['id']} is deleted; brain edit {args.ref} --undelete restores it")
+        before = node["body"] or ""
+        text, path = edit_text(command, before)
+        if text == before:
+            discard(path)
+            print("unchanged: nothing was sent")
+            return
+        try:
+            out = client.call("PATCH", f"/v1/nodes/{node['id']}",
+                              body={"body": text, "expect_revision": node["revision"]})
+        except BrainError as error:
+            if error.status == 409:
+                sys.exit(f"brain: {error}\nbrain: the record changed meanwhile, so nothing was saved;"
+                         f" your text is in {path}")
+            sys.exit(f"brain: {error}\nbrain: nothing was saved; your text is in {path}")
+        except BaseException:
+            print(f"brain: nothing was saved; your text is in {path}", file=sys.stderr)
+            raise
+        discard(path)
+        if not args.json:
+            print(f"{brain_format.results([out])}  (revision {out['revision']})")
+    elif args.command == "edit":
+        nid = client.resolve(args.ref)
+        body = {}
+        for field, value in (("title", args.title), ("kind", args.kind), ("add_tags", args.tags),
+                             ("remove_tags", args.untag), ("trust", args.trust), ("occurred_at", args.occurred)):
+            if value is not None:
+                body[field] = value
+        text = read_body(args)
+        if text is not None:
+            body["body"] = text
+        props = parse_props(args.prop, args.props_json)
+        if props:
+            body["set_props"] = props
+        if args.unset:
+            body["unset_props"] = args.unset
+        if args.ids:
+            body["identifiers"] = parse_identifiers(args.ids)
+        if args.delete or args.undelete:
+            body["deleted"] = bool(args.delete)
+        if args.expect_revision is not None:
+            body["expect_revision"] = args.expect_revision
+        out = client.call("PATCH", f"/v1/nodes/{nid}", body=body)
+        if not args.json:
+            print(f"{brain_format.results([out])}  (revision {out['revision']})")
+    elif args.command == "link":
+        body = {"src": client.resolve(args.src), "type": args.type, "dst": client.resolve(args.dst),
+                "key": args.key, "confidence": args.confidence, "method": args.method}
+        out = client.call("POST", "/v1/edges", body={k: v for k, v in body.items() if v is not None})
+        if not args.json:
+            print(f"edge {out['id']} ({out['trust']} trust)")
+    elif args.command == "import":
+        failed = brain_import.run(client, BrainError, args.harness or list(brain_import.LOGS), args.state,
+                                  args.rate_kib * 1024, args.dry_run, args.tags)
+        if failed:
+            sys.exit(1)
+        return
+    elif args.command == "unlink":
+        out = client.call("POST", f"/v1/edges/{args.edge}/retract")
+        if not args.json:
+            print(f"retracted edge {out['id']}")
+    elif args.command == "task" and args.action == "batch":
+        out = task_batch(client, args, task_parser)
+        if not args.json:
+            print(brain_format.task_batch(out))
+    elif args.command == "task":
+        out = task_command(client, args)
+        if args.action == "set" and args.delete and out["deleted_at"]:
+            out["deleted"] = True
+            if not args.json:
+                print(f"deleted task:{out['number']}  {out['title']}")
+        elif not args.json:
+            print("\n".join(brain_format.task_line(t) + "".join(f"\n  clash on {c['field']}: was {c['was']!r}"
+                                                               for c in t.get("clashes", ()))
+                            for t in (out if isinstance(out, list) else [out])))
+    elif args.command == "tasks":
+        out = client.call("GET", "/v1/tasks", {"state": args.state, "tag": args.tag,
+                                                "q": " ".join(args.query) or None, "limit": args.limit})
+        if not args.json:
+            print(brain_format.tasks(out["tasks"]))
+    elif args.command == "agenda":
+        project = not args.json if args.projections is None else args.projections
+        out = client.call("GET", "/v1/agenda", {"from": args.start, "days": args.days, "tag": args.tag,
+                                                "projections": "1" if project else None})
+        if not args.json:
+            print(brain_format.agenda(out))
+    elif args.command == "changes":
+        cursor = args.after
+        while True:
+            out = client.call("GET", "/v1/changes", {"after": cursor, "kind": args.kind, "limit": args.limit,
+                                                     "wait": 50 if args.follow else args.wait or None})
+            for change in out["changes"]:
+                if args.json:
+                    print(json.dumps(change, ensure_ascii=False, default=str), flush=True)
+                elif "node" in change:
+                    node = change["node"]
+                    print(f"{change['cursor']} {change['op']:<9} {node['kind']:<9} "
+                          f"{brain_format.record_ref(node)} {node['title'] or '(untitled)'}", flush=True)
+                else:
+                    edge = change["edge"]
+                    print(f"{change['cursor']} {change['op']:<9} edge      {brain_format.short_id(edge['src'])} "
+                          f"{edge['type']} {brain_format.short_id(edge['dst'])}", flush=True)
+            cursor = out["cursor"]
+            if not args.follow:
+                if not args.json:
+                    print(f"cursor {cursor}", file=sys.stderr)
+                return
+    elif args.command == "export":
+        if args.format == "bib":
+            # The change feed is never pruned, so from the start it holds every reference, each as
+            # it is now. Pruning it would silently drop old references from the file.
+            references, cursor = {}, "0"
+            while True:
+                page = client.call("GET", "/v1/changes", {"after": cursor, "kind": "reference", "limit": 200})
+                for change in page["changes"]:
+                    references[change["node"]["id"]] = change["node"]
+                if not page["changes"]:
+                    break
+                cursor = page["cursor"]
+            text = brain_bib.export([n for n in references.values() if not n["deleted_at"]])
+        else:
+            tasks = []
+            while True:
+                page = client.call("GET", "/v1/tasks", {"state": args.state, "tag": args.tag, "limit": 200,
+                                                        "offset": len(tasks)})["tasks"]
+                tasks += page
+                if len(page) < 200:
+                    break
+            tasks.sort(key=lambda t: brain_format.task_order(t))
+            text = brain_org.export(tasks, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        if args.output:
+            target = Path(args.output)
+            partial = target.with_name(f".{target.name}.partial")
+            partial.write_text(text)
+            partial.replace(target)
+        else:
+            print(text)
+        return
+    elif args.command == "import-nodes":
+        export = json.loads(args.export.read_text())
+        if brain_nodes_import.run(client, BrainError, export, args.tags, args.apply, args.rate_kib * 1024,
+                                  args.flashcards):
+            sys.exit(1)
+        return
+    elif args.command == "zotero-connector":
+        brain_zotero.run(client, BrainError, args.listen, args.port, args.tags)
+        return
+    elif args.command == "import-tasks":
+        report = brain_task_import.run(client, BrainError, args.sources, args.apply, args.report)
+        print(brain_task_import.summary(report, args.apply))
+        if report["invalid"]:
+            sys.exit(1)
+        return
+
+    if args.json:
+        json.dump(out, sys.stdout, indent=2, ensure_ascii=False, default=str)
+        print()
+
+
+if __name__ == "__main__":
+    main()

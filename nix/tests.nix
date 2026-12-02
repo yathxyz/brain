@@ -1,0 +1,29 @@
+# brain's tests (../tests) against a throwaway PostgreSQL in the build
+# sandbox: the service, its CalDAV face, the command line and the task
+# importer, with the database's own row-level security and triggers.
+{
+  lib,
+  callPackage,
+  runCommand,
+  postgresql_18,
+  python3,
+}: let
+  brain = callPackage ../package.nix {};
+  postgresql = postgresql_18.withPackages (ps: [ps.pgvector]);
+  python = python3.withPackages (ps: [ps.psycopg ps.pytest]);
+  src = lib.fileset.toSource {
+    root = ./..;
+    fileset = lib.fileset.unions [../src ../tests];
+  };
+in
+  runCommand "brain-tests" {
+    nativeBuildInputs = [postgresql python];
+  } ''
+    # Check the installed launcher offline, before starting the test service.
+    env -i ${brain}/bin/brain --version >version.out 2>version.err
+    diff -u <(echo "brain ${brain.version}") version.out
+    diff -u /dev/null version.err
+    export HOME=$TMPDIR PYTHONDONTWRITEBYTECODE=1
+    python -m pytest -q -p no:cacheprovider ${src}/tests
+    touch $out
+  ''

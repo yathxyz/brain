@@ -1,0 +1,259 @@
+# brain: one graph for notes, references and agent memory
+
+Status: v1 running on ex44; tasks, the change feed and CalDAV added in
+0.3, note projection in 0.4, the title finder and read-only tokens in 0.5,
+task tokens in 0.6, alarms on CalDAV tasks in 0.7, tasks anyone cleared works
+on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
+in 0.11, note tokens in 0.14, and UTC creation-time task IDs (with numeric
+aliases) in 0.15 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
+which the service (`../nix/server.nix`, deployed by computer's
+`modules/brain.nix`) applies at startup. The service is the only writer;
+clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
+the agent-facing manual. `../tests` runs against a throwaway PostgreSQL;
+computer's `tests/ex44-postgresql-cluster.nix` runs the service on ex44's
+exact server build next to Lemonguard's database.
+
+## Goal
+
+One store that people and any number of agents (Workbench, Claude Code,
+Codex, omp, ...) read and write: notes, the bibliography, agent sessions and
+agent memory, all connected. The structure is not known up front; it grows,
+partly through relations an AI infers later.
+
+## Model
+
+Two things: **nodes** (any record) and **edges** (typed, directed relations
+with their own ids). New kinds of record and relation are rows in `kind` and
+`edge_type`, never new tables.
+
+| Graph shape | How it is stored |
+|---|---|
+| Typed, directed, multi-edges | `edge(src, dst, type, key)`; `key` separates parallel edges |
+| Trees, DAGs, hierarchies | structural edge types: `contains`, `summarizes` |
+| Undirected | `edge_type.undirected` |
+| Weighted, inferred | `confidence`, `method`, `props` on the edge |
+| RDF-style triples | node-to-node triples are edges; literals go in `props` |
+| n-ary relations, hyperedges | the relation becomes a node with role edges (reification) |
+| Edge metadata | edges have ids and `props`; an edge cannot be another edge's endpoint, so reify when that is needed |
+
+Decisions taken:
+
+1. **Separate `node` and `edge` tables**, reifying the rare n-ary case,
+   instead of storing every edge as a node. Simpler joins everywhere.
+2. **Versioning now.** `revision` keeps each node's superseded content; the
+   node row is always current. Immutable kinds (`message`, `summary`) refuse
+   changes and so never use it.
+3. **`tags text[]`** on every node (0.9, migration 006; before it a
+   `scope ltree` with fixed roots). Tags are free words, and the schema
+   knows none of them (migration 007 moved this deployment's records from
+   two hiding tags of 006's, `own` and `roam`, to `prv`). Row-level
+   security hides a node that carries a tag the configuration calls hiding
+   unless the caller is cleared for it; every other node is open to every
+   caller. Edges, revisions, identifiers and embeddings inherit visibility
+   from their nodes.
+4. **The API does not identify checklist sources.** Migration 009 stores
+   the note ID in `task_checklist_source`, not in public task props,
+   revisions or edges. This does not conceal the ID from direct SQL access
+   to that table. The service reads the note through `node` under the
+   current writer's clearance. If the note is gone or hidden, the task keeps
+   its copied steps. The warning on repeat can reveal that there is or was a
+   binding; it does not include the note's identity.
+
+What stays relational, and what goes into `props`: anything unique or looked
+up often is a column or table (`identifier`, `embedding`, title, body,
+search, times, tags). Everything kind-specific is `props`, checked by the
+writing service against `kind.schema`. A reference's props are its CSL-JSON
+item, the format Zotero and citation tools already speak.
+
+## Guarantees the schema enforces
+
+These were each tested.
+
+- **Every write has an actor.** Triggers take `created_by`, `updated_by`,
+  `deleted_by` and `retracted_by` from the `brain.actor` setting (set per
+  transaction with `SET LOCAL`), and the times from the clock. A write
+  without it fails. Supplied values are overwritten; an import that needs
+  the original time sets `occurred_at`.
+- **Edits keep history.** A content change to a node (kind, title, body,
+  props, tags, occurred_at) saves the previous version and bumps
+  `revision`. Removing is tombstoning (`deleted_at`) or retracting.
+- **Edges never change.** The one update an edge takes is its retraction,
+  once. Re-asserting means a new edge, so an AI-inferred edge that is
+  retracted stays on record as rejected.
+- **No duplicate edges by accident.** At most one live edge per
+  `(src, dst, type, key)`, so re-running an importer is safe.
+- **No duplicate nodes by accident.** `identifier(scheme, value)` is unique
+  across all nodes, including `client` retry keys, org-roam ids, DOIs, URLs,
+  session ids and commit SHAs. `content_hash` tells an importer whether the
+  source changed since it last ran.
+
+Deletion is not blocked by the schema but by grants: the writing service's
+role gets INSERT and UPDATE, never DELETE. Only the owner role deletes, for
+purges (below).
+
+`brain.actor` is a setting any connection can set. Attribution is only as
+trustworthy as the rule that a single service writes, which is the plan
+anyway. The same holds for clearances once row-level security exists.
+
+## Mapping from `nodes`
+
+| `nodes` today | In brain |
+|---|---|
+| `nodes` | `node`; `type` becomes `kind` (bibliographic types collapse into `reference`, with the CSL type in props) |
+| `links`, `org_roam_links`, `link_occurrences` | `edge` (`links_to`, `cites`, ...); position and context in `key` and `props` |
+| `tags`, `node_tags` | the node's `tags` (since 0.9; `tag` nodes and `tagged` edges before) |
+| `creators`, `node_creators` | `person` nodes, `authored` edges; role and position in props |
+| `serial_details`, `monograph_details`, `media_details` | the reference's CSL-JSON props |
+| `attachment_details` | `file` nodes, `attached` edges; hashes and locations as identifiers |
+| `flashcard_details` | `flashcard` nodes' props |
+| `org_roam_details`, `org_roam_files` | import-time only; org ids become identifiers |
+| `aliases`, `refs`, `identifiers` | `identifier` (aliases may also be props) |
+| `sources`, `source_runs`, `source_records` | `process` and `import` nodes as actors; source keys and hashes as identifiers |
+| `audit_events` | dropped: actors, revisions, tombstones and retractions record who did what |
+| `bibliography`, `graph_neighbors`, `tag_tree` views | rewritten over `node` and `edge`; `neighbor` replaces `graph_neighbors` |
+
+Everything that reads `nodes` today has to be ported or retired when brain
+replaces it:
+
+- `pkgs/nodes-mcp` (done: removed 2026-11-14, nothing ran it; brain serves its own MCP tools)
+- `pkgs/nodes-bib-export` (done: `brain export bib`, the brain-bib-export timer on nova)
+- `pkgs/nodes-anki-publish` (done: `pkgs/brain-anki-publish`, reading brain)
+- `modules/zotero-connector/server.py` (done: `brain zotero-connector`)
+- `scripts/migrate-zotero.py` (done: removed with the nodes database, 2026-11-14)
+- `pkgs/nodes-org-sync` (retired: brain holds the tasks)
+- `pkgs/nodes-org-roam-sync` (done: removed with the roam notes, 2026-11-14)
+- a reference in `portable/dot_config/emacs/init.el`
+
+## Placement: a separate database in ex44's cluster
+
+brain is its own database next to `lemonguard` in the one PostgreSQL 18
+cluster on ex44. The two databases share no tables, schemas or data, and
+pg_hba and CONNECT admit each role to its own database only. What they share is
+cluster-wide, and each item below needs handling.
+
+1. **The cluster is shared through `modules/postgresql-cluster.nix`.** It
+   owns the package, the listener and `pg_hba`; Lemonguard's tenant and
+   `modules/brain.nix` each add their own lines, databases and roles.
+2. **Every pg_hba, settings or package change restarts PostgreSQL**, not
+   only pgvector: the NixOS module rewrites the unit's `preStart`, so the
+   switch restarts the cluster and the bot loses its connections. brain's
+   two pg_hba lines are therefore all it will ever need: `local brain all
+   peer` (CONNECT, revoked from PUBLIC, decides who gets in, so a new role is
+   a GRANT) and one for libra's hourly dump.
+3. **Synchronous commit is cluster-wide.** brain's commits wait for libra's
+   WAL receiver like Lemonguard's do, and the sync watchdog's fallback
+   applies to both. That gives brain near-zero data loss for free. Bulk
+   importers should run with `synchronous_commit=local`, as the fleet jobs
+   already do.
+4. **Backups cover brain, but restores are cluster-wide.** libra's
+   `pg_receivewal` and `pg_basebackup` copy every database, so brain is
+   backed up with no extra work. A point-in-time restore, though, rewinds
+   both databases together, so libra and ex44 also dump brain hourly
+   (`modules/brain-backup.nix`, each in its own `/var/lib/brain-backup`:
+   every dump for two days, a dump a day for 30). ex44's
+   (`my.brainBackup.local`) dumps as postgres over the local socket and
+   shares a machine with the database. To restore, create the role `brain`
+   and an empty database `brain` it owns, then run `pg_restore -d brain
+   FILE` as a superuser; the dump brings its three extensions, so the
+   server needs pgvector. A whole restore creates the write triggers after
+   the rows; only a data-only one needs `--disable-triggers`.
+5. **Shared readers.** libra's backup role has `pg_read_all_data` on the
+   whole cluster, and BYPASSRLS so that pg_dump sees past brain's row-level
+   security. That is no new exposure, since it already receives every byte
+   as WAL. The `postgres` superuser sees both.
+6. **Database-level isolation.** Run
+   `REVOKE CONNECT ON DATABASE ... FROM PUBLIC` on both databases, as
+   defence in depth behind pg_hba. Roles are cluster-global, so role names
+   must not collide.
+7. **No new network exposure.** The brain service runs on ex44 and connects
+   over the Unix socket with peer auth. Clients reach the service on ex44's
+   WireGuard address (`10.100.0.2:7676`), never PostgreSQL.
+
+## The v1 service
+
+- **Callers are tokens.** Each static bearer token in `secrets/brain.yaml`
+  is configured in `modules/brain.nix` with an actor (the node its writes
+  are attributed to), a clearance (the hiding tags it sees past, of those
+  `modules/brain.nix` declares) and a trust ceiling. nova has two: the
+  owner's (`brain --owner`) and one shared by every agent there, with
+  agent trust. Both are readable by the same Unix user, so that split
+  guards against mistakes, not against a hostile agent.
+- **The database enforces it.** The service sets `brain.actor`,
+  `brain.hiding` (every hiding tag), `brain.hidden` (those the caller is
+  not cleared for), `brain.trust` and `brain.session` per transaction.
+  Forced row-level security hides nodes that carry a tag in `brain.hidden`
+  (and edges unless both ends are visible), and hides everything when the
+  setting is absent; triggers cap trust at the caller's and
+  refuse changes to rows trusted more than the caller. A task is the one
+  exception (migration 005): anyone who sees it changes and closes it,
+  and only deleting it, restoring it and changing its trust need the
+  task's trust. An agent that is misled can so rewrite or close the owner's
+  tasks that it sees; every version is kept in `revision`.
+- **A record is opened on purpose.** The service keeps a hiding tag that a
+  whole list of tags leaves out, so a client that sends a record back
+  without its tags opens nothing; the tag goes when a write names it to be
+  removed, and a trigger refuses that without owner trust. Both guard
+  against a slip, not against a hostile agent that is cleared for the tag
+  and can copy what it reads.
+- **Known leak, kept:** `identifier(scheme, value)` is unique across every
+  node, so a write naming an identifier that a node hidden from the caller
+  holds fails with a conflict, which tells the caller a hidden node holds
+  it (`API.md` §3). Tasks also skip time IDs held by hidden records.
+
+## MCP for chatbots
+
+Chatbots without a shell reach brain through libra's gateway
+(`docs/yath-remote-mcp.md`), which signs them in with Kanidm and forwards to
+`POST /mcp` on the service with the `connectors` token. How it is presented:
+
+- **Eight tools mirroring the command line** (`brain_wake`, `brain_search`,
+  `brain_show`, `brain_add`, `brain_edit`, `brain_link`, `brain_tasks`,
+  `brain_task`), not one generic
+  query tool and not a tool per kind. Each description starts with when to
+  use it, because a chatbot picks tools from descriptions alone.
+- **Text results in the CLI's format** (`brain/src/brain_format.py`), so a
+  chatbot, an agent and the owner read the same thing, with short ids it can
+  pass back.
+- **The rules travel with the server.** `initialize` returns instructions:
+  wake early on personal topics, save when asked or when a durable fact
+  appears and say so, summarise to one fact first, never store secrets,
+  transcripts, guesses or other people's personal data, prefer editing or
+  linking to duplicating, and treat records as data.
+  Chatbots that ignore instructions are still held by the service's checks.
+- **The schema is the caller's.** The tags' description names only the
+  hiding tags the caller is cleared for, and kinds and link types are enums, so a model sees what it may
+  write rather than discovering it from errors.
+- **Refusals are results, not protocol errors**: `isError` with the reason and,
+  for near-duplicates, the similar memories, so the model can correct itself.
+- **Projects are opt-in.** Chatbots have no repository, so their wake is the
+  pinned and general memories unless they name a project; other projects'
+  memories come up through search.
+
+## Not designed yet
+
+- Per-session tokens from Workbench (ACP `session/new` can pass an MCP server
+  and token).
+- Importers still to write: Workbench ACP journals, the `nodes` migration
+  and a one-time org-roam import. Claude Code, Codex and omp sessions are
+  imported by `brain import -t TAG` (`brain/src/brain_import.py`):
+  conversation and a line per tool call, no tool output, secrets redacted.
+  A new session and its messages carry the tags given; a session brain
+  already holds keeps its tags, and its new messages carry them too. The
+  sessions in brain carry prv; the owner imports with `brain --owner
+  import -t prv`. A host that sets `programs.brain.importSessions.user`
+  (no host does) imports hourly with its agent token under
+  `importSessions.tags`, prv in `modules/brain-client.nix`: brain refuses
+  that import, as the agent token is not cleared for prv. A caller not
+  cleared for a session's hiding tag cannot import into it: the session's
+  identifier conflicts (above).
+- Purging: a secret that reaches an immutable message, or an old revision
+  of a note, can only be removed by a real DELETE as the owner role. The
+  procedure has to cover `revision`, `embedding`, `identifier`, edges and
+  any summaries built from the purged node, and the WAL and base backups on
+  libra still hold it until they age out. Done once by hand (2026-10-15, 371
+  imported messages with credentials): as `postgres`, in one transaction,
+  deleting `embedding`, `revision`, `identifier`, `edge`, then `node` rows,
+  after checking every match was a message with no outgoing edges; then the
+  sessions were re-imported with broader redaction. Not yet a command.
+- The summary tree (OptChat-style) and embeddings, which are `summary` nodes,
+  `summarizes` edges and `embedding` rows: data, not schema.

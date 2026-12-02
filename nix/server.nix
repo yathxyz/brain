@@ -1,0 +1,240 @@
+# The brain service and its database, as a NixOS module. It knows nothing of
+# the hosts it runs on: the deployment (computer's modules/brain.nix) says
+# where it listens, which tokens exist and where their files are, and which
+# backup role may dump the database.
+#
+# The service is the database's only writer. Callers present a bearer token;
+# each token names the actor its writes are attributed to, which of the tags
+# that hide a record it sees past, and the most its writes are trusted. A
+# record with no such tag is open to every token. The database enforces
+# those (row-level security, triggers), and the service applies the schema's
+# migrations at startup.
+#
+# Who gets into the database is decided by CONNECT, revoked from PUBLIC, so a
+# new role is a GRANT. pg_hba stays with the deployment: the default local
+# peer line is all the service needs.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
+  cfg = config.services.brain;
+  psql = "${config.services.postgresql.package}/bin/psql";
+
+  token = lib.types.submodule {
+    options = {
+      actor = {
+        kind = lib.mkOption {
+          type = lib.types.enum ["person" "agent"];
+          description = "The kind of node the token's writes are attributed to.";
+        };
+        name = lib.mkOption {
+          type = lib.types.str;
+          description = "That node's name.";
+        };
+      };
+      clearance = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = ''
+          The hiding tags (services.brain.hiding) whose records the token
+          reads and writes. Every token reads and writes what carries none.
+        '';
+      };
+      trust = lib.mkOption {
+        type = lib.types.enum ["external" "agent" "owner"];
+        description = "The most the token's writes are trusted.";
+      };
+      file = lib.mkOption {
+        type = lib.types.str;
+        description = "A file holding the token, readable by the service.";
+      };
+      projector = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether this is the note projector's token (edwind's): good for
+          POST /v1/projection and nothing else. No other token may project.
+        '';
+      };
+      readOnly = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether the token only reads: good for the GET routes under /v1 and
+          nothing else (no writes, no MCP, no CalDAV).
+        '';
+      };
+      tasks = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether the token is for tasks: good for /v1/tasks and /v1/agenda
+          and nothing else (no MCP, no CalDAV), and there for a task's own
+          fields only (no links, identifiers or other props).
+        '';
+      };
+      notes = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether the token is for notes: it finds and opens nodes and adds
+          and changes notes held in brain, with no other writes. It cannot
+          also be for tasks, read-only or the projector's.
+        '';
+      };
+    };
+  };
+
+  configFile = pkgs.writeText "brain.json" (builtins.toJSON {
+    listen = {inherit (cfg.listen) address port;};
+    inherit (cfg) database;
+    migrations = "${cfg.package}/share/brain/migrations";
+    inherit (cfg) hiding tokens;
+  });
+in {
+  options.services.brain = {
+    enable = lib.mkEnableOption "brain, the shared memory service";
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.callPackage ../package.nix {};
+      description = "The brain package.";
+    };
+    listen = {
+      address = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1";
+        description = "The address the service listens on.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 7676;
+        description = "The port the service listens on.";
+      };
+    };
+    database = lib.mkOption {
+      type = lib.types.str;
+      default = "host=/run/postgresql dbname=brain user=brain";
+      description = "libpq connection string of brain's database.";
+    };
+    hiding = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = {};
+      example = {prv = "the owner";};
+      description = ''
+        The tags that hide a record, each with who sees one, in words (told
+        to the callers that do). A record carrying such a tag is seen and
+        written only by tokens whose clearance lists every such tag on it.
+        Tags are otherwise free: brain's code names none.
+      '';
+    };
+    tokens = lib.mkOption {
+      type = lib.types.attrsOf token;
+      default = {};
+      description = "The bearer tokens the service accepts, by label.";
+    };
+    backupRole = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        A role that may connect and dump the database past its row-level
+        security (BYPASSRLS). It must exist already.
+      '';
+    };
+    after = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Units the service wants and starts after, such as the one bringing up its address.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions =
+      lib.mapAttrsToList (label: token: {
+        assertion = !token.notes || !(token.tasks || token.readOnly || token.projector);
+        message = "brain token ${label}: a note token cannot also be for tasks, read-only or the projector's.";
+      })
+      cfg.tokens;
+
+    services.postgresql = {
+      enable = lib.mkDefault true;
+      extensions = ps: [ps.pgvector];
+      ensureDatabases = ["brain"];
+      ensureUsers = [
+        {
+          name = "brain";
+          ensureDBOwnership = true;
+        }
+      ];
+    };
+
+    systemd.services.brain-postgres-setup = {
+      description = "Close brain's database to other roles and create its extensions";
+      requires = ["postgresql-setup.service"];
+      after = ["postgresql-setup.service"];
+      wantedBy = ["multi-user.target"];
+      # A synchronous standby must not hold up the setup.
+      environment.PGOPTIONS = "-c synchronous_commit=local";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = "postgres";
+        Group = "postgres";
+      };
+      script = ''
+        ${psql} -d brain -X -v ON_ERROR_STOP=1 <<'SQL'
+        REVOKE CONNECT, TEMPORARY ON DATABASE brain FROM PUBLIC;
+        ${lib.optionalString (cfg.backupRole != null) ''
+          GRANT CONNECT ON DATABASE brain TO ${cfg.backupRole};
+          ALTER ROLE ${cfg.backupRole} BYPASSRLS;
+        ''}CREATE EXTENSION IF NOT EXISTS ltree;
+        CREATE EXTENSION IF NOT EXISTS vector;
+        CREATE EXTENSION IF NOT EXISTS pg_trgm;
+        SQL
+      '';
+    };
+
+    users.users.brain = {
+      isSystemUser = true;
+      group = "brain";
+    };
+    users.groups.brain = {};
+
+    systemd.services.brain = {
+      description = "brain, the shared memory service";
+      requires = ["brain-postgres-setup.service"];
+      wants = cfg.after;
+      after = ["brain-postgres-setup.service" "postgresql.service"] ++ cfg.after;
+      wantedBy = ["multi-user.target"];
+      serviceConfig = {
+        ExecStart = "${cfg.package}/bin/brain-server ${configFile}";
+        User = "brain";
+        Group = "brain";
+        Restart = "always";
+        RestartSec = 5;
+        UMask = "0077";
+        CapabilityBoundingSet = [""];
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        NoNewPrivileges = true;
+        PrivateDevices = true;
+        PrivateTmp = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHome = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        ProtectSystem = "strict";
+        RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = ["@system-service" "~@privileged"];
+      };
+    };
+  };
+}
