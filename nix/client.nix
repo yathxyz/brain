@@ -18,11 +18,17 @@
     /run/current-system/sw/bin/brain wake 2>&1 \
       || echo "brain wake failed (above): memory was not loaded this session; that is not an empty memory."
   '';
+  loginConfig = pkgs.writeText "brain-login.json" (builtins.toJSON cfg.login);
   brainCommand = pkgs.writeShellScriptBin "brain" ''
-    export BRAIN_URL=''${BRAIN_URL:-${cfg.url}}
-    export BRAIN_TOKEN_FILE=''${BRAIN_TOKEN_FILE:-${cfg.tokenFile}}
+    export BRAIN_URL=''${BRAIN_URL:-${lib.escapeShellArg cfg.url}}
+    ${lib.optionalString (cfg.tokenFile != null) ''
+      export BRAIN_TOKEN_FILE=''${BRAIN_TOKEN_FILE:-${lib.escapeShellArg cfg.tokenFile}}
+    ''}
+    ${lib.optionalString (cfg.login != null) ''
+      export BRAIN_LOGIN_CONFIG=''${BRAIN_LOGIN_CONFIG:-${loginConfig}}
+    ''}
     ${lib.optionalString (cfg.ownerTokenFile != null) ''
-      export BRAIN_OWNER_TOKEN_FILE=''${BRAIN_OWNER_TOKEN_FILE:-${cfg.ownerTokenFile}}
+      export BRAIN_OWNER_TOKEN_FILE=''${BRAIN_OWNER_TOKEN_FILE:-${lib.escapeShellArg cfg.ownerTokenFile}}
     ''}
     ${lib.optionalString (cfg.noteTags != []) ''
       # Set, even to nothing, it is left as it is: BRAIN_NOTE_TAGS= makes notes with no tags.
@@ -61,13 +67,47 @@ in {
       description = "The service's URL, unless BRAIN_URL says otherwise.";
     };
     tokenFile = lib.mkOption {
-      type = lib.types.str;
-      description = "A file holding this host's agent token.";
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "A file holding this host's agent token. Takes precedence over a stored sign-in.";
     };
     ownerTokenFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "A file holding the owner's token, for `brain --owner`.";
+    };
+    login = lib.mkOption {
+      default = null;
+      description = "Public client settings for browser-assisted terminal sign-in. Off when null.";
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          publicBaseUrl = lib.mkOption {
+            type = lib.types.nonEmptyStr;
+            description = "Public HTTPS base URL for brain's callback, poll and signed-in API calls.";
+          };
+          authorizationUrl = lib.mkOption {
+            type = lib.types.nonEmptyStr;
+            description = "The provider's authorization endpoint for this client.";
+          };
+          tokenUrl = lib.mkOption {
+            type = lib.types.nonEmptyStr;
+            description = "The provider's token endpoint for this client.";
+          };
+          clientId = lib.mkOption {
+            type = lib.types.nonEmptyStr;
+            description = "Provider client ID registered as public, with PKCE S256 and no secret.";
+          };
+          scopes = lib.mkOption {
+            type = lib.types.nonEmptyListOf lib.types.nonEmptyStr;
+            description = "OAuth scopes to request, including the scope brain requires for this client.";
+          };
+          revocationUrl = lib.mkOption {
+            type = lib.types.nullOr lib.types.nonEmptyStr;
+            default = null;
+            description = "Optional provider endpoint where logout revokes the refresh token.";
+          };
+        };
+      });
     };
     noteTags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -96,6 +136,13 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = user == null || cfg.tokenFile != null;
+        message = "programs.brain.importSessions.user requires tokenFile for its unattended imports.";
+      }
+    ];
+
     environment.etc."codex/requirements.toml" = lib.mkIf cfg.codexWake {source = codexRequirements;};
 
     environment.systemPackages = [brainCommand];

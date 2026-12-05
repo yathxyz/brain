@@ -1,4 +1,4 @@
-# brain API (0.15)
+# brain API (0.16)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -32,9 +32,9 @@ tasks, what links to a task, the Workbench graph.
 
 ## 2. Access
 
-Every request carries a token: `Authorization: Bearer <token>`, or HTTP
-Basic with any user name and the token as the password (CalDAV clients).
-Tokens are declared in Nix (`services.brain.tokens.<label>`), each with:
+Clients can send a static token as `Authorization: Bearer <token>`, or use
+HTTP Basic with any user name and the token as the password (CalDAV clients).
+Static tokens are declared in Nix (`services.brain.tokens.<label>`), each with:
 
 - `actor`: the person or agent its writes are attributed to;
 - `clearance`: the hiding tags it sees past (below); none by default;
@@ -52,7 +52,7 @@ and no change to brain. A hidden record answers 404, as one that does not
 exist. `GET /v1/whoami` returns the hiding tags the token is cleared for
 (`hiding`: tag to who sees one); a token is told of no tag it cannot use.
 
-There is no `scope` any more: a request that carries one, in its body or
+Records no longer have a `scope`: a request that carries one, in its body or
 its query, is refused (400), so a client written for the scopes fails
 rather than writes records more open than it meant.
 
@@ -105,6 +105,110 @@ a note kept in a file answers 409, and a record of another kind answers
 404 on a change. Clearance and trust still hold. Other routes, including
 history, full-text search, MCP and CalDAV, refuse it (403) as for a task
 token. It cannot also be for tasks, read-only or the projector's.
+
+### Provider access tokens (0.16)
+
+A person can also sign in at an OpenID provider and send its **access token**
+as `Authorization: Bearer <token>`. This is off unless `services.brain.oidc`
+is configured. For example:
+
+```nix
+services.brain.oidc = {
+  introspectionUrl = "https://id.example.org/oauth2/token/introspect";
+  edgeHeader = "X-Brain-Edge"; # optional
+  clients.phone = {
+    scope = "brain";
+    users = ["alice" "bob"];
+    actor = { kind = "person"; name = "Phone users"; };
+    clearance = [];
+    trust = "external";
+  };
+};
+```
+
+Map the `brain` OAuth scope to the allowed group at the provider. For a
+JWT-shaped bearer that matches no static token, brain posts `token` to the
+provider for introspection (RFC 7662); the provider verifies the JWT, not
+brain. Basic credentials are never introspected. Use HTTPS for the endpoint
+(HTTP on `127.0.0.1` or `localhost` is allowed for tests).
+
+The answer must have `active: true`, a configured `client_id`, that client's
+scope as a whole word, a `username` in its required, non-empty `users` list
+and a future `exp`. Both the group scope **and** the username must match.
+If introspection includes `token_type`, it must be `access_token` or `bearer`
+(case-insensitive). Confirm the field and its values against the real provider
+for both access and refresh tokens before deployment.
+Everyone accepted for `phone` writes as the same configured actor, with the
+same clearance and trust; `GET /v1/whoami` reports `token: "oidc:phone"`.
+
+Refusal answers 401 `unknown token`. Each server caches successes and
+refusals by token digest for at most 60 seconds, never accepting past `exp`;
+a revoked session can therefore still work for up to a minute. An unreachable
+provider, a socket timeout (5 seconds), a non-JSON response or one over 64 KiB
+gives 503. Brain also refuses an acceptance that took more than 60 seconds
+(503); an overlapping response cannot overwrite a newer cache entry.
+
+If a request carries the header named by `edgeHeader`, brain refuses static
+tokens (401) regardless of its value. Without that header, both kinds work.
+The public proxy must set it on every request, **overwriting** any value the
+client sent. Brain must not be publicly reachable by any path that bypasses
+the proxy: without the header it still accepts private static tokens.
+
+### Terminal sign-in (including over SSH)
+
+Register a **public** authorization-code client with PKCE S256, token endpoint
+auth method `none`, and the exact redirect URI `https://brain.example.org/signin/callback`.
+Add its client ID, required scope and allowed users to `services.brain.oidc.clients`
+as above. Configure the CLI with the provider's actual endpoint URLs, for example:
+
+```nix
+programs.brain = {
+  enable = true;
+  login = {
+    publicBaseUrl = "https://brain.example.org";
+    authorizationUrl = "https://id.example.org/ui/oauth2";
+    tokenUrl = "https://id.example.org/oauth2/token";
+    clientId = "brain-cli";
+    scopes = ["openid" "brain"];
+    revocationUrl = "https://id.example.org/oauth2/token/revoke"; # optional
+  };
+};
+```
+
+Without the module, set `BRAIN_LOGIN_CONFIG` to the path of a JSON file with
+the same fields. Without this configuration terminal sign-in is off. Run
+`brain login`, open **your own terminal's link** in any browser, and confirm
+only if its code matches your terminal. No local browser, callback listener,
+device grant or client secret is needed.
+
+With server OIDC enabled, `GET /signin/callback` displays the code but stores
+nothing. Submitting the form (`POST /signin/confirm`, fields `state`, `code`)
+makes the authorization code available once, for at most five minutes.
+`POST /signin/poll` (form field `state`) returns `{"status":"pending"}` or
+`{"code":"…"}`. These routes need no bearer and use no database; route both
+devices to the same brain process. Configure public proxy access logs to
+**omit callback query strings**: they carry a code and state. Only the CLI
+exchanges the code and verifier and receives tokens from the provider. Provider
+requests and CLI sign-in requests bypass environment proxies. Before saving a
+new sign-in, the CLI checks its bearer at `/v1/whoami`; if brain refuses the
+account, the previous sign-in stays in place.
+
+An explicit `BRAIN_TOKEN_FILE` (`programs.brain.tokenFile`) wins, even if the
+file cannot be read. `--owner` requires `BRAIN_OWNER_TOKEN_FILE` and never
+falls back. Static tokens go to `BRAIN_URL`; stored sign-ins go only to their
+configured `publicBaseUrl`. `brain whoami` reports the method and actor.
+The CLI stores tokens in `$XDG_STATE_HOME/brain/login.json` (default
+`~/.local/state/brain/login.json`, mode `0600`), bound to these client settings.
+It refuses to read a symlink, a non-regular file, another user's file, or
+one with any group or other permissions.
+One command at a time refreshes under a lock, starting 60 seconds before
+expiry or a quarter of the token lifetime, whichever is shorter. If the
+provider omits `expires_in`, the CLI assumes 900 seconds. It retires the old
+refresh token before sending it so a lost response cannot cause reuse, and
+saves its replacement even if the accompanying access token is unusable.
+If refresh fails, run `brain login` again. `brain logout` removes local
+credentials (including leftover temporary files) and requests revocation when
+configured; it does not modify static token files.
 
 ## 3. Records
 

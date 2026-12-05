@@ -1,7 +1,7 @@
 """brain's HTTP service: the only writer of the brain database.
 
-Callers authenticate with a static bearer token. Each token names an actor,
-a clearance and a trust ceiling. A record carries free tags, and every token
+Callers authenticate with a static token or a provider's bearer access token.
+Each maps to an actor, a clearance and a trust ceiling. A record carries free tags, and every token
 sees every record but for the tags the configuration says hide one
 (`hiding`): a record that carries such a tag is seen and written only with a
 token whose clearance lists it. The service sets these per transaction and
@@ -15,18 +15,24 @@ Configuration is one JSON file (argv[1]), written by modules/brain.nix.
 import base64
 import hashlib
 import hmac
+import html
 import json
 import re
 import sys
 import time
 import uuid
+from collections import OrderedDict
 from datetime import date, timedelta
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from threading import Lock
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
+from urllib.request import Request
 
 import brain_format
 import brain_query
+import brain_signin
 import brain_tasks
 import psycopg
 from brain_secrets import SECRETS
@@ -38,6 +44,7 @@ SYSTEM_ACTOR = "00000000-0000-0000-0000-000000000001"
 # A tag, as the database takes it (migrations/006-tags.sql).
 TAG = re.compile(r'[^\s"(),:+.\-][^\s"(),:]{0,63}')
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 MAX_REQUEST = 2 * 1024 * 1024
 MAX_LIMIT = 200
 # A memory is one fact: a one-line title and a short body.
@@ -139,9 +146,134 @@ def migrate(config):
             print(f"applied migration {path.name}", flush=True)
 
 
+class Oidc:
+    clock = staticmethod(time.monotonic)
+    wall_clock = staticmethod(time.time)
+    _response_limit = 64 * 1024
+
+    def __init__(self, settings, clients):
+        self.url = settings["introspectionUrl"]
+        url = urlsplit(self.url)
+        local = url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost")
+        if not url.hostname or url.username is not None or not (url.scheme == "https" or local):
+            raise SystemExit("oidc.introspectionUrl needs HTTPS (or HTTP on 127.0.0.1/localhost)")
+        self.clients = clients
+        self.edge_header = settings.get("edgeHeader")
+        if self.edge_header is not None and not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", self.edge_header):
+            raise SystemExit("oidc.edgeHeader needs an HTTP header name")
+        self.opener = brain_signin.direct_opener()
+        self.cache = OrderedDict()
+        self.writes = self.last_evicted_write = 0
+        self.lock = Lock()
+
+    def _check(self, claims):
+        if not isinstance(claims, dict) or claims.get("active") is not True:
+            raise ValueError("token is not active")
+        kind = claims.get("token_type", "access_token")
+        if not isinstance(kind, str) or not kind.isascii() or kind.lower() not in ("access_token", "bearer"):
+            raise ValueError("not an access token")
+        client = claims.get("client_id")
+        if not isinstance(client, str) or client not in self.clients:
+            raise ValueError("unknown client_id")
+        scope, users, caller = self.clients[client]
+        scopes = claims.get("scope")
+        if not isinstance(scopes, str) or scope not in scopes.split(" "):
+            raise ValueError("missing required scope")
+        username = claims.get("username")
+        if not isinstance(username, str) or username not in users:
+            raise ValueError("username not listed")
+        exp = claims.get("exp")
+        if type(exp) not in (int, float) or not self.wall_clock() < exp < float("inf"):
+            raise ValueError("expired or invalid exp")
+        return caller, exp
+
+    def _fresh(self, entry, now):
+        until, exp, caller, _ = entry
+        return now < until and (caller is None or self.wall_clock() < exp)
+
+    def authenticate(self, token, digest):
+        with self.lock:
+            started = self.clock()
+            version = self.writes
+            entry = self.cache.get(digest)
+            if entry is not None and self._fresh(entry, started):
+                return entry[2]
+
+        # Never hold the cache lock while waiting for the provider.
+        req = Request(self.url, data=urlencode({"token": token}).encode())
+        try:
+            with self.opener.open(req, timeout=5) as response:
+                body = response.read(self._response_limit + 1)
+                if len(body) > self._response_limit:
+                    raise ValueError("oversized introspection response")
+                claims = json.loads(body)
+        except (OSError, HTTPException, ValueError, RecursionError) as error:
+            print(f"oidc: introspection failed ({type(error).__name__})", file=sys.stderr, flush=True)
+            raise Fail(503, "token introspection unavailable") from None
+        try:
+            caller, exp = self._check(claims)
+        except ValueError as error:
+            print(f"oidc: {error}", file=sys.stderr, flush=True)
+            caller, exp = None, None
+        with self.lock:
+            now = self.clock()
+            until = started + 60
+            if caller is not None and now > until:
+                raise Fail(503, "token introspection unavailable")
+            current = self.cache.get(digest)
+            if current is not None and current[3] > version:
+                if self._fresh(current, now):
+                    return current[2]
+                raise Fail(503, "token introspection unavailable")
+            # Entries are in write order. If even a post-start write was evicted,
+            # we can no longer rule out an intervening decision for this digest.
+            if now < until and self.last_evicted_write <= version:
+                self.writes += 1
+                self.cache[digest] = (until, exp, caller, self.writes)
+                self.cache.move_to_end(digest)
+                if len(self.cache) > 1024:
+                    _, evicted = self.cache.popitem(last=False)
+                    self.last_evicted_write = evicted[3]
+        return caller
+
+
+def _configured_caller(cur, config, label, token):
+    if not set(token["clearance"]) <= set(config["hiding"]):
+        raise SystemExit(f"token {label}: its clearance lists tags that hide nothing;"
+                         f" those that do are {', '.join(sorted(config['hiding'])) or 'none'}")
+    cur.execute(
+        "SELECT node_id FROM identifier WHERE scheme = 'brain-actor' AND value = %s",
+        (token["actor"]["name"],),
+    )
+    row = cur.fetchone()
+    if row is None:
+        cur.execute(
+            "INSERT INTO node (kind, title, trust) VALUES (%s, %s, 'owner') RETURNING id",
+            (token["actor"]["kind"], token["actor"]["name"]),
+        )
+        actor = cur.fetchone()["id"]
+        cur.execute(
+            "INSERT INTO identifier (scheme, value, node_id) VALUES ('brain-actor', %s, %s)",
+            (token["actor"]["name"], actor),
+        )
+    else:
+        actor = row["node_id"]
+    if token.get("projector") and token.get("readOnly"):
+        raise SystemExit(f"token {label}: a projector writes, so it cannot be read-only")
+    if token.get("tasks") and (token.get("projector") or token.get("readOnly")):
+        raise SystemExit(f"token {label}: a task token reads and writes tasks, so it is neither"
+                         " the projector's nor read-only")
+    if token.get("notes") and (token.get("tasks") or token.get("readOnly") or token.get("projector")):
+        raise SystemExit(f"token {label}: a note token cannot also be for tasks, read-only or the projector's")
+    return Caller(label, actor, token["clearance"], token["trust"],
+                  token.get("projector", False), token.get("readOnly", False),
+                  token.get("tasks", False), token.get("notes", False))
+
+
 def load_callers(config):
-    """Read each token, hash it, and make sure its actor node exists."""
+    """Load static secrets and OIDC policies; ensure all their actors at startup."""
     callers = {}
+    oidc = None
     for tag in config["hiding"]:
         if not TAG.fullmatch(tag) or not tag.isprintable() or tag != brain_query.fold(tag):
             raise SystemExit(f"hiding: {tag!r} is not a tag in lower case")
@@ -151,40 +283,23 @@ def load_callers(config):
             secret = Path(token["file"]).read_text().strip()
             if len(secret) < 32:
                 raise SystemExit(f"token {label}: shorter than 32 characters")
-            if not set(token["clearance"]) <= set(config["hiding"]):
-                raise SystemExit(f"token {label}: its clearance lists tags that hide nothing;"
-                                 f" those that do are {', '.join(sorted(config['hiding'])) or 'none'}")
-            cur.execute(
-                "SELECT node_id FROM identifier WHERE scheme = 'brain-actor' AND value = %s",
-                (token["actor"]["name"],),
-            )
-            row = cur.fetchone()
-            if row is None:
-                cur.execute(
-                    "INSERT INTO node (kind, title, trust) VALUES (%s, %s, 'owner') RETURNING id",
-                    (token["actor"]["kind"], token["actor"]["name"]),
-                )
-                actor = cur.fetchone()["id"]
-                cur.execute(
-                    "INSERT INTO identifier (scheme, value, node_id) VALUES ('brain-actor', %s, %s)",
-                    (token["actor"]["name"], actor),
-                )
-            else:
-                actor = row["node_id"]
             digest = hashlib.sha256(secret.encode()).digest()
             if digest in callers:
                 raise SystemExit(f"token {label}: same token as {callers[digest].label}")
-            if token.get("projector") and token.get("readOnly"):
-                raise SystemExit(f"token {label}: a projector writes, so it cannot be read-only")
-            if token.get("tasks") and (token.get("projector") or token.get("readOnly")):
-                raise SystemExit(f"token {label}: a task token reads and writes tasks, so it is neither"
-                                 " the projector's nor read-only")
-            if token.get("notes") and (token.get("tasks") or token.get("readOnly") or token.get("projector")):
-                raise SystemExit(f"token {label}: a note token cannot also be for tasks, read-only or the projector's")
-            callers[digest] = Caller(label, actor, token["clearance"], token["trust"],
-                                     token.get("projector", False), token.get("readOnly", False),
-                                     token.get("tasks", False), token.get("notes", False))
-    return callers
+            callers[digest] = _configured_caller(cur, config, label, token)
+        if "oidc" in config:
+            settings = config["oidc"]
+            clients = {}
+            for name, client in settings["clients"].items():
+                scope, users = client.get("scope"), client.get("users")
+                if not isinstance(scope, str) or not re.fullmatch(r"\S+", scope):
+                    raise SystemExit(f"oidc client {name}: scope must be a single scope name")
+                if not isinstance(users, list) or not users or not all(isinstance(u, str) and u for u in users):
+                    raise SystemExit(f"oidc client {name}: users must list at least one username")
+                caller = _configured_caller(cur, config, f"oidc:{name}", client)
+                clients[name] = (scope, frozenset(users), caller)
+            oidc = Oidc(settings, clients)
+    return callers, oidc
 
 
 # --- request bodies -----------------------------------------------------
@@ -2221,6 +2336,82 @@ def database_error(error):
     return None
 
 
+# An unknown poll (and the callback page itself) must never allocate an entry.
+class _SigninRelay:
+    limit = 1024
+    clock = staticmethod(time.monotonic)
+
+    def __init__(self):
+        self.lock = Lock()
+        # In confirmation order, hence also expiry order. Polling does not
+        # reorder, and consumes only the code: the digest prevents POST replay.
+        self.entries = OrderedDict()
+
+    def _expire(self, now):
+        while self.entries and next(iter(self.entries.values()))[0] <= now:
+            self.entries.popitem(last=False)
+
+    def expire(self):
+        with self.lock:
+            self._expire(self.clock())
+
+    def confirm(self, state, code):
+        key = hashlib.sha256(state.encode("ascii")).digest()
+        with self.lock:
+            now = self.clock()
+            self._expire(now)
+            if key in self.entries:
+                raise Fail(400, "This sign-in has already been confirmed.")
+            if len(self.entries) >= self.limit:
+                # Evicting a live entry would either lose a code or allow replay.
+                raise Fail(503, "Sign-in is busy. Please try again later.")
+            self.entries[key] = (now + brain_signin.TTL, code)
+
+    def poll(self, state):
+        key = hashlib.sha256(state.encode("ascii")).digest()
+        with self.lock:
+            self._expire(self.clock())
+            entry = self.entries.get(key)
+            if entry is None or entry[1] is None:
+                return {"status": "pending"}
+            until, code = entry
+            self.entries[key] = (until, None)
+            return {"code": code}
+
+
+_SIGNIN_WIRE_LIMIT = 8192  # applies before any percent decoding or form parsing
+_SIGNIN_HEADERS = (
+    ("Cache-Control", "no-store"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+    ("X-Content-Type-Options", "nosniff"),
+)
+
+
+def _signin_fields(text, *, callback=False):
+    if not text.isascii() or re.search(r"%(?![0-9A-Fa-f]{2})", text):
+        raise Fail(400, "Invalid sign-in request.")
+    try:
+        pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=True, errors="strict",
+                          max_num_fields=None if callback else 4)
+    except ValueError:
+        raise Fail(400, "Invalid sign-in request.") from None
+    fields = {}
+    for key, value in pairs:
+        if callback and key not in {"code", "state", "error", "error_description", "error_uri"}:
+            continue
+        if key in fields:
+            raise Fail(400, "Invalid sign-in request.")
+        fields[key] = value
+    return fields
+
+
+def _signin_page(message):
+    return ('<!doctype html><html lang="en"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            "<title>Brain sign-in</title><h1>Brain sign-in</h1>" + message + "</html>").encode("ascii")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "brain"
     protocol_version = "HTTP/1.1"
@@ -2239,15 +2430,20 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, payload):
-        data = json.dumps(payload, default=str).encode()
+        self._reply_bytes(status, "application/json", json.dumps(payload, default=str).encode())
+
+    def _reply_bytes(self, status, content_type, data, headers=()):
         try:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
+            for name, value in headers:
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(data)))
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD":
+                self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             # The client left before its answer, as one that drops a held
             # GET /v1/changes does. Nothing failed here and there is no one
@@ -2261,7 +2457,8 @@ class Handler(BaseHTTPRequestHandler):
         and no other token is good for it. A read-only token is good for a
         route that only reads (READS true), a task or note token for its own routes."""
         header = self.headers.get("Authorization", "")
-        if header.startswith("Bearer "):
+        bearer = header.startswith("Bearer ")
+        if bearer:
             token = header[7:].strip()
         elif header.startswith("Basic "):
             # CalDAV clients: any user name, the token as the password.
@@ -2272,19 +2469,28 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise Fail(401, "missing bearer token")
         digest = hashlib.sha256(token.encode()).digest()
+        oidc = self.server.oidc
         for known, caller in self.server.callers.items():
             if hmac.compare_digest(known, digest):
-                if caller.projector != (handler is project_notes):
-                    raise Fail(403, "a projector's token writes the note projection and nothing else"
-                               if caller.projector else "only the projector writes the note projection")
-                if caller.read_only and not reads:
-                    raise Fail(403, "this token only reads: it is good for the GET routes under /v1")
-                if caller.tasks and handler not in TASK_ROUTES:
-                    raise Fail(403, "this token is for tasks: it is good for /v1/tasks and /v1/agenda")
-                if caller.notes and handler not in NOTE_ROUTES:
-                    raise Fail(403, "this token is for notes: it is good for the node finder and held-note writes")
-                return caller
-        raise Fail(401, "unknown token")
+                if oidc and oidc.edge_header and oidc.edge_header in self.headers:
+                    print("oidc: static token refused at edge", file=sys.stderr, flush=True)
+                    raise Fail(401, "unknown token")
+                break
+        else:
+            caller = oidc.authenticate(token, digest) if oidc and bearer and JWT.fullmatch(token) else None
+            if caller is None:
+                raise Fail(401, "unknown token")
+
+        if caller.projector != (handler is project_notes):
+            raise Fail(403, "a projector's token writes the note projection and nothing else"
+                       if caller.projector else "only the projector writes the note projection")
+        if caller.read_only and not reads:
+            raise Fail(403, "this token only reads: it is good for the GET routes under /v1")
+        if caller.tasks and handler not in TASK_ROUTES:
+            raise Fail(403, "this token is for tasks: it is good for /v1/tasks and /v1/agenda")
+        if caller.notes and handler not in NOTE_ROUTES:
+            raise Fail(403, "this token is for notes: it is good for the node finder and held-note writes")
+        return caller
 
     def raw_body(self):
         """The request's body, read before anything is answered: an answer sent
@@ -2313,9 +2519,85 @@ class Handler(BaseHTTPRequestHandler):
             raise Fail(400, "body must be a JSON object")
         return body
 
-    def handle_request(self, method):
+    def _signin(self, url):
+        """A separate protocol: no authorization, JSON request body, database
+        connection or request log. In particular, never echo provider errors."""
+        try:
+            status, kind, data = self._signin_result(url)
+        except Fail as failure:
+            # The request's body might still be unread.
+            self.close_connection = True
+            status, kind, data = failure.status, "text/plain; charset=utf-8", failure.message.encode()
+        except Exception as error:  # no exception text: the input is sensitive
+            print(f"sign-in request failed ({type(error).__name__})", file=sys.stderr, flush=True)
+            self.close_connection = True
+            status, kind, data = 500, "text/plain; charset=utf-8", b"Sign-in unavailable."
+        self._reply_bytes(status, kind, data, _SIGNIN_HEADERS)
+
+    def _signin_result(self, url):
+        relay = self.server.signin
+        if relay is None or url.path not in ("/signin/callback", "/signin/confirm", "/signin/poll"):
+            raise Fail(404, "Sign-in route not found.")
+        callback = url.path == "/signin/callback"
+        poll = url.path == "/signin/poll"
+        if self.command != ("GET" if callback else "POST"):
+            raise Fail(405, "Method not allowed.")
+        invalid = "Invalid sign-in request."
+        if len(url.query) > _SIGNIN_WIRE_LIMIT or "#" in self.path or not self.path.isprintable():
+            raise Fail(400, invalid)
+        lengths = self.headers.get_all("Content-Length", [])
+        if ("Transfer-Encoding" in self.headers or "Content-Encoding" in self.headers
+                or len(lengths) > 1 or (lengths and not re.fullmatch(r"[0-9]{1,5}", lengths[0]))):
+            raise Fail(400, invalid)
+        length = int(lengths[0]) if lengths else 0
+        if callback:
+            if length:
+                raise Fail(400, invalid)
+            fields = _signin_fields(url.query, callback=True)
+        else:
+            if (url.query or not 0 < length <= _SIGNIN_WIRE_LIMIT
+                    or len(self.headers.get_all("Content-Type", [])) != 1
+                    or self.headers.get_content_type() != "application/x-www-form-urlencoded"):
+                raise Fail(400, invalid)
+            raw = self.rfile.read(length)
+            if len(raw) != length or not raw.isascii():
+                raise Fail(400, invalid)
+            fields = _signin_fields(raw.decode("ascii"))
+
+        html_type = "text/html; charset=utf-8"
+        if callback and "error" in fields:
+            if (fields.keys() - {"error", "error_description", "error_uri", "state"}
+                    or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", fields["error"])
+                    or ("state" in fields and not brain_signin.STATE_RE.fullmatch(fields["state"]))
+                    or any(not re.fullmatch(r"[\x20-\x21\x23-\x5b\x5d-\x7e]{1,1024}", fields[k])
+                           for k in ("error_description", "error_uri") if k in fields)):
+                raise Fail(400, invalid)
+            return 400, html_type, _signin_page("<p>Sign-in failed. You can close this page.</p>")
+
+        if fields.keys() != ({"state"} if poll else {"code", "state"}):
+            raise Fail(400, invalid)
+        state = fields["state"]
+        if not brain_signin.STATE_RE.fullmatch(state):
+            raise Fail(400, invalid)
+        if poll:
+            return 200, "application/json", json.dumps(relay.poll(state)).encode()
+        code = fields["code"]
+        if not brain_signin.CODE_RE.fullmatch(code):
+            raise Fail(400, invalid)
+        if callback:
+            # A relative action preserves the path prefix at a reverse proxy.
+            return 200, html_type, _signin_page(
+                "<p>Confirm only if your own terminal shows this code: "
+                f"<strong>{brain_signin.confirmation_code(state)}</strong>.</p>"
+                '<form method="post" action="confirm">'
+                f'<input type="hidden" name="state" value="{html.escape(state, quote=True)}">'
+                f'<input type="hidden" name="code" value="{html.escape(code, quote=True)}">'
+                '<button type="submit">Confirm</button></form>')
+        relay.confirm(state, code)
+        return 200, html_type, _signin_page("<p>Sign-in confirmed. You can return to the terminal.</p>")
+
+    def handle_request(self, method, url):
         started = time.monotonic()
-        url = urlsplit(self.path)
         status, label = 500, "-"
         try:
             raw = self.raw_body()
@@ -2372,56 +2654,40 @@ class Handler(BaseHTTPRequestHandler):
             elapsed = (time.monotonic() - started) * 1000
             print(f"{method} {url.path} {status} {label} {elapsed:.0f}ms{' (client gone)' if self.gone else ''}", flush=True)
 
-    def dav(self, method):
-        """CalDAV (brain_caldav) answers its own paths; the rest is the JSON API."""
-        path = urlsplit(self.path).path
-        if path.startswith(brain_caldav.PREFIX) or path.rstrip("/") in ("/dav", "/.well-known/caldav"):
+    def _dispatch(self):
+        method = self.command
+        url = urlsplit(self.path)
+        path = url.path
+        if path.startswith("/signin/"):
+            self._signin(url)
+        elif method not in ("POST", "PATCH") and (path.startswith(brain_caldav.PREFIX)
+                                                  or path.rstrip("/") in ("/dav", "/.well-known/caldav")):
             brain_caldav.serve(self, method)
-            return True
-        return False
-
-    def do_GET(self):
-        if not self.dav("GET"):
-            self.handle_request("GET")
-
-    def do_POST(self):
-        self.handle_request("POST")
-
-    def do_PATCH(self):
-        self.handle_request("PATCH")
-
-    def do_HEAD(self):
-        if not self.dav("HEAD"):
+        elif method in ("GET", "POST", "PATCH"):
+            self.handle_request(method, url)
+        else:
             self.send_error(405)
 
-    def do_OPTIONS(self):
-        if not self.dav("OPTIONS"):
-            self.send_error(405)
+    do_GET = do_POST = do_PATCH = do_HEAD = do_OPTIONS = _dispatch
+    do_PROPFIND = do_REPORT = do_PUT = do_DELETE = _dispatch
 
-    def do_PROPFIND(self):
-        if not self.dav("PROPFIND"):
-            self.send_error(405)
 
-    def do_REPORT(self):
-        if not self.dav("REPORT"):
-            self.send_error(405)
-
-    def do_PUT(self):
-        if not self.dav("PUT"):
-            self.send_error(405)
-
-    def do_DELETE(self):
-        if not self.dav("DELETE"):
-            self.send_error(405)
+class _BrainServer(ThreadingHTTPServer):
+    def service_actions(self):
+        # Discard expired codes even when nobody comes back to poll.
+        super().service_actions()
+        if self.signin is not None:
+            self.signin.expire()
 
 
 def make_server(config):
-    server = ThreadingHTTPServer((config["listen"]["address"], config["listen"]["port"]), Handler)
+    server = _BrainServer((config["listen"]["address"], config["listen"]["port"]), Handler)
     server.daemon_threads = True
     server.config = config
     LISTEN_DATABASE["dsn"] = config["database"]
     HIDING.update(config["hiding"])
-    server.callers = load_callers(config)
+    server.callers, server.oidc = load_callers(config)
+    server.signin = _SigninRelay() if server.oidc is not None else None
     return server
 
 
