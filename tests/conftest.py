@@ -15,6 +15,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -77,7 +78,7 @@ def cluster():
 
 
 @pytest.fixture(scope="session")
-def service(cluster):
+def service_config(cluster):
     tokens = {}
     for label, token in TOKENS.items():
         path = cluster["root"] / f"{label}.token"
@@ -91,13 +92,24 @@ def service(cluster):
         "tokens": tokens,
     }
     brain_server.migrate(config)
-    server = brain_server.make_server(config)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    return config
+
+
+@contextmanager
+def serving(server):
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}"
     finally:
         server.shutdown()
+        thread.join()
+
+
+@pytest.fixture(scope="session")
+def service(service_config):
+    with brain_server.make_server(service_config) as server, serving(server) as url:
+        yield url
 
 
 class Response:

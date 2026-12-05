@@ -5,13 +5,14 @@ Configuration (environment):
   BRAIN_URL               the service, e.g. http://brain.example:7676
   BRAIN_TOKEN_FILE        the token used by default (agent trust on nova)
   BRAIN_OWNER_TOKEN_FILE  the token used with --owner
+  BRAIN_LOGIN_CONFIG      JSON settings for `brain login`; a stored sign-in
+                          is used only without BRAIN_TOKEN_FILE and --owner
   BRAIN_SESSION           this session's id; otherwise taken from
                           WB_SESSION or CLAUDE_CODE_SESSION_ID when set
   BRAIN_PROJECT           the project memories are filed under; otherwise
                           the name of the git repository around the current
                           directory
-  XDG_STATE_HOME          where `brain import` keeps what it has read, and
-                          `brain new` and `brain edit` the text in the editor
+  XDG_STATE_HOME          state for `brain login`, session import and editing
   VISUAL, EDITOR          the editor `brain new` and `brain edit` run
   BRAIN_NOTE_TAGS         the tags `brain new` gives a note when -t names
                           none, separated by spaces or commas
@@ -37,8 +38,10 @@ from pathlib import Path
 import brain_bib
 import brain_format
 import brain_import
+import brain_login
 import brain_nodes_import
 import brain_org
+import brain_signin
 import brain_task_import
 import brain_tasks
 import brain_zotero
@@ -78,17 +81,26 @@ def project_name():
 
 class Client:
     def __init__(self, owner):
-        self.url = os.environ.get("BRAIN_URL", "").rstrip("/")
-        if not self.url:
-            sys.exit("brain: BRAIN_URL is not set")
+        self.login_config = None
+        self.open = urllib.request.urlopen
         variable = "BRAIN_OWNER_TOKEN_FILE" if owner else "BRAIN_TOKEN_FILE"
         path = os.environ.get(variable)
-        if not path:
-            sys.exit(f"brain: {variable} is not set")
-        try:
-            self.token = Path(path).read_text().strip()
-        except OSError as error:
-            sys.exit(f"brain: cannot read the token in {path}: {error.strerror}")
+        if path:
+            self.url = os.environ.get("BRAIN_URL", "").rstrip("/")
+            if not self.url:
+                sys.exit("brain: BRAIN_URL is not set")
+            try:
+                self.token = Path(path).read_text().strip()
+            except OSError as error:
+                sys.exit(f"brain: cannot read the token in {path}: {error.strerror}")
+        elif owner:
+            sys.exit(f"brain: {variable} is not set; --owner requires its own static token file")
+        else:
+            self.login_config = brain_login.settings()
+            if self.login_config is None:
+                sys.exit(f"brain: {variable} is not set; configure `brain login` to use a provider sign-in")
+            self.url = self.login_config["publicBaseUrl"]
+            self.open = brain_signin.direct_opener().open
 
     def call(self, method, path, query=None, body=None):
         url = self.url + path
@@ -96,12 +108,17 @@ class Client:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(url, data=data, method=method)
-        request.add_header("Authorization", f"Bearer {self.token}")
+        try:
+            # Also refresh in long-lived commands (changes --follow, zotero-connector).
+            token = brain_login.access_token(self.login_config) if self.login_config else self.token
+        except brain_login.LoginError as error:
+            raise BrainError(str(error)) from None
+        request.add_header("Authorization", f"Bearer {token}")
         request.add_header("X-Brain-Session", session_id())
         if data is not None:
             request.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with self.open(request, timeout=60) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             try:
@@ -380,7 +397,7 @@ def task_batch(client, args, parser):
 def main():
     try:
         command()
-    except BrainError as error:
+    except (BrainError, brain_login.LoginError) as error:
         sys.exit(f"brain: {error}")
 
 
@@ -393,7 +410,12 @@ def command():
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("guide", help="how and when to use brain (read this first)")
-    commands.add_parser("whoami", help="this token's actor and trust, and the tags it may hide a record with")
+    commands.add_parser("login", help="sign in from any browser, including over SSH",
+                        description="Open the printed link on any device. Confirm only if the page shows the "
+                        "same code as your terminal. Requires BRAIN_LOGIN_CONFIG; a configured static token "
+                        "file still takes precedence.")
+    commands.add_parser("logout", help="remove the stored sign-in; revoke it if configured")
+    commands.add_parser("whoami", help="show the sign-in method, actor, trust and hiding tags")
     commands.add_parser("kinds", help="node kinds, edge types and the tags that hide a record")
 
     p = commands.add_parser("search", help="search: words, tag:x, kind:x, task:YYYYMMDD-HHMMSS, and, or, not, ( ), *")
@@ -583,13 +605,25 @@ def command():
         print(GUIDE.read_text())
         return
 
+    if args.command in ("login", "logout"):
+        if args.owner:
+            parser.error("--owner selects a static token file, not a provider sign-in")
+        if args.command == "logout":
+            brain_login.logout()
+        else:
+            brain_login.login(brain_login.settings())
+            if os.environ.get("BRAIN_TOKEN_FILE"):
+                print("BRAIN_TOKEN_FILE still takes precedence over the stored sign-in.", file=sys.stderr)
+        return
+
     client = Client(args.owner)
     out = None
 
     if args.command == "whoami":
         out = client.call("GET", "/v1/whoami")
         if not args.json:
-            print(f"{out['actor_name']} (token {out['token']}): trust {out['trust']}")
+            method = "provider sign-in, " if client.login_config else ""
+            print(f"{out['actor_name']} ({method}token {out['token']}): trust {out['trust']}")
             print(hiding_text(out["hiding"]))
     elif args.command == "kinds":
         out = client.call("GET", "/v1/kinds")

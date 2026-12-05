@@ -22,77 +22,102 @@
   cfg = config.services.brain;
   psql = "${config.services.postgresql.package}/bin/psql";
 
-  token = lib.types.submodule {
-    options = {
-      actor = {
-        kind = lib.mkOption {
-          type = lib.types.enum ["person" "agent"];
-          description = "The kind of node the token's writes are attributed to.";
-        };
-        name = lib.mkOption {
-          type = lib.types.str;
-          description = "That node's name.";
-        };
+  permissions = {
+    actor = {
+      kind = lib.mkOption {
+        type = lib.types.enum ["person" "agent"];
+        description = "The kind of node the token's writes are attributed to.";
       };
-      clearance = lib.mkOption {
-        type = lib.types.listOf lib.types.str;
-        default = [];
-        description = ''
-          The hiding tags (services.brain.hiding) whose records the token
-          reads and writes. Every token reads and writes what carries none.
-        '';
-      };
-      trust = lib.mkOption {
-        type = lib.types.enum ["external" "agent" "owner"];
-        description = "The most the token's writes are trusted.";
-      };
-      file = lib.mkOption {
+      name = lib.mkOption {
         type = lib.types.str;
-        description = "A file holding the token, readable by the service.";
+        description = "That node's name.";
       };
-      projector = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Whether this is the note projector's token (edwind's): good for
-          POST /v1/projection and nothing else. No other token may project.
-        '';
-      };
-      readOnly = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Whether the token only reads: good for the GET routes under /v1 and
-          nothing else (no writes, no MCP, no CalDAV).
-        '';
-      };
-      tasks = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Whether the token is for tasks: good for /v1/tasks and /v1/agenda
-          and nothing else (no MCP, no CalDAV), and there for a task's own
-          fields only (no links, identifiers or other props).
-        '';
-      };
-      notes = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
-        description = ''
-          Whether the token is for notes: it finds and opens nodes and adds
-          and changes notes held in brain, with no other writes. It cannot
-          also be for tasks, read-only or the projector's.
-        '';
-      };
+    };
+    clearance = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = ''
+        The hiding tags (services.brain.hiding) whose records the token
+        reads and writes. Every token reads and writes what carries none.
+      '';
+    };
+    trust = lib.mkOption {
+      type = lib.types.enum ["external" "agent" "owner"];
+      description = "The most the token's writes are trusted.";
     };
   };
 
-  configFile = pkgs.writeText "brain.json" (builtins.toJSON {
-    listen = {inherit (cfg.listen) address port;};
-    inherit (cfg) database;
-    migrations = "${cfg.package}/share/brain/migrations";
-    inherit (cfg) hiding tokens;
-  });
+  token = lib.types.submodule {
+    options =
+      permissions
+      // {
+        file = lib.mkOption {
+          type = lib.types.str;
+          description = "A file holding the token, readable by the service.";
+        };
+        projector = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Whether this is the note projector's token (edwind's): good for
+            POST /v1/projection and nothing else. No other token may project.
+          '';
+        };
+        readOnly = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Whether the token only reads: good for the GET routes under /v1 and
+            nothing else (no writes, no MCP, no CalDAV).
+          '';
+        };
+        tasks = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Whether the token is for tasks: good for /v1/tasks and /v1/agenda
+            and nothing else (no MCP, no CalDAV), and there for a task's own
+            fields only (no links, identifiers or other props).
+          '';
+        };
+        notes = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Whether the token is for notes: it finds and opens nodes and adds
+            and changes notes held in brain, with no other writes. It cannot
+            also be for tasks, read-only or the projector's.
+          '';
+        };
+      };
+  };
+
+  client = lib.types.submodule {
+    options =
+      permissions
+      // {
+        scope = lib.mkOption {
+          type = lib.types.strMatching "[^[:space:]]+";
+          description = "The scope the provider must grant this client for access to brain.";
+        };
+        users = lib.mkOption {
+          type = lib.types.nonEmptyListOf lib.types.nonEmptyStr;
+          description = "The usernames accepted for this client, as returned by introspection.";
+        };
+      };
+  };
+
+  configFile = pkgs.writeText "brain.json" (builtins.toJSON (
+    {
+      listen = {inherit (cfg.listen) address port;};
+      inherit (cfg) database;
+      migrations = "${cfg.package}/share/brain/migrations";
+      inherit (cfg) hiding tokens;
+    }
+    // lib.optionalAttrs (cfg.oidc != null) {
+      oidc = lib.filterAttrs (_: value: value != null) cfg.oidc;
+    }
+  ));
 in {
   options.services.brain = {
     enable = lib.mkEnableOption "brain, the shared memory service";
@@ -133,6 +158,27 @@ in {
       type = lib.types.attrsOf token;
       default = {};
       description = "The bearer tokens the service accepts, by label.";
+    };
+    oidc = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          introspectionUrl = lib.mkOption {
+            type = lib.types.strMatching "https://[^[:space:]]+|http://(127[.]0[.]0[.]1|localhost)(:[0-9]+)?([/?#][^[:space:]]*)?";
+            description = "The provider's RFC 7662 endpoint (HTTPS, or loopback HTTP for tests).";
+          };
+          clients = lib.mkOption {
+            type = lib.types.attrsOf client;
+            description = "The OAuth clients accepted by brain, keyed by client_id.";
+          };
+          edgeHeader = lib.mkOption {
+            type = lib.types.nullOr lib.types.nonEmptyStr;
+            default = null;
+            description = "If this header is present, accept provider access tokens only.";
+          };
+        };
+      });
+      default = null;
+      description = "Accept bearer access tokens from an OpenID provider in addition to static tokens.";
     };
     backupRole = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
