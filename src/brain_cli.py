@@ -6,7 +6,8 @@ Configuration (environment):
   BRAIN_TOKEN_FILE        the token used by default (agent trust on nova)
   BRAIN_OWNER_TOKEN_FILE  the token used with --owner
   BRAIN_LOGIN_CONFIG      JSON settings for `brain login`; a stored sign-in
-                          is used only without BRAIN_TOKEN_FILE and --owner
+                          is used without BRAIN_TOKEN_FILE, and with --owner
+                          without BRAIN_OWNER_TOKEN_FILE
   BRAIN_SESSION           this session's id; otherwise taken from
                           WB_SESSION or CLAUDE_CODE_SESSION_ID when set
   BRAIN_PROJECT           the project memories are filed under; otherwise
@@ -93,9 +94,9 @@ class Client:
                 self.token = Path(path).read_text().strip()
             except OSError as error:
                 sys.exit(f"brain: cannot read the token in {path}: {error.strerror}")
-        elif owner:
-            sys.exit(f"brain: {variable} is not set; --owner requires its own static token file")
         else:
+            # Without a static token for the role asked for, the owner's own
+            # sign-in: --owner reaches it even where BRAIN_TOKEN_FILE is set.
             self.login_config = brain_login.settings()
             if self.login_config is None:
                 sys.exit(f"brain: {variable} is not set; configure `brain login` to use a provider sign-in")
@@ -607,7 +608,7 @@ def command():
 
     if args.command in ("login", "logout"):
         if args.owner:
-            parser.error("--owner selects a static token file, not a provider sign-in")
+            parser.error("--owner does not apply to login and logout")
         if args.command == "logout":
             brain_login.logout()
         else:
