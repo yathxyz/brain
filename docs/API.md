@@ -194,8 +194,8 @@ new sign-in, the CLI checks its bearer at `/v1/whoami`; if brain refuses the
 account, the previous sign-in stays in place.
 
 An explicit `BRAIN_TOKEN_FILE` (`programs.brain.tokenFile`) wins, even if the
-file cannot be read. `--owner` requires `BRAIN_OWNER_TOKEN_FILE` and never
-falls back. Static tokens go to `BRAIN_URL`; stored sign-ins go only to their
+file cannot be read. `--owner` uses `BRAIN_OWNER_TOKEN_FILE` when it is set
+and the stored sign-in otherwise, also beside a default token. Static tokens go to `BRAIN_URL`; stored sign-ins go only to their
 configured `publicBaseUrl`. `brain whoami` reports the method and actor.
 The CLI stores tokens in `$XDG_STATE_HOME/brain/login.json` (default
 `~/.local/state/brain/login.json`, mode `0600`), bound to these client settings.

@@ -274,7 +274,11 @@ def test_login_whoami_and_static_precedence(flow, service_config):
         "  prv      from all but the owner and the agents\n")
     assert json.loads(run(static, "--json", "whoami"))["token"] == "agents"
     assert json.loads(run(static, "--owner", "--json", "whoami"))["token"] == "owner"
-    assert "BRAIN_OWNER_TOKEN_FILE" in run(env, "--owner", "whoami", success=False)
+    # --owner without an owner token file is the stored sign-in, also beside a default token.
+    assert json.loads(run(env, "--owner", "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
+    beside = {**env, "BRAIN_TOKEN_FILE": files["agents"]["file"]}
+    assert json.loads(run(beside, "--owner", "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
+    assert json.loads(run(beside, "--json", "whoami"))["token"] == "agents"
     missing = str(Path(env["HOME"]) / "missing.token")
     assert missing in run({**env, "BRAIN_TOKEN_FILE": missing}, "whoami", success=False)
 
