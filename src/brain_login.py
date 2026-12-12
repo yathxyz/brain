@@ -274,6 +274,15 @@ def login(config):
     print("Signed in.")
 
 
+def signed_in():
+    """Whether a sign-in is stored here; not whether the provider still honours it."""
+    with _locked() as path:
+        try:
+            return _read(path) is not None
+        except (ValueError, RecursionError):
+            raise LoginError(f"Cannot read the stored sign-in; {_HINT}.") from None
+
+
 def access_token(config):
     """Obtain a bearer for one API call, refreshing a rotating pair at most once."""
     if config is None:

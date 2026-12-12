@@ -503,12 +503,14 @@ def delete(cur, caller, path, headers):
 def serve(handler, method):
     """Answer one request under /dav/ or /.well-known/caldav."""
     url = urlsplit(handler.path)
-    status, label = 500, "-"
+    status, label, route = 500, "-", "/dav/"
     try:
         body = handler.raw_body()
         if url.path.rstrip("/") == "/.well-known/caldav":
+            status, route = 301, "/.well-known/caldav"
             return send(handler, 301, b"", {"Location": PREFIX})
         if method == "OPTIONS":
+            status = 200
             return send(handler, 200, b"", {
                 "Allow": "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, REPORT",
                 "DAV": "1, 3, calendar-access"})
@@ -517,6 +519,9 @@ def serve(handler, method):
         caller = handler.caller()
         label = caller.label
         path = url.path if url.path.startswith(PREFIX) else PREFIX
+        kind, _ = parse_path(path)
+        route = {"task": COLLECTION_PATH + "{ref}", "event": CALENDAR_PATH + "{ref}",
+                 "collection": COLLECTION_PATH, "calendar": CALENDAR_PATH, "home": PREFIX}[kind]
         with core.connect(handler.server.config) as conn, conn.transaction(), conn.cursor() as cur:
             core.set_context(cur, handler.server.config, caller.actor, caller.clearance, caller.trust,
                              f"caldav:{caller.label}")
@@ -549,11 +554,11 @@ def serve(handler, method):
         status = failure.status
         headers = {"WWW-Authenticate": 'Basic realm="brain"'} if status == 401 else {}
         send(handler, status, failure.message.encode(), {"Content-Type": "text/plain; charset=utf-8", **headers})
-    except Exception as error:  # noqa: BLE001 - the client gets a 500, the log the cause
-        print(f"error {method} {url.path}: {error!r}", file=core.sys.stderr, flush=True)
+    except Exception as error:  # exception messages may contain request data
+        print(f"error {method} {route}: {type(error).__name__}", file=core.sys.stderr, flush=True)
         send(handler, 500, b"internal error; see the brain service log", {})
     finally:
-        print(f"{method} {url.path} {status} {label}", flush=True)
+        print(f"{method} {route} {status} {label}", flush=True)
 
 
 def send(handler, status, data, headers, length=None):

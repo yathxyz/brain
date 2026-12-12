@@ -24,7 +24,7 @@
       default = pkgs.mkShell {
         packages = [
           (pkgs.postgresql_18.withPackages (ps: [ps.pgvector]))
-          (pkgs.python3.withPackages (ps: [ps.psycopg ps.pytest]))
+          (pkgs.python3.withPackages (ps: [ps.psycopg ps.pytest ps.tzdata]))
         ];
       };
     });

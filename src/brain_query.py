@@ -3,7 +3,8 @@
   words "a phrase" -word   full text, as a web search reads it
   tag:x                    records that carry the tag x
   kind:task                records of that kind
-  task:20261201-151207     one task by ID (or by its old numeric alias)
+  task:20261201-151207      one task by ID (or by its old numeric alias)
+  date:YYYY-MM-DD          UTC occurrence day (or YYYY-MM-DD..YYYY-MM-DD, inclusive)
   a b, a and b             both
   a or b                   either
   not a                    all but
@@ -21,8 +22,9 @@ records.
 
 import re
 import unicodedata
+from datetime import date, datetime, time, timedelta, timezone
 
-PREFIXES = ("tag", "kind", "task")
+PREFIXES = ("tag", "kind", "task", "date")
 OPERATORS = ("and", "or", "not")
 TOKEN = re.compile(r'\s*(\(|\)|-?"[^"]*"|[^\s()]+)')
 # What a full-text leaf asks: a search of only stop words ("the") matches
@@ -51,9 +53,46 @@ class Invalid(ValueError):
     """A query that cannot be read; the message says why."""
 
 
+_CLOCK = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+_INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T" + _CLOCK + r":[0-5][0-9](?:\.[0-9]{1,6})?(?:Z|[+-]" + _CLOCK + ")")
+
+
+def instant(value) -> datetime:
+    """A representable instant, never a wall time interpreted in the server's zone."""
+    if isinstance(value, str) and _INSTANT.fullmatch(value):
+        try:
+            return datetime.fromisoformat(value).astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    raise Invalid("expected YYYY-MM-DDTHH:MM:SS[.fraction] with Z or ±HH:MM, representable in UTC")
+
+
+def calendar_day(value) -> date:
+    """Read an ASCII YYYY-MM-DD Gregorian date, without accepting ISO week dates or compact dates."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise Invalid("expected a real calendar date in YYYY-MM-DD form")
+
+
+def occurrence_bounds(value):
+    first, dots, last = value.partition("..")
+    start = calendar_day(first)
+    end = calendar_day(last) if dots else start
+    if end < start:
+        raise Invalid("date range ends before it starts")
+    if end == date.max:
+        raise Invalid("date range extends past the last calendar date")
+    return (datetime.combine(start, time.min, timezone.utc),
+            datetime.combine(end + timedelta(days=1), time.min, timezone.utc))
+
+
 def prefixed(token):
     prefix, colon, value = token.partition(":")
-    return bool(colon and value and prefix.lower() in PREFIXES)
+    prefix = prefix.lower()
+    return bool(colon and prefix in PREFIXES and (value or prefix == "date"))
 
 
 def operator(token):
@@ -128,7 +167,7 @@ class Parser:
         flush()
         if not clauses:
             if not self.tokens:
-                raise Invalid("the query is empty: give words, tag:x, kind:x, task:ID or * for everything")
+                raise Invalid("the query is empty: give words, tag:x, kind:x, task:ID, date:YYYY-MM-DD or * for everything")
             before = self.tokens[self.at - 1] if self.at else None
             raise Invalid("( ) holds nothing" if before == "(" else "`or` needs something on both sides")
         if len(clauses) == 1:
@@ -158,13 +197,18 @@ class Parser:
         if token == "*":
             return "true", ""
         prefix, _, value = token.partition(":")
-        if prefix.lower() == "tag":
+        prefix = prefix.lower()
+        if prefix == "tag":
             self.params.append([fold(value)])
             return "n.tags @> %s::text[]", ""
-        if prefix.lower() == "task":
+        if prefix == "task":
             self.params.append(value)
             return ("(n.kind = 'task' AND EXISTS (SELECT FROM identifier i"
                     " WHERE i.scheme = 'task' AND i.value = %s AND i.node_id = n.id))", "")
+        if prefix == "date":
+            self.params.extend(occurrence_bounds(value))
+            # A two-valued leaf keeps undated nodes in `not date:…`.
+            return "(n.occurred_at IS NOT NULL AND n.occurred_at >= %s AND n.occurred_at < %s)", ""
         self.kinds = True
         self.params.append(value.lower())
         return "n.kind = %s", ""
@@ -174,7 +218,9 @@ def parse(text):
     """(clause, params, words, kinds): a WHERE clause over `node n` with its
     parameters; the words to rank and quote results by, '' when the query has
     none; and whether it names a kind."""
-    parser = Parser(text or "")
+    if not isinstance(text, str):
+        raise Invalid("the query must be text")
+    parser = Parser(text)
     clause, words = parser.either()
     if parser.peek() is not None:
         raise Invalid("a ) has no ( before it")

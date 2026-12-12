@@ -10,7 +10,7 @@
 }: let
   brain = callPackage ../package.nix {};
   postgresql = postgresql_18.withPackages (ps: [ps.pgvector]);
-  python = python3.withPackages (ps: [ps.psycopg ps.pytest]);
+  python = python3.withPackages (ps: [ps.psycopg ps.pytest ps.tzdata]);
   src = lib.fileset.toSource {
     root = ./..;
     fileset = lib.fileset.unions [../src ../tests];

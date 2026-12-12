@@ -214,7 +214,8 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path)
                     " WHERE i.scheme = 'task'")
         old = {r["title"]: (r["id"], r["value"]) for r in cur.fetchall()}
 
-    brain_server.migrate({**config, "migrations": str(migrations)})
+    shutil.copy(migrations / "011-task-time-ids.sql", tmp_path)
+    brain_server.migrate({**config, "migrations": str(tmp_path)})
     owner = brain_server.Caller("owner", SYSTEM, list(HIDING), "owner")
     agent = brain_server.Caller("agent", SYSTEM, [], "agent")
     with brain_server.connect(config) as conn, conn.cursor() as cur:
@@ -252,3 +253,22 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path)
         cur.execute("UPDATE node SET kind = 'task' WHERE title = 'convert me' RETURNING id")
         converted = brain_server.fetch_task(cur, cur.fetchone()["id"])
         assert converted["number"] == "20261201-151210"
+
+    # Upgrade a database already on 011 with a change for a task link.
+    edge_changes = ("SELECT c.seq FROM change c JOIN edge e ON c.edge_id = e.id"
+                    " WHERE e.src = %s AND e.dst = %s")
+    old_edge = (note["id"], nid)
+    previous = rows(config, [], edge_changes, old_edge)
+    assert len(previous) == 1
+    brain_server.migrate({**config, "migrations": str(migrations)})
+    assert rows(config, HIDING, edge_changes, old_edge) == previous
+    assert rows(config, [], edge_changes, old_edge) == []
+
+    with brain_server.connect(config) as conn, conn.cursor() as cur:
+        brain_server.set_context(cur, config, SYSTEM, agent.clearance, agent.trust, "test")
+        hit = brain_server.show(cur, agent, {}, {}, f"task:{alias}")
+        assert (hit["id"], hit["number"]) == (nid, link["number"])
+        linked = brain_server.add_node(cur, agent, {}, {"kind": "note", "title": "New task link",
+                                                         "body": f"[errand](task:{link['number']})"})
+    (new_seq,), = rows(config, [], edge_changes, (linked["id"], nid))
+    assert new_seq > previous[0][0]
