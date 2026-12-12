@@ -2,12 +2,15 @@
 and agents). Run `brain guide` for how and when to use it.
 
 Configuration (environment):
-  BRAIN_URL               the service, e.g. http://brain.example:7676
-  BRAIN_TOKEN_FILE        the token used by default (agent trust on nova)
+  BRAIN_URL               the service, e.g. https://brain.example.org
+  BRAIN_TOKEN_FILE        a static token: used where no sign-in is stored,
+                          and always under BRAIN_AGENT unless using --owner
+  BRAIN_AGENT             set (not empty, not 0) in an agent's environment:
+                          use BRAIN_TOKEN_FILE instead of the stored sign-in
   BRAIN_OWNER_TOKEN_FILE  the token used with --owner
   BRAIN_LOGIN_CONFIG      JSON settings for `brain login`; a stored sign-in
-                          is used without BRAIN_TOKEN_FILE, and with --owner
-                          without BRAIN_OWNER_TOKEN_FILE
+                          comes before BRAIN_TOKEN_FILE, and is what --owner
+                          uses without BRAIN_OWNER_TOKEN_FILE
   BRAIN_SESSION           this session's id; otherwise taken from
                           WB_SESSION or CLAUDE_CODE_SESSION_ID when set
   BRAIN_PROJECT           the project memories are filed under; otherwise
@@ -80,13 +83,31 @@ def project_name():
     return re.sub(r"[^a-z0-9_-]+", "-", Path(top).name.lower()).strip("-") or None
 
 
+def agent_environment():
+    return os.environ.get("BRAIN_AGENT", "") not in ("", "0")
+
+
 class Client:
     def __init__(self, owner):
         self.login_config = None
         self.open = urllib.request.urlopen
         variable = "BRAIN_OWNER_TOKEN_FILE" if owner else "BRAIN_TOKEN_FILE"
         path = os.environ.get(variable)
-        if path:
+        if owner:
+            # --owner reaches the sign-in even where BRAIN_TOKEN_FILE is set.
+            static = bool(path)
+            config = None if static else brain_login.settings()
+        elif agent_environment():
+            # An agent's default credentials never depend on the stored sign-in.
+            if not path:
+                sys.exit("brain: BRAIN_TOKEN_FILE is not set, and BRAIN_AGENT keeps the stored sign-in out of use")
+            static, config = True, None
+        else:
+            # The person at the terminal: their own sign-in comes before the
+            # host's static token, which is the agents'.
+            config = brain_login.settings()
+            static = bool(path) and (config is None or not brain_login.signed_in())
+        if static:
             self.url = os.environ.get("BRAIN_URL", "").rstrip("/")
             if not self.url:
                 sys.exit("brain: BRAIN_URL is not set")
@@ -95,12 +116,10 @@ class Client:
             except OSError as error:
                 sys.exit(f"brain: cannot read the token in {path}: {error.strerror}")
         else:
-            # Without a static token for the role asked for, the owner's own
-            # sign-in: --owner reaches it even where BRAIN_TOKEN_FILE is set.
-            self.login_config = brain_login.settings()
-            if self.login_config is None:
+            if config is None:
                 sys.exit(f"brain: {variable} is not set; configure `brain login` to use a provider sign-in")
-            self.url = self.login_config["publicBaseUrl"]
+            self.login_config = config
+            self.url = config["publicBaseUrl"]
             self.open = brain_signin.direct_opener().open
 
     def call(self, method, path, query=None, body=None):
@@ -413,14 +432,16 @@ def command():
     commands.add_parser("guide", help="how and when to use brain (read this first)")
     commands.add_parser("login", help="sign in from any browser, including over SSH",
                         description="Open the printed link on any device. Confirm only if the page shows the "
-                        "same code as your terminal. Requires BRAIN_LOGIN_CONFIG; a configured static token "
-                        "file still takes precedence.")
+                        "same code as your terminal. Requires BRAIN_LOGIN_CONFIG. Signed in, you act as "
+                        "yourself; agents' environments (BRAIN_AGENT) keep the static token.")
     commands.add_parser("logout", help="remove the stored sign-in; revoke it if configured")
     commands.add_parser("whoami", help="show the sign-in method, actor, trust and hiding tags")
     commands.add_parser("kinds", help="node kinds, edge types and the tags that hide a record")
 
-    p = commands.add_parser("search", help="search: words, tag:x, kind:x, task:YYYYMMDD-HHMMSS, and, or, not, ( ), *")
-    p.add_argument("query", nargs="+")
+    p = commands.add_parser("search", help="search by words, tags, kind, task ID and UTC occurrence date")
+    p.add_argument("query", nargs="+", help="words, tag:x, kind:x, task:YYYYMMDD-HHMMSS, date:YYYY-MM-DD or "
+                   "date:YYYY-MM-DD..YYYY-MM-DD (UTC occurrence days, inclusive); combine with and, or, not, ( ); "
+                   "* finds everything")
     p.add_argument("--kind")
     p.add_argument("-n", "--limit", type=int, default=10)
     p.add_argument("--deleted", action="store_true", help="include deleted nodes")
@@ -442,7 +463,12 @@ def command():
     p.add_argument("ref", help="node id or scheme:value identifier")
     p.add_argument("--history", action="store_true", help="also print earlier versions")
 
-    def content_options(p):
+    p = commands.add_parser("item", help="open a note or reference with its ordered documents and files")
+    p.add_argument("ref", help="parent record id or scheme:value identifier")
+    p.add_argument("-n", "--limit", type=int, help="parts per page (1–20)")
+    p.add_argument("--after", help="continue from the previous page's cursor")
+
+    def content_options(p, *, creating=False):
         p.add_argument("--body", help="body text")
         p.add_argument("--body-file", help="read the body from a file, or - for stdin")
         p.add_argument("--prop", action="append", metavar="KEY=VALUE",
@@ -450,16 +476,24 @@ def command():
         p.add_argument("--props-json", help="properties as a JSON object")
         p.add_argument("--id", action="append", dest="ids", metavar="SCHEME:VALUE",
                        help="attach an external identifier (doi:..., url:..., org-id:...)")
-        p.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG",
-                       help="a tag to file it under (repeatable); `brain whoami` lists the tags that hide a record")
-        p.add_argument("--occurred", help="when it happened (ISO 8601), if not now")
+        visibility = p.add_mutually_exclusive_group() if creating else p
+        visibility.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG",
+                                help="a tag to file it under (repeatable); `brain whoami` lists the tags that hide a record")
+        if creating:
+            visibility.add_argument("--public", action="store_const", const=[], dest="tags",
+                                    help="deliberately leave it untagged; a new item part otherwise copies its parents' tags")
+        p.add_argument("--occurred", help="when it happened (timestamp with Z or UTC offset); omitted means undated")
 
     p = commands.add_parser("add", help="add a node")
-    p.add_argument("kind")
+    p.add_argument("kind", help='e.g. note, reference or file; for a file use --prop or --props-json: '
+                   'location is {"kind":"unknown"}, {"kind":"body"}, or {"kind":"path","host":…,"path":…}; '
+                   'a path is metadata, not an upload')
     p.add_argument("title", nargs="?")
-    content_options(p)
+    content_options(p, creating=True)
     p.add_argument("--link", action="append", metavar="TYPE:REF",
-                   help="link the new node to REF (repeatable), e.g. about:<id>")
+                   help="link the new node to REF (repeatable), e.g. attached:<parent> for a file")
+    p.add_argument("--links-json", help='inline links as a JSON list, e.g. '
+                   '\'[{"type":"contains","from":"citekey:paper","key":"doc:000010"}]\' for a new document note')
     p.add_argument("--force", action="store_true",
                    help="add a memory even though similar ones exist")
 
@@ -488,9 +522,10 @@ def command():
 
     p = commands.add_parser("link", help="add an edge: SRC TYPE DST")
     p.add_argument("src")
-    p.add_argument("type")
+    p.add_argument("type", help="e.g. PARENT contains NOTE, or FILE attached PARENT (no key)")
     p.add_argument("dst")
-    p.add_argument("--key", help="tells parallel edges of one type apart")
+    p.add_argument("--key", help="tells parallel edges apart; on contains, doc: and exactly six ASCII digits "
+                   "order a document note within its note or reference parent")
     p.add_argument("--confidence", type=float, help="for inferred edges, 0..1")
     p.add_argument("--method", help="manual (default), agent, embedding, ...")
 
@@ -509,6 +544,29 @@ def command():
 
     p = commands.add_parser("unlink", help="retract an edge by its id")
     p.add_argument("edge")
+
+    p = commands.add_parser("journal", help="add or list Markdown journal entries by authored date")
+    actions = p.add_subparsers(dest="action", required=True)
+    add = actions.add_parser("add", help="write a journal entry")
+    listing = actions.add_parser("list", help="list a day or an inclusive range")
+    for action in (add, listing):
+        action.add_argument("date", metavar="DATE", help="authored calendar date, YYYY-MM-DD")
+    add.add_argument("--tz", default="UTC", help="authored IANA time zone (default UTC)")
+    add.add_argument("--occurred", metavar="INSTANT", help="offset-bearing timestamp on DATE in --tz "
+                     "(default: first instant of the local day)")
+    listing.add_argument("--tz", help="display instants in this IANA zone instead of each entry's authored zone; "
+                         "does not change which entries are listed")
+    add.add_argument("--title", help="default: the date")
+    content = add.add_mutually_exclusive_group(required=True)
+    content.add_argument("--body", help="Markdown text")
+    content.add_argument("--body-file", help="read Markdown from a file, or - for stdin")
+    visibility = add.add_mutually_exclusive_group()
+    visibility.add_argument("--tag", "-t", action="append", dest="tags",
+                            help="a tag (repeatable); without one, use BRAIN_NOTE_TAGS")
+    visibility.add_argument("--public", action="store_true", help="deliberately leave this entry untagged")
+    listing.add_argument("--to", metavar="END", help="last date, inclusive (default: DATE)")
+    listing.add_argument("-n", "--limit", type=int, help="page size (1–200, default 20)")
+    listing.add_argument("--after", metavar="CURSOR", help="continue from the preceding page's next_cursor")
 
     def task_options(p):
         p.add_argument("--state", choices=["todo", "next", "waiting", "hold", "someday", "done", "cancelled"])
@@ -548,7 +606,7 @@ def command():
     a.add_argument("--client-id", metavar="PREFIX", help="derive stable client ids for adds without their own")
 
     p = commands.add_parser("tasks", help="list tasks, all or those a search finds")
-    p.add_argument("query", nargs="*", help="as for search: words, tag:x, task:YYYYMMDD-HHMMSS, and, or, not")
+    p.add_argument("query", nargs="*", help="as for search, e.g. words, tag:x, task:YYYYMMDD-HHMMSS, date:YYYY-MM-DD")
     p.add_argument("--state", default="open", help="open (default), closed, all, or states with commas")
     p.add_argument("--tag", help="only tasks that carry this tag")
     p.add_argument("-n", "--limit", type=int, default=100)
@@ -584,6 +642,7 @@ def command():
     p.add_argument("export", type=Path)
     p.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG", default=[],
                    help="a tag for the imported nodes (repeatable)")
+    p.add_argument("--source-host", metavar="NAME", help="machine on which the export's absolute POSIX attachment paths live")
     p.add_argument("--flashcards", action="store_true", help="also import the flashcards")
     p.add_argument("--rate-kib", type=int, default=256, help="send at most this many KiB a second")
     p.add_argument("--apply", action="store_true", help="write; without it, only report")
@@ -613,8 +672,8 @@ def command():
             brain_login.logout()
         else:
             brain_login.login(brain_login.settings())
-            if os.environ.get("BRAIN_TOKEN_FILE"):
-                print("BRAIN_TOKEN_FILE still takes precedence over the stored sign-in.", file=sys.stderr)
+            if agent_environment():
+                print("BRAIN_AGENT is set here: commands in this environment keep using BRAIN_TOKEN_FILE.", file=sys.stderr)
         return
 
     client = Client(args.owner)
@@ -658,6 +717,11 @@ def command():
         out = client.call("GET", "/v1/wake", {"lines": args.lines, "project": args.project or project_name()})
         if not args.json:
             print(brain_format.wake(out, args.max_bytes))
+    elif args.command == "item":
+        ref = urllib.parse.quote(args.ref, safe="")
+        out = client.call("GET", f"/v1/items/{ref}", {"limit": args.limit, "after": args.after})
+        if not args.json:
+            print(brain_format.item(out))
     elif args.command == "show":
         nid = client.resolve(args.ref)
         out = client.call("GET", f"/v1/nodes/{nid}")
@@ -666,7 +730,12 @@ def command():
         if not args.json:
             print(brain_format.node(out, out.get("history", ())))
     elif args.command == "add":
-        links = []
+        try:
+            links = json.loads(args.links_json) if args.links_json is not None else []
+        except ValueError:
+            sys.exit("brain: --links-json must be a JSON list of links")
+        if not isinstance(links, list):
+            sys.exit("brain: --links-json must be a JSON list of links")
         for link in args.link or []:
             rel, sep, ref = link.partition(":")
             if not sep:
@@ -681,14 +750,15 @@ def command():
             "body": read_body(args),
             "props": props,
             "force": args.force,
-            "tags": args.tags or [],
             "occurred_at": args.occurred,
             "identifiers": parse_identifiers(args.ids),
             "links": links,
         }
+        if args.tags is not None:
+            body["tags"] = args.tags
         out = client.call("POST", "/v1/nodes", body=body)
         if not args.json:
-            print(brain_format.results([out]))
+            print(brain_format.results([out]) + brain_format.inherited_tags(out))
     elif args.command == "cat":
         node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
         if file_note(node):
@@ -791,6 +861,23 @@ def command():
         out = client.call("POST", f"/v1/edges/{args.edge}/retract")
         if not args.json:
             print(f"retracted edge {out['id']}")
+    elif args.command == "journal" and args.action == "add":
+        tags = [] if args.public else note_tags(args)
+        if not tags and not args.public:
+            parser.error("journal add needs --tag, BRAIN_NOTE_TAGS, or --public to publish an untagged entry")
+        body = {"date": args.date, "tz": args.tz, "body": read_body(args), "tags": tags}
+        if args.title is not None:
+            body["title"] = args.title
+        if args.occurred is not None:
+            body["occurred_at"] = args.occurred
+        out = client.call("POST", "/v1/journal", body=body)
+        if not args.json:
+            print(brain_format.results([out]))
+    elif args.command == "journal":
+        out = client.call("GET", "/v1/journal", {"date": args.date, "to": args.to, "tz": args.tz,
+                                                  "limit": args.limit, "after": args.after})
+        if not args.json:
+            print(brain_format.journal(out))
     elif args.command == "task" and args.action == "batch":
         out = task_batch(client, args, task_parser)
         if not args.json:
@@ -871,7 +958,7 @@ def command():
     elif args.command == "import-nodes":
         export = json.loads(args.export.read_text())
         if brain_nodes_import.run(client, BrainError, export, args.tags, args.apply, args.rate_kib * 1024,
-                                  args.flashcards):
+                                  args.flashcards, source_host=args.source_host):
             sys.exit(1)
         return
     elif args.command == "zotero-connector":

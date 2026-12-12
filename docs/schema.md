@@ -65,6 +65,34 @@ search, times, tags). Everything kind-specific is `props`, checked by the
 writing service against `kind.schema`. A reference's props are its CSL-JSON
 item, the format Zotero and citation tools already speak.
 
+### Items, attachments and journal days
+
+A note or reference may be an item parent. There is no new item row: a
+`contains` edge runs from the parent to a document (`note`); `attached`
+runs **from a file to its parent**. Ordered document positions are edge
+keys, not node props. They are not unique across children. The service
+checks new item edges; other uses of `contains` (including session
+messages and projected headings) keep their meaning. On creation under a
+parent, an omitted tag list copies the parent's tags; `[]` does not. RLS
+hides a relationship unless both ends are visible. Later edits never copy tags.
+
+A journal entry is a held note (`props.sources` absent) with an explicit
+`props.journal = {"date":"YYYY-MM-DD","tz":"IANA/Zone"}` and a non-null
+`occurred_at` instant. The list selects the authored date and orders by
+`(occurred_at,id)`. No date is unique; dated notes without the marker are
+not enrolled. UTC `date:` search uses the `occurred_at` index as before.
+
+Files record their primary content location in `props.location`: `body`
+for original text, `path` for a file on a named host, `unknown` when only
+descriptive metadata is available. The optional `path` observation is the
+host's hash, size, file stamp and observation time, not proof of custody.
+File-kept notes keep their separate projector-owned `props.sources`.
+Locations are versioned and protected as node props, never globally
+unique identifiers. Two hidden or public nodes may point at identical
+bytes. These locations need no schema migration, disk lookup or byte upload. WAL and
+dumps include the metadata, not an external file. The reserved object
+location and backup rules are in the [design](design/items-journal-media.md).
+
 ## Guarantees the schema enforces
 
 These were each tested.
@@ -74,6 +102,13 @@ These were each tested.
   transaction with `SET LOCAL`), and the times from the clock. A write
   without it fails. Supplied values are overwritten; an import that needs
   the original time sets `occurred_at`.
+- **Feed events have clearance too.** `012-change-clearance.sql` requires
+  read access both now and at the write: a node event names its revision, and
+  new edge events record the tags of both live endpoints. An old edge event
+  without that evidence is shown only to callers cleared for every hiding
+  tag. The migration does not rewrite existing events. An application rollback
+  can leave the migration installed: older servers still read and write through
+  the same tables and triggers. Reverting the policy would reopen the leak.
 - **Edits keep history.** A content change to a node (kind, title, body,
   props, tags, occurred_at) saves the previous version and bumps
   `revision`. Removing is tombstoning (`deleted_at`) or retracting.
@@ -104,7 +139,7 @@ anyway. The same holds for clearances once row-level security exists.
 | `tags`, `node_tags` | the node's `tags` (since 0.9; `tag` nodes and `tagged` edges before) |
 | `creators`, `node_creators` | `person` nodes, `authored` edges; role and position in props |
 | `serial_details`, `monograph_details`, `media_details` | the reference's CSL-JSON props |
-| `attachment_details` | `file` nodes, `attached` edges; hashes and locations as identifiers |
+| `attachment_details` | `file` nodes with metadata props and `attached` edges; the import's `nodes-id` identifies the record, not its bytes |
 | `flashcard_details` | `flashcard` nodes' props |
 | `org_roam_details`, `org_roam_files` | import-time only; org ids become identifiers |
 | `aliases`, `refs`, `identifiers` | `identifier` (aliases may also be props) |
@@ -206,11 +241,10 @@ Chatbots without a shell reach brain through libra's gateway
 (`docs/yath-remote-mcp.md`), which signs them in with Kanidm and forwards to
 `POST /mcp` on the service with the `connectors` token. How it is presented:
 
-- **Eight tools mirroring the command line** (`brain_wake`, `brain_search`,
-  `brain_show`, `brain_add`, `brain_edit`, `brain_link`, `brain_tasks`,
-  `brain_task`), not one generic
-  query tool and not a tool per kind. Each description starts with when to
-  use it, because a chatbot picks tools from descriptions alone.
+- **Tools mirror the command line** (see `API.md` §7), including opening
+  an item with its visible parts and creating or listing journal entries.
+  Each description starts with when to use it, because a chatbot picks
+  tools from descriptions alone.
 - **Text results in the CLI's format** (`brain/src/brain_format.py`), so a
   chatbot, an agent and the owner read the same thing, with short ids it can
   pass back.

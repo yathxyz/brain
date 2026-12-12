@@ -1,18 +1,20 @@
 """brain import-nodes: the old knowledge base's references and flashcards, once.
 
-Reads the JSON export of `nodes` (brain/docs/cutover-nodes.md has the query)
-and writes each reference as a `reference` node whose props are its CSL-JSON
-item, each attachment as a `file` node attached to it (metadata only: the files
-stay in Zotero's storage), each child note as a note it contains, and each
+Reads the JSON export of `nodes` and writes each reference as a `reference`
+node whose props are its CSL-JSON item, each attachment as a `file` node
+attached to it (metadata only), each child note as a note it contains, and each
 org-roam note that cited it as a `cites` edge from that note. With
 --flashcards, each flashcard becomes a `flashcard` node, contained in the note
 it was written in, keeping its Anki identity so its notes are not made again. Every
 node carries a `nodes-id` identifier, so a second run changes only what
 differs. Without --apply nothing is written."""
 
+import ntpath
 import re
 import sys
 import time
+
+from brain_location import valid_host, valid_path
 
 CSL_TYPES = {
     "article": "article-journal", "video": "motion_picture", "book": "book", "webpage": "webpage",
@@ -85,21 +87,38 @@ def identifiers(nodes_id, refs, url):
     return out
 
 
-def plan(ref, tags):
+def display_basename(reference):
+    """Keep directories out of labels, including old Zotero and Windows references."""
+    name = ntpath.basename(reference.removeprefix("storage:"))
+    if name and len(name) <= 4096 and name not in (".", "..") and name.isprintable() and not name.isspace():
+        return name
+    return None
+
+
+def plan(ref, tags, source_host):
     """The nodes and edges one reference becomes, each node keyed by its nodes id."""
     item, refs = csl(ref)
     nodes = [{"key": ref["id"], "kind": "reference", "title": ref["title"], "body": ref.get("abstract"),
               "tags": tags, "props": item, "identifiers": identifiers(ref["id"], refs, ref.get("url"))}]
     edges = []
     for a in ref["attachments"]:
-        # "storage:NAME" is a file in Zotero's storage; anything else is a path on the machine that linked it.
         path = a.get("file_path") or ""
-        filename = path.removeprefix("storage:") or None
-        location = None if not path else "zotero-storage" if path.startswith("storage:") else "linked-path"
-        props = {k: v for k, v in (("mime", a.get("mime_type")), ("filename", filename), ("url", a.get("url")),
-                                   ("location", location)) if v}
-        nodes.append({"key": a["id"], "kind": "file", "title": a.get("title") or filename, "body": None,
-                      "tags": tags, "props": props, "identifiers": [{"scheme": "nodes-id", "value": a["id"]}]})
+        filename = display_basename(path)
+        props = {k: v for k, v in (("mime", a.get("mime_type")), ("filename", filename), ("url", a.get("url"))) if v}
+        if source_host and valid_path(path):
+            props["location"] = {"kind": "path", "host": source_host, "path": path}
+        else:
+            props["location"] = {"kind": "unknown"}
+            if path:
+                props["source_path_hint"] = path
+        title = a.get("title")
+        if not title or title == path:
+            title = filename
+        elif title.startswith(("/", "\\", "storage:")) or ntpath.isabs(title):
+            title = display_basename(title)
+        nodes.append({"key": a["id"], "kind": "file", "title": title and title[:1000], "body": None,
+                      "tags": tags, "props": props,
+                      "identifiers": [{"scheme": "nodes-id", "value": a["id"]}]})
         edges.append((a["id"], "attached", ref["id"]))
     for n in ref["notes"]:
         nodes.append({"key": n["id"], "kind": "note", "title": n.get("title"), "body": n.get("body"),
@@ -123,9 +142,46 @@ def plan_flashcard(card, tags):
     return [node], [(f"org-id:{card['org_id']}", "contains", card["id"])] if card.get("org_id") else []
 
 
-def run(client, error_type, export, tags, apply, rate, flashcards=False):
+def replay_patch(node, held):
+    """Only import fields supplied by the export, not an entire snapshot of the file."""
+    props, current = node["props"], held["props"]
+    changes = {k: v for k, v in props.items() if current.get(k) != v}
+    # Attachment exports describe a file but supply no body, original or otherwise.
+    fields = ("title",) if node["kind"] == "file" else ("title", "body")
+    patch = {k: node[k] for k in fields if node[k] != held[k]}
+    if node["kind"] == "file":
+        old = current.get("location")
+        # All legacy string labels mean unknown. Other primaries, including an
+        # observation or an old object, are not the importer's to replace.
+        if old is not None and not isinstance(old, str) and old != {"kind": "unknown"}:
+            changes.pop("location", None)
+            changes.pop("source_path_hint", None)
+        location = changes.get("location", old)
+        if isinstance(location, dict) and location.get("kind") in ("path", "body"):
+            if "source_path_hint" in current:
+                patch["unset_props"] = ["source_path_hint"]
+        elif "location" in changes and "source_path_hint" in props:
+            # The replacement is still unresolved; explicitly keep its hint.
+            changes["source_path_hint"] = props["source_path_hint"]
+    if changes:
+        patch["set_props"] = changes
+    have = {(i["scheme"], i["value"]) for i in held["identifiers"]}
+    missing = [i for i in node["identifiers"] if (i["scheme"], i["value"]) not in have]
+    if missing:
+        patch["identifiers"] = missing
+    if not set(node["tags"]) <= set(held["tags"]):
+        patch["add_tags"] = node["tags"]
+    # PATCH needs a node assignment even if the only addition is an identifier.
+    if patch or held["deleted_at"]:
+        patch["deleted"] = False
+    return patch
+
+
+def run(client, error_type, export, tags, apply, rate, flashcards=False, source_host=None):
     """Import the references of EXPORT, and its flashcards when FLASHCARDS, each node under TAGS; returns how
     many writes failed."""
+    if source_host is not None and not valid_host(source_host):
+        raise error_type("--source-host must be a lowercase DNS-style machine name")
     tags = sorted({tag.lower() for tag in tags})
     counts = {"add": 0, "update": 0, "same": 0, "edges": 0, "edges held": 0, "citers missing": 0}
     failed = 0
@@ -140,7 +196,7 @@ def run(client, error_type, export, tags, apply, rate, flashcards=False):
             raise
 
     plans, claimed = [], {}
-    items = [(ref, plan(ref, tags)) for ref in export["references"]]
+    items = [(ref, plan(ref, tags, source_host)) for ref in export["references"]]
     if flashcards:
         items += [({**card, "title": card.get("title") or card["front"]}, plan_flashcard(card, tags))
                   for card in export.get("flashcards", [])]
@@ -161,19 +217,16 @@ def run(client, error_type, export, tags, apply, rate, flashcards=False):
                 nid = find("nodes-id", node["key"])
                 if nid is not None:
                     held = client.call("GET", f"/v1/nodes/{nid}")
-                    wanted = {k: node[k] for k in ("title", "body", "props")}
-                    have = {(i["scheme"], i["value"]) for i in held["identifiers"]}
-                    missing = [i for i in node["identifiers"] if (i["scheme"], i["value"]) not in have]
-                    # Tags a person put on it since stay: the import only adds its own.
-                    if all(held.get(k) == v for k, v in wanted.items()) and not held.get("deleted_at") \
-                            and not missing and set(tags) <= set(held["tags"]):
+                    if held["kind"] != node["kind"]:
+                        raise error_type(f"nodes-id {node['key']} already identifies a different kind of node")
+                    patch = replay_patch(node, held)
+                    if not patch:
                         counts["same"] += 1
                     else:
                         counts["update"] += 1
                         if apply:
-                            client.call("PATCH", f"/v1/nodes/{nid}", body={
-                                "title": node["title"], "body": node["body"], "add_tags": tags,
-                                "set_props": node["props"], "deleted": False, "identifiers": missing})
+                            patch["expect_revision"] = held["revision"]
+                            client.call("PATCH", f"/v1/nodes/{nid}", body=patch)
                 else:
                     counts["add"] += 1
                     if apply:

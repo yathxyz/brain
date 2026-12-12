@@ -9,6 +9,8 @@ clients.
   change feed, MCP, CalDAV), and where it departs from the proposal.
 - [`docs/schema.md`](docs/schema.md): the data model and what the database
   guarantees.
+- [`docs/design/items-journal-media.md`](docs/design/items-journal-media.md):
+  item parts, journal days and the plan for private media storage.
 - `brain guide` ([`src/guide.md`](src/guide.md)): the manual agents read.
 
 `brain --version` prints the installed client's package version. It works

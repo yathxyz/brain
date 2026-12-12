@@ -68,6 +68,30 @@ A few notes are kept in files instead, in Edwin's notes folder on ex44, and
 brain holds only their titles, tags and links: `brain cat` and `brain edit`
 name the file, which is where to change them.
 
+## Items and journal
+
+`brain item REF` reads a note or reference and the documents and files
+directly under it. Link a note with `brain link PARENT contains NOTE
+--key doc:000010`; link a file with `brain link FILE attached PARENT`.
+`brain add file "Clip" --prop filename=clip.mp4` saves metadata with no
+known location. To point at a file, add
+`--prop 'location={"kind":"path","host":"files.example.org","path":"/path/to/clip.mp4"}'`.
+That path belongs to **files.example.org**, not necessarily to the machine showing it;
+brain does not serve it. `location={"kind":"body"}` means the text in the
+body is itself the original. A file-kept note still names its projector's
+`sources`. Don't copy sensitive paths into a public parent or its body.
+When you create a part under a parent, omitted tags copy the parent's tags;
+the reply says which were copied. An explicit empty list means open. Later
+tags and deletion apply to each record separately. To resume an item or
+journal list, pass the returned cursor with `--after`.
+
+`brain journal add 2026-12-10 --tz America/New_York --body-file entry.md -t TAG`
+saves a journal note under that date and zone. Choose a hiding tag from
+`brain whoami` for private prose; a topic tag alone does not hide it.
+`brain journal list 2026-12-10 --to 2026-12-12` lists entries by the
+dates their authors chose. Several entries may share a date. An ordinary
+note with a timestamp is not an entry; `date:` search still uses UTC.
+
 ## Tasks
 
 Tasks have UTC creation-time IDs like `task:20261201-151207`. Old numeric
@@ -185,11 +209,12 @@ or `"scheduled": null` in a `brain_task_batch` `set`.
 
 ## Searching and tagging
 
-A search is words, tags and kinds together, after notmuch:
+A search combines words, tags, kinds and UTC occurrence dates:
 
     brain search growth cone              both words, stemmed and ranked
     brain search '"growth cone" -dish'    a phrase, and not a word
     brain search tag:home kind:task       tagged home, and a task
+    brain search date:2026-12-10..2026-12-12  an occurrence on any of those UTC days
     brain search tag:a or tag:b           either; `and` binds tighter
     brain search not tag:done '(' x or y ')'
     brain search '*'                      everything (messages on request:

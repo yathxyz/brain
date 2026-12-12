@@ -8,7 +8,7 @@
   stdenvNoCC,
   python3,
 }: let
-  serverPython = python3.withPackages (ps: [ps.psycopg]);
+  serverPython = python3.withPackages (ps: [ps.psycopg ps.tzdata]);
   # -I keeps the environment and the script's directory off sys.path, so the
   # modules are found only where they were installed.
   launcher = python: module: ''
@@ -21,7 +21,7 @@
 in
   stdenvNoCC.mkDerivation {
     pname = "brain";
-    version = "0.16.1";
+    version = "0.17.0";
 
     src = lib.fileset.toSource {
       root = ./src;
@@ -31,6 +31,7 @@ in
         ./src/brain_login.py
         ./src/brain_signin.py
         ./src/brain_format.py
+        ./src/brain_location.py
         ./src/brain_import.py
         ./src/brain_nodes_import.py
         ./src/brain_bib.py
@@ -53,7 +54,7 @@ in
       runHook preInstall
       mkdir -p $out/bin $out/lib/brain $out/share/brain
       cp brain_cli.py brain_login.py brain_signin.py brain_server.py brain_format.py brain_import.py brain_nodes_import.py brain_bib.py brain_zotero.py brain_secrets.py brain_query.py \
-        brain_tasks.py brain_ical.py brain_org.py brain_task_import.py brain_caldav.py $out/lib/brain/
+        brain_location.py brain_tasks.py brain_ical.py brain_org.py brain_task_import.py brain_caldav.py $out/lib/brain/
       for module in brain_cli brain_server; do
         substituteInPlace "$out/lib/brain/$module.py" --replace-fail '"unpackaged"' "\"$version\""
       done

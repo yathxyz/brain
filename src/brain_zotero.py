@@ -128,55 +128,31 @@ class Saver:
     def __init__(self, client, error_type, tags):
         self.client, self.error_type, self.tags = client, error_type, list(tags)
 
-    def find(self, scheme, value):
-        try:
-            return self.client.call("GET", "/v1/resolve", {"scheme": scheme, "value": value})["id"]
-        except self.error_type as error:
-            if "HTTP 404" in str(error):
-                return None
-            raise
-
-    def held(self, item):
-        """The reference already in brain for this DOI or URL, if any."""
-        for scheme, value in (("doi", (item.get("DOI") or "").lower()), ("url", item.get("URL"))):
-            if value:
-                found = self.find(scheme, value)
-                if found:
-                    return found
-        return None
-
     def save(self, item):
-        """Save one Zotero item; returns (brain id, whether it was new)."""
+        """One reference and its parts are committed together by the service."""
         props = csl(item)
-        found = self.held(props)
-        if found:
-            return found, False
-        key = base = citekey(props)
-        suffix = iter("abcdefghijklmnopqrstuvwxyz")
-        while self.find("citekey", key):
-            key = base + next(suffix)
-        props["citation-key"] = key
-        identifiers = [{"scheme": "citekey", "value": key}]
-        if props.get("DOI"):
-            identifiers.append({"scheme": "doi", "value": props["DOI"].lower()})
-        if props.get("URL"):
-            identifiers.append({"scheme": "url", "value": props["URL"]})
-        rid = self.client.call("POST", "/v1/nodes", body={
-            "kind": "reference", "title": props["title"], "body": props.get("abstract"), "tags": self.tags,
-            "props": props, "identifiers": identifiers})["id"]
+        parts = []
+
+        def append(source, part):
+            # Zotero's own `tags` are bibliographic keywords, not a request
+            # to publish this part independently of the connector's tags.
+            if isinstance(source, dict) and "brainTags" in source:
+                part["tags"] = source["brainTags"]
+            parts.append(part)
+
+        notes = item.get("notes") or []
+        if len(notes) > 99_999:
+            raise self.error_type("at most 99999 Zotero note positions fit the spaced document keys", 413)
         for attachment in item.get("attachments") or []:
-            self.client.call("POST", "/v1/nodes", body={
-                "kind": "file", "title": attachment.get("title"), "tags": self.tags,
-                "props": {k: v for k, v in (("mime", attachment.get("mimeType")), ("url", attachment.get("url")))
-                          if v},
-                "links": [{"type": "attached", "to": rid}]})
-        for note in item.get("notes") or []:
+            append(attachment, {"kind": "file", "title": attachment.get("title"),
+                                "props": {k: v for k, v in (("mime", attachment.get("mimeType")),
+                                                            ("url", attachment.get("url"))) if v}})
+        for index, note in enumerate(notes, 1):
             text = note_text(note)
             if text:
-                self.client.call("POST", "/v1/nodes", body={
-                    "kind": "note", "title": f"Note on {props['title']}"[:1000], "body": text, "tags": self.tags,
-                    "links": [{"type": "contains", "from": rid}]})
-        return rid, True
+                append(note, {"kind": "note", "position": index, "body": text})
+        return self.client.call("POST", "/v1/zotero/items", body={
+            "props": props, "citekey": citekey(props), "tags": self.tags, "parts": parts})
 
 
 def handler(saver):
@@ -213,6 +189,11 @@ def handler(saver):
                 return self.ping()
             self.reply(404, {"error": "not found"})
 
+        def save_item(self, item):
+            result = saver.save(item)
+            print(f"brain zotero-connector: {self.path}: {'saved' if result['created'] else 'held'}", file=sys.stderr)
+            return {**result, "title": item.get("title", "")}
+
         def do_POST(self):
             if not self.origin_allowed():
                 return self.reply(403, {"error": "only the browser extension may use this"})
@@ -225,19 +206,13 @@ def handler(saver):
                 if self.path == "/connector/ping":
                     return self.ping()
                 if self.path == "/connector/saveItems":
-                    saved = []
-                    for item in data.get("items") or []:
-                        rid, new = saver.save(item)
-                        print(f"{'saved' if new else 'held'} {rid} {item.get('title', '?')[:80]}", file=sys.stderr)
-                        saved.append({"id": rid, "title": item.get("title", "")})
-                    return self.reply(201, {"items": saved})
+                    return self.reply(201, {"items": [self.save_item(item) for item in data.get("items") or []]})
                 if self.path == "/connector/saveSnapshot":
                     uri = data.get("uri") or data.get("url")
                     if not uri:
                         return self.reply(400, {"error": "missing uri"})
-                    rid, new = saver.save({"itemType": "webpage", "title": data.get("title") or uri, "url": uri})
-                    print(f"{'saved' if new else 'held'} {rid} {uri[:80]}", file=sys.stderr)
-                    return self.reply(201, {"items": [{"id": rid, "title": data.get("title", "")}]})
+                    item = {"itemType": "webpage", "title": data.get("title") or uri, "url": uri}
+                    return self.reply(201, {"items": [self.save_item(item)]})
                 if self.path == "/connector/getSelectedCollection":
                     return self.reply(200, {"id": "L1", "name": "brain", "libraryID": 1, "libraryEditable": True,
                                             "filesEditable": False, "tags": {},
@@ -249,8 +224,9 @@ def handler(saver):
                 # sessionProgress, delaySync, saveSingleFile (files are not kept) and the rest.
                 return self.reply(200)
             except saver.error_type as error:
-                print(f"brain zotero-connector: {self.path}: {error}", file=sys.stderr)
-                return self.reply(500, {"error": str(error)})
+                # Only saveItems and saveSnapshot reach the saver. Its error can contain an identifier.
+                print(f"brain zotero-connector: {self.path}: HTTP {error.status or 502}", file=sys.stderr)
+                return self.reply(error.status or 502, {"error": str(error)})
 
         def log_message(self, format, *args):
             pass

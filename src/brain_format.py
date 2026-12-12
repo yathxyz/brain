@@ -10,6 +10,8 @@ was not the owner.
 
 import json
 
+import brain_location
+
 # What the reader is told to run: the command line, or the MCP tools.
 COMMANDS = {
     "cli": {"wake": "`brain wake`", "search": "`brain search <words>`", "show": "`brain show <id>`",
@@ -35,6 +37,12 @@ def warning(record):
     return f"\n  warning: {record['warning']}" if record.get("warning") else ""
 
 
+def inherited_tags(record):
+    if "inherited_tags" not in record:
+        return ""
+    return "\n  inherited tags from parent(s): " + (" ".join(record["inherited_tags"]) or "(none)")
+
+
 def results(nodes):
     """Search or recent results: one line each, with a snippet under search hits."""
     if not nodes:
@@ -50,7 +58,36 @@ def results(nodes):
 
 def tag_list(node):
     """A record's tags as they end its line, Org's way: `  :a:b:`."""
+    if "tags" in node and node["tags"] is None:
+        return "  " + field_hint(node, "tags")
     return "  :" + ":".join(node["tags"]) + ":" if node.get("tags") else ""
+
+
+def link_text(link):
+    arrow = "->" if link["forward"] else "<-"
+    return (f"  {arrow} {link['rel']:<14} {record_ref(link)}  {link['kind']:<9} "
+            f"{link['title'] or '(untitled)'}  [edge {link['edge_id']}]")
+
+
+def field_hint(record, name):
+    return f"[use brain_read_field id={record['id']} revision={record['revision']} field={name}]"
+
+
+def body_text(record, limit):
+    body = record["body"]
+    if limit and len(body) > limit:
+        return body[:limit] + "\n[... body continues] " + field_hint(record, "body")
+    return body
+
+
+def tags_text(record):
+    return " ".join(record["tags"]) if record["tags"] is not None else field_hint(record, "tags")
+
+
+def revision_text(rev, body_limit=None):
+    header = (f"--- revision {rev['revision']} written {rev['written_at']} by {rev['written_by_title']}"
+              f" (tags {tags_text(rev) or 'none'}, trust {rev['trust']}" + (", deleted" if rev["deleted_at"] else "") + ")")
+    return "\n".join([header, rev["title"] or "(untitled)", *([body_text(rev, body_limit)] if rev["body"] else [])])
 
 
 def node(record, history=(), body_limit=None):
@@ -59,7 +96,7 @@ def node(record, history=(), body_limit=None):
         record["title"] or "(untitled)",
         f"  node id   {record['id']}" if record.get("number") else f"  id        {record['id']}",
         f"  kind      {record['kind']}    trust {record['trust']}    revision {record['revision']}",
-        f"  tags      {' '.join(record['tags']) or '(none)'}",
+        f"  tags      {tags_text(record) or '(none)'}",
         f"  created   {record['created_at']} by {record['created_by_title']}"
         + (f" in {record['created_in']}" if record.get("created_in") else ""),
     ]
@@ -71,28 +108,42 @@ def node(record, history=(), body_limit=None):
         lines.append(f"  DELETED   {record['deleted_at']}")
     for ident in record.get("identifiers", []):
         lines.append(f"  id:       {ident['scheme']}:{ident['value']}")
+    if record["kind"] == "file" and record["props"] is not None:
+        try:
+            brain_location.check(record["props"], record.get("body"))
+            location = record["props"]["location"]
+        except brain_location.Invalid:
+            location = {}  # Legacy labels and malformed declarations aren't bindings.
+        if location.get("kind") == "path":
+            lines.append(f"  content   path on {json.dumps(location['host'])}: "
+                         f"{json.dumps(location['path'], ensure_ascii=False)} (not served by brain)")
+        elif location.get("kind") == "body":
+            lines.append("  content   text in this record")
+        else:
+            lines.append("  content   metadata only; no known location for the original")
     if record.get("props"):
         lines.append("  props     " + json.dumps(record["props"], ensure_ascii=False))
-    for link in record.get("links", []):
-        arrow = "->" if link["forward"] else "<-"
-        lines.append(f"  {arrow} {link['rel']:<14} {record_ref(link)}  {link['kind']:<9} "
-                     f"{link['title'] or '(untitled)'}  [edge {link['edge_id']}]")
+    elif record.get("props") is None:
+        lines.append("  props     " + field_hint(record, "props"))
+    lines.extend(link_text(link) for link in record.get("links", []))
     if record.get("body"):
-        body = record["body"]
-        if body_limit and len(body) > body_limit:
-            body = body[:body_limit] + f"\n[... {len(record['body']) - body_limit} more characters not shown]"
-        lines += ["", body]
+        lines += ["", body_text(record, body_limit)]
     for rev in history:
-        lines += [
-            "",
-            f"--- revision {rev['revision']} written {rev['written_at']} by {rev['written_by_title']}"
-            f" (tags {' '.join(rev['tags']) or 'none'}, trust {rev['trust']}"
-            + (", deleted" if rev["deleted_at"] else "") + ")",
-            rev["title"] or "(untitled)",
-        ]
-        if rev["body"]:
-            lines.append(rev["body"])
+        lines += ["", revision_text(rev, body_limit)]
     return "\n".join(lines)
+
+
+def item_part(part, body_limit=None):
+    label = "Attachment" if part["relation"] == "attached" else "Document"
+    position = " " + part["key"] if part["key"] else ""
+    return f"--- {label}{position} [edge {part['edge_id']}] ---\n" + node(part, body_limit=body_limit)
+
+
+def item(out, body_limit=None):
+    sections = [node(out["parent"], body_limit=body_limit), *(item_part(p, body_limit) for p in out["parts"])]
+    if out["next_cursor"] is not None:
+        sections.append(f"More parts: pass --after {out['next_cursor']}")
+    return "\n\n".join(sections)
 
 
 def wake(out, max_bytes=None, commands="cli"):
@@ -118,6 +169,18 @@ def wake(out, max_bytes=None, commands="cli"):
 def similar(nodes):
     return "\n".join(f"  {short_id(n['id'])}  ({n['trust']}, similarity {n['similarity']})  {n['title']}"
                      for n in nodes)
+
+
+def journal(out):
+    lines = []
+    for entry in out["entries"]:
+        lines.append(f"{short_id(entry['id'])}  {entry['date']} ({entry['tz']})  {entry['occurred_at']}  "
+                     f"{entry['title'] or '(untitled)'}{tag_list(entry)}")
+        if entry["snippet"]:
+            lines.append("    " + " ".join(entry["snippet"].split()))
+    if out.get("next_cursor"):
+        lines.append(f"More entries: after {out['next_cursor']}")
+    return "\n".join(lines) or "no journal entries"
 
 
 def task_line(task):
@@ -158,22 +221,28 @@ def tasks(rows):
     return "\n".join(task_line(t) for t in rows) if rows else "no tasks"
 
 
-def agenda(out):
-    lines = []
+def agenda_lines(out):
     if out["overdue"]:
-        lines.append("Overdue")
-        lines += [f"  {t['day']} {t['why']:<9} " + task_line(t) for t in out["overdue"]]
+        yield "Overdue"
+        for task in out["overdue"]:
+            yield f"  {task['day']} {task['why']:<9} " + task_line(task)
     for day in out["dated"]:
-        lines.append(day["date"])
+        yield day["date"]
         for t in day["tasks"]:
             why = t["why"]
             if t.get("projected_why"):
                 why += f" (projection: {t['projected_why']})"
-            lines.append(f"  {why:<9} " + task_line(t))
+            yield f"  {why:<9} " + task_line(t)
     if out["next"]:
-        lines.append("Next actions")
-        lines += ["  " + task_line(t) for t in out["next"]]
-    return "\n".join(lines) if lines else f"nothing due or scheduled in the {out['days']} days from {out['from']}"
+        yield "Next actions"
+        for task in out["next"]:
+            yield "  " + task_line(task)
+    if not (out["overdue"] or out["dated"] or out["next"]):
+        yield f"nothing due or scheduled in the {out['days']} days from {out['from']}"
+
+
+def agenda(out):
+    return "\n".join(agenda_lines(out))
 
 
 def task_order(task):

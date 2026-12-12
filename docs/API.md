@@ -1,4 +1,4 @@
-# brain API (0.16)
+# brain API (0.17)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -193,10 +193,15 @@ requests and CLI sign-in requests bypass environment proxies. Before saving a
 new sign-in, the CLI checks its bearer at `/v1/whoami`; if brain refuses the
 account, the previous sign-in stays in place.
 
-An explicit `BRAIN_TOKEN_FILE` (`programs.brain.tokenFile`) wins, even if the
-file cannot be read. `--owner` uses `BRAIN_OWNER_TOKEN_FILE` when it is set
-and the stored sign-in otherwise, also beside a default token. Static tokens go to `BRAIN_URL`; stored sign-ins go only to their
-configured `publicBaseUrl`. `brain whoami` reports the method and actor.
+A stored sign-in comes before `BRAIN_TOKEN_FILE` (`programs.brain.tokenFile`):
+signed in, the person at the terminal acts as themselves. Agent launchers
+set `BRAIN_AGENT` (anything but empty or `0`): there the CLI uses
+`BRAIN_TOKEN_FILE` and never the sign-in, even if the file is missing or
+cannot be read. `--owner` uses `BRAIN_OWNER_TOKEN_FILE` when it is set and
+the stored sign-in otherwise, also under `BRAIN_AGENT`. Static tokens go
+to `BRAIN_URL`; stored sign-ins go only to their configured `publicBaseUrl`.
+`brain whoami` reports the method and actor.
+
 The CLI stores tokens in `$XDG_STATE_HOME/brain/login.json` (default
 `~/.local/state/brain/login.json`, mode `0600`), bound to these client settings.
 It refuses to read a symlink, a non-regular file, another user's file, or
@@ -218,6 +223,12 @@ reference to a node is any of:
 
 - its id (a UUIDv7), or the last 8 hex digits of it when those are unique;
 - an identifier written `scheme:value`: `task:20261201-151207`, `org-id:…`, `doi:…`.
+
+`occurred_at` is optional, including on tasks created by a general writer.
+Use `YYYY-MM-DDTHH:MM:SS`, optional 1–6 fractional digits, then `Z` or
+`±HH:MM`. A date alone or a wall-clock time without an offset is not an
+instant. Task tokens still cannot set it. Actor IDs and names on reads
+are both null when the actor is outside the caller's clearance.
 
 Identifier schemes in use:
 
@@ -265,6 +276,9 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/kinds` | node kinds, edge types, hiding tags |
 | `GET /v1/resolve?scheme=&value=` | the node an identifier names |
 | `GET /v1/search?q=&kind=&tag=` | search by words, tags and kinds (below) |
+| `GET /v1/items/{ref}?limit=&after=` | a live note or reference with its visible document and file nodes (§12) |
+| `POST /v1/journal`, `GET /v1/journal?date=&to=&tz=&limit=&after=` | create a held entry or list entries by authored dates (§12) |
+| `POST /v1/zotero/items` | save a connector reference and its notes and file metadata atomically (§12) |
 | `POST /v1/tag` | add and remove tags on every record a search finds (below) |
 | `GET /v1/titles?q=&kind=&tag=&limit=` | nodes by name, for a finder (below) |
 | `GET /v1/recent?kind=&tag=&session=` | recently written nodes; session messages only with `kind=message`, as in search |
@@ -294,6 +308,7 @@ The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
 | `tag:home` | records that carry the tag |
 | `kind:task` | records of that kind |
 | `task:20261201-151207` | one task by its time ID or old numeric alias |
+| `date:2026-12-10`, `date:2026-12-10..2026-12-13` | `occurred_at` on a UTC day or inclusive range of UTC days |
 | `a b`, `a and b` | both |
 | `a or b` | either; `and` binds tighter |
 | `not a`, `-tag:x` | all but |
@@ -304,6 +319,13 @@ A word with a colon that is none of these prefixes (e.g. `10:30`)
 is a word. An empty query, or one that cannot be read, answers 400 with
 the reason. Results are ranked by the words outside any `not`, then newest
 first. Messages are left out unless the query names a kind.
+Date operands require exactly `YYYY-MM-DD` in ASCII and a real Gregorian
+date. No open ends, reversed ranges, times or relative dates. The end
+must have a representable following day. The comparison includes the
+first midnight and excludes the midnight after the last date. It does
+not fall back to creation, update, task due or scheduled time.
+`not date:…` includes undated nodes. CLI `brain search` and MCP
+`brain_search.query` take the same terms.
 
 `POST /v1/tag` takes `{"query": "…", "add": ["a"], "remove": ["b"],
 "dry_run": false}` and changes every record the query finds, with no
@@ -655,13 +677,21 @@ first, each node once with its state now, and the cursor to ask from next:
 - A node that is hidden from the caller (it got a hiding tag the caller is
   not cleared for) drops out of the feed without a final entry. A client
   that caches nodes it may lose re-reads now and then.
+- Cursors are global sequence numbers. Gaps can be private activity or
+  rolled-back writes; they are not counts of hidden records.
+- A node event also needs a visible revision at the time of the write.
+  Link and unlink events require clearance for **both** endpoints now
+  and at the time of the event. For edge events predating
+  `012-change-clearance.sql`, only fully cleared readers can replay them:
+  no old endpoint tags were saved.
 
 ## 7. MCP
 
 `POST /mcp`, JSON-RPC over Streamable HTTP, JSON answers only. Tools:
 `brain_wake`, `brain_search`, `brain_show`, `brain_add`, `brain_edit`,
 `brain_link`, `brain_tasks` (agenda or list), `brain_task` (add or change
-one), `brain_task_batch` (the structured list of §5, not command lines).
+one), `brain_task_batch` (the structured list of §5, not command lines),
+`brain_item`, `brain_journal_add`, `brain_journal_list` (§12) and `brain_read_field`.
 The single task tool declares `body`, `state`, `priority`, `due`, `scheduled`,
 `recur` and `waiting_on` as strings. Only the batch tool also accepts `null`
 in its schema for those fields.
@@ -674,7 +704,16 @@ For `brain_task_batch`, a `set` with `deleted: true` or `remove_tags`
 naming a hiding tag the caller is cleared for also needs the **current**
 `expect_revision`. `base_revision` alone is not enough. Whole-list `tags`
 preserves hiding tags; removing one still requires owner trust.
-`brain_show` cuts a body at 60,000 characters, and a body
+Read tools do not take the writer lock. Read replies have a 64 KiB budget
+for their JSON-escaped text. When the display ends with `Next page: TOKEN`,
+repeat the same tool and arguments with `page: TOKEN`. For item/journal row
+limits use the separate `after` cursor. Page tokens expire on service restart.
+To read a long `body`, `props` or `tags` field, call `brain_read_field` with
+`id`, `field` and optionally `revision`. Its JSON text gives `revision`,
+`text`, and `next_offset` (characters, null at end). On each call pass
+that revision and the next offset; concatenate text and JSON-decode it for
+props/tags. Each chunk checks current-record and revision clearance.
+`brain_show` previews at most 60,000 characters per body (including revisions), and a body
 given to `brain_edit`, `brain_task` or a batch `set` replaces the whole of it.
 They refuse a body for a record whose body is longer than that; change it
 with the `brain` command. A batch checks this at each operation's turn.
@@ -815,6 +854,8 @@ The proposal is not part of this repository. Where this contract differs from it
 9. **Agents work on the owner's tasks** (0.8). The proposal listed a task
    an agent made as "proposed" and let no agent close an owner's task.
    Here a task is a task, whoever made it (§5, "Who works on a task").
+10. **Journal entries are held notes** (§12). They have an authored date
+    and zone and can have their own documents and attachments.
 
 ## 11. Notes
 
@@ -945,6 +986,159 @@ read or a directory that failed to mount removes nothing. Deleting the
 ledger makes the next start send every file that exists again, which
 repairs their notes; it does not remove the notes of a file that went
 while the ledger was lost, since no path names them any more.
+
+## 12. Items and journal entries
+
+### Reading a collection
+
+`GET /v1/items/{ref}` takes the same node references as show; percent-encode
+an identifier as one path segment. `brain item REF` and `brain_item {id: REF}`
+open the collection in one call. The JSON is `{parent, parts, next_cursor}`:
+current node fields (including body, props, tags and revision); each part also
+has `relation`, `key` and `edge_id`. Use `GET /v1/nodes/{ref}` for identifiers
+and the wider graph. This view does not expand grandchildren.
+
+Make a `note` or `reference` the parent. For a document use
+`brain link PARENT contains NOTE --key doc:000010`. The `doc:` prefix is
+reserved on `contains`: exactly six ASCII digits; both endpoints must be
+live and distinct. Old unkeyed note children follow the ordered documents.
+Other keys still serve ordinary graph links. For media use
+`brain add file "Video" --prop filename=trip.mp4 --link attached:PARENT`:
+the **file is the source** of the unkeyed `attached` edge. Over MCP the
+same operations are `brain_add` and `brain_link` (including `key`).
+Ordered documents sort by key, then come unkeyed documents, then files.
+Ties sort by part UUID and edge UUID.
+
+The default and maximum page size is 20. Use `limit` (1–20) and `after`
+(CLI `--limit`, `--after`). Pass back `next_cursor` unchanged; null means
+the end. Continuation starts after the last returned edge in reading order,
+even if that edge was retracted. This is a live view, not a snapshot.
+Deleted or hidden parents answer 404. Hidden/deleted parts and retracted
+edges are omitted. Search, revisions and deletion still apply to each node.
+
+When adding a new part directly under an item, omit `tags` to copy the
+parent's tags (the union for several parents). The create reply includes
+`inherited_tags`, even if the copied list is empty. Explicit `tags: []`
+(CLI `--public`) means open; null or a blank string is not a public choice.
+Later retags and linking an existing record do not change its tags. A
+public file of a hidden parent remains searchable on its own.
+
+`POST /v1/zotero/items` takes the reference `props` (CSL), base `citekey`,
+`tags` and `parts` (notes with `body` and `position`, or files with metadata).
+The reference and all parts commit or none do. A duplicate DOI/URL returns
+the existing visible item rather than writing another. The result gives
+`id`, `created` and a list of newly created `parts`, with their tags.
+Retry does not repair pre-upgrade partial items: an absent part cannot be
+distinguished from one the owner removed. Add any missing parts explicitly.
+In connector input, use a child's `brainTags` list for an explicit override;
+ordinary Zotero tags are bibliographic keywords, not a clearance choice.
+One item is limited to 500 parts, with at most 2 MiB of copied tags across
+the parts; exceeding either bound refuses the save, without a partial item.
+
+`file` props can describe `filename` (nonblank display name, up to 4096
+characters), `mime` (media type, up to 255 characters), `size` (bytes,
+integer 0–2⁶³−1), `duration` (finite nonnegative seconds) and `sha256`
+(64 lowercase hex digits). These are claims, not proof that brain holds
+the bytes. A filename or URL is not fetched,
+and knowing a hash does not give access to a file. There is no upload,
+download or extraction route in this release.
+The historical `file` description in `/v1/kinds` mentions an identifier
+for a stored file; it is not the storage contract.
+
+**Where is the original?** New `file` records have a `props.location`
+object. Use it with `POST /v1/nodes`, CLI `--prop`/`--props-json`, or MCP
+`brain_add.props`. For example:
+
+```json
+{"kind":"file","title":"Flight video","tags":["field"],
+ "props":{"location":{"kind":"path","host":"files.example.org","path":"/path/to/flight.mp4"}}}
+```
+
+| `location.kind` | Other fields | Meaning |
+|---|---|---|
+| `unknown` (default) | none | A description only. Neither a filename nor a URL locates bytes held by brain. |
+| `body` | none | The original is the node's text `body` (a string, possibly empty). |
+| `path` | `host`, `path`, optional `observed` | A file on the named host. The body may describe it; it does not contain its original bytes. |
+
+`host` is a lowercase DNS-style name (maximum 253 characters, 63 per
+label), not a connection address to follow. `path` is an absolute POSIX
+file path of up to 4096 characters; no empty, `.` or `..` components or
+control characters. Brain does not stat, hash or open it. With an
+observation, send the complete snapshot, for example:
+
+```json
+{"at":"2026-12-10T12:15:03Z","mtime_ns":1796904903000000000,"size":42,
+ "sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+```
+
+`at` is when the host observed the file: `YYYY-MM-DDTHH:MM:SS`, optional
+1–6 fractional digits, then `Z` or `±HH:MM`. `mtime_ns` is a signed
+64-bit integer; `size` and `sha256` use the file-prop rules above. If
+also present, top-level file size and hash must match that observation.
+`set_props.location` replaces the whole location; pass `expect_revision`
+when correcting it. Replacing the whole `props` object without mentioning
+`location` keeps the existing pointer. Set `{"kind":"unknown"}` explicitly
+to forget it. These writes change neither the external file nor the node's
+ID or links.
+
+Missing locations and old string labels in existing records mean unknown;
+there is no bulk rewrite. A Zotero `storage:NAME` hint alone is **not**
+an absolute path, and the importing machine is not necessarily the
+file's host. For `brain import-nodes`, use `--source-host HOST` when the
+export contains absolute paths on a known machine. Only unresolved input
+needs a `source_path_hint`. Replacing a location clears the old import
+hint with it: publishing the text does not publish the old path. Replay
+does not replace a concrete primary or restore that path to a body-backed
+record. File-kept **notes** retain
+the projector's `props.sources` (§11), not `props.location`.
+
+A caller cleared for a path-backed file sees the host and path. They
+are hidden with the record, including from item reads, revisions and
+the change feed. The tag `field` in the example hides nothing unless
+configured as a hiding tag. Protect sensitive paths at capture time.
+There is no remote-open endpoint. `object` is reserved for a future
+verified upload; `directory` is not accepted. Use an item for an indexed
+collection. See the [design](design/items-journal-media.md) for custody,
+backup, adoption and eviction.
+
+### Writing and listing a journal
+
+`POST /v1/journal`, for example:
+
+```json
+{"date":"2026-12-10","tz":"Europe/Paris","title":"Evening walk","body":"Saw **two** owls.","tags":["personal"]}
+```
+
+Give a nonblank Markdown body and explicit tags. Only a configured hiding
+tag provides privacy; an empty list deliberately leaves the entry open.
+Title defaults to the date. `tz` is an IANA zone, default `UTC`.
+Brain stores explicit membership in `props.journal`, e.g.
+`{"date":"2026-12-10","tz":"Europe/Paris"}`. `occurred_at` defaults
+to the start of that day: the first midnight when it repeats, the first
+valid instant if midnight is missing. A wholly skipped day is invalid.
+Optionally supply `occurred_at` (CLI `--occurred`) as an offset-bearing
+instant on the chosen local date. Each create is a new held note.
+
+`GET /v1/journal?date=2026-12-10&to=2026-12-12` lists visible, live,
+held journal notes by **stored date**, inclusive; omit `to` for one day.
+Neither a dated ordinary note, a projected note nor a dated task qualifies.
+Old dated notes are not automatically enrolled. UTC `date:` search still
+compares instants, not journal dates. Use `brain item` on an entry to get
+its attachments, and `brain edit` to revise its text.
+
+The list returns `{entries, next_cursor}`. Rows contain `id`, `title`,
+authored `date` and `tz`, `occurred_at`, `tags`, `revision` and a 240-character
+snippet. The optional list `tz` changes how instants are shown, not which
+entries match. Rows sort by instant, then UUID. The default `limit` is 20
+(1–200); pass `next_cursor` as `after` (CLI `--after`) to resume.
+For the full Markdown body use show or cat.
+
+Use `brain journal add DATE --body TEXT -t TAG` or `brain_journal_add`
+to write, and `brain journal list DATE [--to END]` or `brain_journal_list`
+to read. The CLI uses `BRAIN_NOTE_TAGS` when no
+tags are given; use `--public` to deliberately omit them. These routes
+do not expand the rights of task, note or projector tokens. A read-only
+token can read the HTTP views, not write or use MCP.
 
 ## Known limits
 

@@ -79,7 +79,8 @@ BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:{summary}\
 def brain(service, cluster, tmp_path):
     def run(*args, check=True, text=True, input=None, token="owner"):
         token = cluster["root"] / f"{token}.token"
-        env = {**os.environ, "BRAIN_URL": service, "BRAIN_TOKEN_FILE": str(token), "PYTHONPATH": str(SRC)}
+        env = {**os.environ, "BRAIN_URL": service, "BRAIN_TOKEN_FILE": str(token), "BRAIN_AGENT": "1",
+               "PYTHONPATH": str(SRC)}
         done = subprocess.run([sys.executable, "-I", "-c", CLI, *args], capture_output=True, text=text, env=env,
                               cwd=tmp_path, input=input)
         if check:
@@ -99,6 +100,7 @@ def editing(service, cluster, tmp_path):
         seen = tmp_path / "seen.json"
         seen.unlink(missing_ok=True)
         env = {**os.environ, "BRAIN_URL": service, "BRAIN_TOKEN_FILE": str(tmp_path / f"{token}.token"),
+               "BRAIN_AGENT": "1",
                "VISUAL": f"{sys.executable} -I {tmp_path / 'editor.py'}", "EDITOR": "false",
                "XDG_STATE_HOME": str(tmp_path / "state"), "BRAIN_NOTE_TAGS": "", "SEEN": str(seen),
                "WRITE": write, **env}
@@ -297,8 +299,8 @@ def test_task_batch_limits_expanded_operations_before_reading_bodies(tmp_path, m
     monkeypatch.setattr(sys, "stdin", stdin)
     path = tmp_path / "plan"
     monkeypatch.setattr(sys, "argv", ["brain", "--json", "task", "batch", str(path)])
-    at_limit = f"add First --body-file {body_file}\ndone" + " task:2" * 499
-    path.write_text(at_limit + " task:3\n")
+    at_limit = f"add First --body-file {body_file}\ndone" + " task:20261201-151207" * 499
+    path.write_text(at_limit + " task:20261201-151208\n")
     with pytest.raises(SystemExit) as refusal:
         brain_cli.main()
     error = str(refusal.value)
@@ -327,14 +329,14 @@ def test_task_batch_reports_clash_field_without_body_values(brain, api):
 
 
 @pytest.mark.parametrize("bad,reason", [
-    ('add "unfinished', "quotation"), ("set task:2 --due", "--due"),
-    ("add unkeyed", "client"), ("set task:2 --due nonsense", "date"),
+    ('add "unfinished', "quotation"), ("set TASK_REF --due", "--due"),
+    ("add unkeyed", "client"), ("set TASK_REF --due nonsense", "date"),
     ("add With-notes --body-file missing-task-body", "missing-task-body"),
 ])
 def test_task_batch_reports_source_line(brain, api, bad, reason):
     # Use an actual task so the date, not the reference, fails validation.
     task = api.ok("POST", "/v1/tasks", body={"title": "Check batch diagnostics"})
-    command = bad.replace("task:2", f"task:{task['number']}")
+    command = bad.replace("TASK_REF", f"task:{task['number']}")
     result = brain("task", "batch", input=f"add First --client-id cli-bad\n# a comment\n\n{command}\n",
                    check=False)
     assert result.returncode != 0 and "line 4" in result.stderr and reason in result.stderr.lower()
@@ -585,7 +587,7 @@ def test_import_nodes(brain, api, tmp_path):
                       {"given": None, "family": None, "display": "BCI Lab", "role": "author"}],
             tags=["BCI", "ALS"],
             attachments=[{"id": "nodes-att-1", "title": "Full text", "url": None, "mime_type": "application/pdf",
-                          "file_path": "storage:Chaudhary 2022.pdf"}],
+                          "file_path": "storage:example-paper.pdf"}],
             notes=[{"id": "nodes-note-1", "title": "Reading notes", "body": "auditory neurofeedback"}],
             cited_by=["0b9a6c1e-axon-1", "heading-in-axon", "not-in-brain"]),
         nodes_reference("nodes-2", "Spelling interface (duplicate)", [("doi", "10.1038/abc")]),
@@ -621,8 +623,9 @@ def test_import_nodes(brain, api, tmp_path):
         == [("cited by", "Axon guidance"), ("cited by", "Netrin"), ("contains", "Reading notes"),
             ("has attachment", "Full text")], ref
     pdf = json.loads(brain("--json", "show", "nodes-id:nodes-att-1").stdout)
-    assert pdf["kind"] == "file" and pdf["props"] == {"mime": "application/pdf", "filename": "Chaudhary 2022.pdf",
-                                                      "location": "zotero-storage"}, pdf
+    assert pdf["kind"] == "file" and pdf["props"] == {
+        "mime": "application/pdf", "filename": "example-paper.pdf", "location": {"kind": "unknown"},
+        "source_path_hint": "storage:example-paper.pdf"}, pdf
     duplicate = json.loads(brain("--json", "show", "nodes-id:nodes-2").stdout)
     assert duplicate["props"]["DOI"] == "10.1038/abc" and len(duplicate["identifiers"]) == 1, duplicate
 
@@ -636,6 +639,168 @@ def test_import_nodes(brain, api, tmp_path):
         in bib, bib
     assert "  keywords = {BCI, ALS}\n}" in bib and "date = " not in bib, bib
     assert "@article{nodede2,\n  title = {Spelling interface (duplicate)}," in bib, bib
+
+
+FILE_SOURCE_HOST = "files.example.org"
+
+
+def test_import_nodes_file_locations(brain, api, tmp_path):
+    attachments = [
+        {"id": "loc-linked", "file_path": "/synthetic/archive/linked.mp4"},
+        {"id": "loc-text", "file_path": "/synthetic/archive/original.txt"},
+        {"id": "loc-storage", "file_path": "storage:collection/scan.pdf"},
+        {"id": "loc-unclean", "file_path": "/synthetic/../archive/bad.txt"},
+        {"id": "loc-relative", "file_path": "docs/flyer.pdf"},
+        {"id": "loc-windows", "file_path": r"C:\archive\clip.mkv"},
+    ]
+    export = {"references": [nodes_reference("loc-ref", "Synthetic media", [], attachments=attachments)]}
+    source = tmp_path / "nodes.json"
+    source.write_text(json.dumps(export))
+    command = ("import-nodes", str(source), "--apply")
+
+    def show(suffix):
+        return api.ok("GET", f"/v1/nodes/nodes-id:loc-{suffix}")
+
+    bad = brain(*command, "--source-host", f"https://{FILE_SOURCE_HOST}", check=False)
+    assert bad.returncode != 0 and "--source-host" in bad.stderr
+    assert api("GET", "/v1/nodes/nodes-id:loc-ref").status == 404
+
+    brain(*command)
+    linked = show("linked")
+    assert linked["title"] == "linked.mp4"
+    assert linked["props"] == {"filename": "linked.mp4", "location": {"kind": "unknown"},
+                               "source_path_hint": attachments[0]["file_path"]}
+    text = api.ok("PATCH", "/v1/nodes/nodes-id:loc-text", body={
+        "body": "The original text.", "set_props": {"location": {"kind": "body"}, "reviewed": True}})
+    ref = api.ok("PATCH", "/v1/nodes/nodes-id:loc-ref", body={"set_props": {"reviewed": True}})
+
+    # A host explicitly supplied later establishes the path, not Zotero's
+    # storage layout or a host-relative path. It also applies on first import.
+    attachments.append({"id": "loc-new", "file_path": "/synthetic/new/film.webm"})
+    source.write_text(json.dumps(export))
+    brain(*command, "--source-host", FILE_SOURCE_HOST)
+    for suffix in ("linked", "new"):
+        raw = next(a["file_path"] for a in attachments if a["id"] == "loc-" + suffix)
+        props = show(suffix)["props"]
+        assert props["location"] == {"kind": "path", "host": FILE_SOURCE_HOST, "path": raw}
+        assert "source_path_hint" not in props
+    for suffix, basename in (("storage", "scan.pdf"), ("unclean", "bad.txt"),
+                             ("relative", "flyer.pdf"), ("windows", "clip.mkv")):
+        file = show(suffix)
+        raw = next(a["file_path"] for a in attachments if a["id"] == "loc-" + suffix)
+        assert file["title"] == basename and file["props"] == {
+            "filename": basename, "source_path_hint": raw, "location": {"kind": "unknown"}}
+    replayed_text = show("text")
+    assert replayed_text["revision"] == text["revision"] and replayed_text["body"] == "The original text."
+    assert show("ref")["revision"] == ref["revision"]
+
+    observed = {"at": "2026-01-05T00:00:00+00:00", "mtime_ns": 10, "size": 20, "sha256": "ab" * 32}
+    corrected = {"kind": "path", "host": "archive.example.org", "path": "/synthetic/archive/renamed.mp4",
+                 "observed": observed}
+    revised = api.ok("PATCH", "/v1/nodes/nodes-id:loc-linked", body={
+        "body": "A description.", "set_props": {"location": corrected, "duration": 3.5}})
+    for options in ((), ("--source-host", "other.example.org")):
+        out = brain(*command, *options).stdout
+        assert "0 added, 0 updated, 8 unchanged" in out, out
+    replayed = show("linked")
+    assert (replayed["revision"], replayed["props"], replayed["body"]) == (
+        revised["revision"], revised["props"], "A description.")
+
+
+def test_imported_file_publication_forgets_private_path_on_item_and_feed(brain, api, tmp_path):
+    raw = "/synthetic/unpublished/footage.txt"
+    source = tmp_path / "nodes.json"
+    source.write_text(json.dumps({"references": [nodes_reference("pub-ref", "Public collection", [],
+        attachments=[{"id": "pub-file", "file_path": raw}])]}))
+    command = ("import-nodes", str(source), "--apply")
+    brain(*command, "--source-host", FILE_SOURCE_HOST, "--tag", "own")
+    file_url = "/v1/nodes/nodes-id:pub-file"
+    saved = api.ok("GET", file_url)
+    assert saved["props"]["location"] == {"kind": "path", "host": FILE_SOURCE_HOST, "path": raw}
+    parent = api.ok("PATCH", "/v1/nodes/nodes-id:pub-ref", body={"remove_tags": ["own"]})
+    item_url = "/v1/items/" + parent["id"]
+    assert api.ok("GET", item_url, token="agents")["parts"] == []
+    cursor = api.ok("GET", "/v1/changes?after=now", token="agents")["cursor"]
+    api.ok("PATCH", file_url, body={"expect_revision": saved["revision"], "remove_tags": ["own"],
+                                    "body": "Public transcript", "set_props": {"location": {"kind": "body"}}})
+    part, = api.ok("GET", item_url, token="agents")["parts"]
+    assert part["body"] == "Public transcript" and raw not in json.dumps(part)
+    events = api.ok("GET", f"/v1/changes?after={cursor}&kind=file", token="agents")["changes"]
+    assert any(e["node"]["id"] == saved["id"] for e in events) and raw not in json.dumps(events)
+    # Replaying without a host must not reintroduce the old path as an unresolved hint.
+    brain(*command)
+    assert raw not in json.dumps(api.ok("GET", file_url, token="agents"))
+
+
+@pytest.mark.parametrize(("title", "basename"), [
+    ("/synthetic/private/old.pdf", "old.pdf"),
+    (r"C:\synthetic\private" + "\\" + "x" * 1001, "x" * 1000),
+    ("storage:private/\u202eold.pdf", None),
+])
+def test_import_path_titles_are_safe_bounded_basenames(title, basename):
+    from brain_nodes_import import plan
+
+    ref = nodes_reference("title-ref", "Files", [], attachments=[
+        {"id": "title-file", "file_path": "/synthetic/current.pdf", "title": title}])
+    (_, attachment), _ = plan(ref, [], FILE_SOURCE_HOST)
+    assert attachment["title"] == basename
+
+
+def test_import_replay_promotes_arbitrary_legacy_label_and_drops_duplicate(brain, api, tmp_path, service_config):
+    import brain_server
+
+    raw = "/synthetic/legacy/scan.pdf"
+    path = {"kind": "path", "host": FILE_SOURCE_HOST, "path": raw}
+    attachments = []
+    for key, locator in (("desk", "desk"), ("primary", path)):
+        file_id = "replay-" + key
+        attachments.append({"id": file_id, "file_path": raw})
+        row = api.ok("POST", "/v1/nodes", body={"kind": "file", "title": "scan.pdf",
+            "identifiers": [{"scheme": "nodes-id", "value": file_id}]})
+        # A previous importer wrote these synthetic rows, including a redundant path hint.
+        with brain_server.connect(service_config) as conn, conn.cursor() as cur:
+            brain_server.set_context(cur, service_config, brain_server.SYSTEM_ACTOR,
+                                     list(service_config["hiding"]), "owner", "replay-test")
+            cur.execute("UPDATE node SET props = %s::jsonb WHERE id = %s",
+                        (json.dumps({"filename": "scan.pdf", "location": locator, "source_path_hint": raw}), row["id"]))
+    source = tmp_path / "nodes.json"
+    source.write_text(json.dumps({"references": [nodes_reference("replay-ref", "Scans", [], attachments=attachments)]}))
+    brain("import-nodes", str(source), "--apply", "--source-host", FILE_SOURCE_HOST)
+    for a in attachments:
+        props = api.ok("GET", "/v1/nodes/nodes-id:" + a["id"])["props"]
+        assert props == {"filename": "scan.pdf", "location": path}
+
+
+def test_import_nodes_legacy_markers(brain, api, tmp_path, service_config):
+    import brain_server
+
+    def file_id(suffix):
+        return api.ok("POST", "/v1/nodes", body={"kind": "file", "identifiers": [
+            {"scheme": "nodes-id", "value": "legacy-loc-" + suffix}]})["id"]
+
+    linked, storage, unrelated = (file_id(key) for key in ("linked", "storage", "unrelated"))
+    raw = "/synthetic/cabinet/reel.mp4"
+    # Only the synthetic fixture bypasses today's write rules to represent old import rows.
+    with brain_server.connect(service_config) as conn, conn.cursor() as cur:
+        brain_server.set_context(cur, service_config, brain_server.SYSTEM_ACTOR,
+                                 list(service_config["hiding"]), "owner", "legacy-import-test")
+        for nid, marker in ((linked, "linked-path"), (storage, "zotero-storage"), (unrelated, "linked-path")):
+            cur.execute("UPDATE node SET props = %s::jsonb WHERE id = %s",
+                        (json.dumps({"filename": raw, "location": marker, "reviewed": True}), nid))
+    before = api.ok("GET", f"/v1/nodes/{unrelated}")
+    source = tmp_path / "nodes.json"
+    source.write_text(json.dumps({"references": [nodes_reference("legacy-loc-ref", "Synthetic shelf", [],
+        attachments=[{"id": "legacy-loc-linked", "file_path": raw},
+                     {"id": "legacy-loc-storage", "file_path": "storage:reel.mp4"}])]}))
+    command = ("import-nodes", str(source), "--source-host", FILE_SOURCE_HOST, "--apply")
+    brain(*command)
+    for nid, locator in ((linked, {"location": {"kind": "path", "host": FILE_SOURCE_HOST, "path": raw}}),
+                         (storage, {"location": {"kind": "unknown"}, "source_path_hint": "storage:reel.mp4"})):
+        row = api.ok("GET", f"/v1/nodes/{nid}")
+        assert row["title"] == "reel.mp4" and row["props"] == {
+            "filename": "reel.mp4", "reviewed": True, **locator}
+    assert "0 added, 0 updated, 3 unchanged" in brain(*command).stdout
+    assert api.ok("GET", f"/v1/nodes/{unrelated}")["revision"] == before["revision"]
 
 
 def test_zotero_connector(brain, service, cluster):

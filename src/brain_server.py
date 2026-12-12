@@ -17,20 +17,24 @@ import hashlib
 import hmac
 import html
 import json
+import math
 import re
 import sys
 import time
 import uuid
 from collections import OrderedDict
-from datetime import date, timedelta
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import Request
+from zoneinfo import ZoneInfo, available_timezones
 
 import brain_format
+import brain_location
 import brain_query
 import brain_signin
 import brain_tasks
@@ -46,6 +50,15 @@ TAG = re.compile(r'[^\s"(),:+.\-][^\s"(),:]{0,63}')
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 MAX_REQUEST = 2 * 1024 * 1024
+ITEM_PARENTS = ("note", "reference")
+DOC_KEY_PATTERN = r"doc:[0-9]{6}"
+FILE_NAME_LIMIT = 4096  # Imported Zotero display names can be entire linked paths.
+FILE_MIME_LIMIT = 255
+# A concrete media type, with optional parameters (e.g. text/plain; charset=utf-8).
+MIME_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}"
+MIME_TOKEN = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
+MEDIA_TYPE = re.compile(rf'{MIME_NAME}/{MIME_NAME}(?:[ \t]*;[ \t]*{MIME_TOKEN}='
+                        rf'(?:{MIME_TOKEN}|"(?:[ !#-\[\]-~]|\\[ -~])*"))*')
 MAX_LIMIT = 200
 # A memory is one fact: a one-line title and a short body.
 MEMORY_TITLE_BYTES = 280
@@ -71,16 +84,18 @@ BODY_LINK_LIMIT = 1000
 # Where GET /v1/changes listens for writes (make_server sets it).
 LISTEN_DATABASE = {}
 TASK_NUMBER = "CASE WHEN n.kind = 'task' THEN task_id(n.id) END AS number"
-NODE_COLUMNS = f"""
-    n.id, n.kind, n.title, n.body, n.props, n.tags, n.trust::text AS trust,
-    n.occurred_at, n.revision, n.created_at, n.created_by, cb.title AS created_by_title,
-    n.created_in, n.updated_at, n.updated_by, ub.title AS updated_by_title,
-    n.deleted_at, n.deleted_by, {TASK_NUMBER}
+NODE_METADATA = f"""
+    n.id, n.kind, n.title, n.trust::text AS trust,
+    n.occurred_at, n.revision, n.created_at, cb.id AS created_by, cb.title AS created_by_title,
+    n.created_in, n.updated_at, ub.id AS updated_by, ub.title AS updated_by_title,
+    n.deleted_at, db.id AS deleted_by, {TASK_NUMBER}
 """
+NODE_COLUMNS = NODE_METADATA + ", n.body, n.props, n.tags"
 NODE_FROM = """
     FROM node n
     LEFT JOIN node cb ON cb.id = n.created_by
     LEFT JOIN node ub ON ub.id = n.updated_by
+    LEFT JOIN node db ON db.id = n.deleted_by
 """
 
 
@@ -317,6 +332,15 @@ def text_field(body, name, limit, required=False):
     return value
 
 
+def occurrence_field(body):
+    value = body.get("occurred_at")
+    if value is not None:
+        try:
+            return brain_query.instant(value)
+        except brain_query.Invalid as error:
+            raise Fail(400, f"occurred_at: {error}") from None
+
+
 def revision_field(body, name, *, batch=False):
     if name in body and (batch or body[name] is not None) and type(body[name]) is not int:
         raise Fail(400, f"{name} must be an integer")
@@ -424,11 +448,104 @@ def resolve_node_ref(cur, ref, name):
     return str(rows[0]["id"])
 
 
-def check_content(node):
-    """Refuse what brain should not hold, whichever client wrote it."""
+def check_file_location(props, text):
+    try:
+        brain_location.check(props, text)
+    except brain_location.Invalid as error:
+        raise Fail(400, str(error)) from None
+
+
+def file_location_changes(before, body, base, changes, unset):
+    """Keep location independent of old clients' whole-props writes. Only new
+    assertions and fields the locator depends on need checking: legacy values
+    are inert and must not prevent a file from being hidden or tombstoned."""
+    converting = before["kind"] != "file"
+    replacing = "props" in body
+    if "location" in unset:
+        raise Fail(400, "set location to an explicit unknown instead of unsetting it")
+    if "path_copy" in changes or ((replacing or converting) and "path_copy" in base and "path_copy" not in unset):
+        raise Fail(400, "path_copy is not a writable file prop")
+    declared = converting or "location" in changes or (replacing and "location" in base)
+    if (replacing or converting) and "location" not in base and "location" not in changes:
+        old = before["props"]
+        location = old["location"] if not converting and "location" in old else {"kind": "unknown"}
+        changes = {**changes, "location": location}
+
+    location = changes.get("location", base.get("location"))
+    kind = location.get("kind") if isinstance(location, dict) else None
+    if declared and "source_path_hint" in before["props"] and "source_path_hint" not in unset:
+        # An old importer could store the original path twice. Forget both in
+        # the same revision, including when a whole-props edit echoes the hint.
+        prior = before["props"]
+        hint = changes.get("source_path_hint", base.get("source_path_hint"))
+        prior_loc = prior.get("location")
+        duplicate = isinstance(prior_loc, dict) and prior_loc.get("path") == hint
+        keep_hint = kind == "unknown" and (replacing or "source_path_hint" in changes) and not duplicate
+        if hint == prior["source_path_hint"] and not keep_hint:
+            unset = [*unset, "source_path_hint"]
+    body_edit = kind == "body" and "body" in body
+    # Removing a claim can't create a disagreement; only newly asserted claims
+    # must match. In particular, replacing unrelated props on a malformed old
+    # locator doesn't treat its purported observation as evidence.
+    observation_edit = (kind == "path" and "observed" in location and any(
+        key not in unset and (key in changes or (replacing and key in base)) for key in ("size", "sha256")))
+    if declared or body_edit or observation_edit:
+        merged = base | changes if changes or unset else base
+        for key in unset:
+            merged.pop(key, None)
+        check_file_location(merged, body.get("body", before["body"]))
+    return changes, unset
+
+
+def check_file_props(props, before):
+    """Only descriptive claims: no name, URL or digest is resolved here."""
+    def changed(key):
+        if key not in props:
+            return False
+        if before is None or key not in before:
+            return True
+        new, old = props[key], before[key]
+        # A legacy claim may be echoed (or left alone when hiding the file).
+        # Distinguish JSON booleans from integers, including in an old
+        # malformed array/object. Both snapshots come from jsonb, in key order.
+        if type(new) is not type(old):
+            return True
+        if isinstance(new, (list, dict)):
+            return json.dumps(new) != json.dumps(old)
+        return new != old
+
+    if changed("filename"):
+        name = text_field(props, "filename", FILE_NAME_LIMIT, True)
+        if not name.strip() or re.search(r"[\x00-\x1f\x7f]", name):
+            raise Fail(400, "filename must be a nonempty display name without control characters")
+    if changed("mime") and not MEDIA_TYPE.fullmatch(text_field(props, "mime", FILE_MIME_LIMIT, True)):
+        raise Fail(400, "mime must be a media type, e.g. video/mp4")
+    if changed("size") and not brain_location.valid_size(props["size"]):
+        raise Fail(400, "size must be a nonnegative 64-bit signed integer (bytes)")
+    if changed("duration"):
+        seconds = props["duration"]
+        if (type(seconds) not in (int, float) or seconds < 0
+                or (type(seconds) is float and not math.isfinite(seconds))):
+            raise Fail(400, "duration must be a finite nonnegative number of seconds")
+    if changed("sha256") and not brain_location.valid_sha256(props["sha256"]):
+        raise Fail(400, "sha256 must be 64 lowercase hex digits")
+
+
+def reject_secret(field, text):
+    if SECRETS.search(text):
+        raise Fail(400, f"the {field} looks like it contains a secret (a key or token); "
+                   "never store secrets in brain")
+
+
+def check_content(node, *, previous_file_props=None, creating=False, journal_write=True):
+    """Validate the node as a whole; fill an omitted journal occurrence on creation."""
     title = node["title"] or ""
     if "\n" in title or "\r" in title:
         raise Fail(400, "title must be one line; put the rest in the body")
+    if journal_write and "journal" in node["props"]:
+        check_journal(node, creating=creating)
+    if node["kind"] == "file":
+        check_file_props(node["props"], previous_file_props)
     if node["kind"] == "task" and not node.get("deleted_at"):
         try:
             brain_tasks.check(node["props"])
@@ -443,9 +560,7 @@ def check_content(node):
             raise Fail(400, f"a memory's body is at most {MEMORY_BODY_CHARS} characters; "
                        "split it into several memories or write a note")
     for field, text in (("title", title), ("body", node["body"] or ""), ("props", json.dumps(node["props"]))):
-        if SECRETS.search(text):
-            raise Fail(400, f"the {field} looks like it contains a secret (a key or token); "
-                       "never store secrets in brain")
+        reject_secret(field, text)
 
 
 def similar_memories(cur, title):
@@ -466,14 +581,49 @@ def limit_param(query, default=20):
         raise Fail(400, "limit must be a number") from None
 
 
+def page_limit(query, *, default, maximum):
+    values = query.get("limit", [default])
+    if len(values) == 1:
+        value = values[0]
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+            value = int(value)
+        if type(value) is int and 1 <= value <= maximum:
+            return value
+    raise Fail(400, f"limit must be one integer between 1 and {maximum}")
+
+
+# A cursor carries only positions already visible to its caller. Authenticate
+# its shape and scope so internal continuations aren't another query language.
+PAGE_KEY = uuid.uuid4().bytes
+
+
+def pack_page_cursor(scope, values):
+    data = json.dumps(values, separators=(",", ":")).encode()
+    tag = hmac.digest(PAGE_KEY, scope.encode() + b"\0" + data, "sha256")[:16]
+    return base64.urlsafe_b64encode(tag + data).rstrip(b"=").decode()
+
+
+def unpack_page_cursor(token, scope):
+    if isinstance(token, str) and 0 < len(token) <= 4096 and re.fullmatch("[A-Za-z0-9_-]+", token):
+        try:
+            raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+        except ValueError:
+            pass
+        else:
+            tag = hmac.digest(PAGE_KEY, scope.encode() + b"\0" + raw[16:], "sha256")[:16]
+            if hmac.compare_digest(tag, raw[:16]) and base64.urlsafe_b64encode(raw).rstrip(b"=") == token.encode():
+                return json.loads(raw[16:])
+    raise Fail(400, "invalid or expired page cursor for this query")
+
+
 # --- handlers -------------------------------------------------------------
 
 def whoami(cur, caller, query, body, *ids):
-    cur.execute("SELECT title FROM node WHERE id = %s", (caller.actor,))
+    cur.execute("SELECT id, title FROM node WHERE id = %s", (caller.actor,))
     row = cur.fetchone()
     return {
         "token": caller.label,
-        "actor": str(caller.actor),
+        "actor": row and str(row["id"]),
         "actor_name": row and row["title"],
         "clearance": caller.clearance,
         "trust": caller.trust,
@@ -494,31 +644,91 @@ def kinds(cur, caller, query, body):
     return {"kinds": node_kinds, "edge_types": cur.fetchall(), "hiding": cleared_hiding(caller)}
 
 
-def fetch_node(cur, nid):
-    cur.execute(f"SELECT {NODE_COLUMNS} {NODE_FROM} WHERE n.id = %s", (nid,))
+def fetch_node(cur, nid, columns=NODE_COLUMNS):
+    cur.execute(f"SELECT {columns} {NODE_FROM} WHERE n.id = %s", (nid,))
     row = cur.fetchone()
     if row is None:
         raise Fail(404, f"no node {nid} within your clearance")
     return row
 
 
+SHOW_IDENTIFIERS = "SELECT scheme, value, content_hash FROM identifier WHERE node_id = %s"
+SHOW_LINKS = (f"SELECT nb.rel, nb.forward, nb.edge_id, n.id, n.kind, n.title{{tags}}, {TASK_NUMBER}"
+              " FROM neighbor nb JOIN node n ON n.id = nb.to_id"
+              " WHERE nb.from_id = %s ORDER BY nb.rel, n.title NULLS LAST, nb.edge_id")
+
+
 def show(cur, caller, query, body, nid):
-    nid = find_node(cur, nid)
-    node = fetch_node(cur, nid)
-    cur.execute(
-        "SELECT scheme, value, content_hash FROM identifier WHERE node_id = %s"
-        " AND (scheme <> 'task' OR value = %s) ORDER BY scheme, value",
-        (nid, node["number"]),
-    )
+    return node_details(cur, fetch_node(cur, find_node(cur, nid)))
+
+
+def node_details(cur, node):
+    nid = node["id"]
+    cur.execute(SHOW_IDENTIFIERS + " AND (scheme <> 'task' OR value = %s) ORDER BY scheme, value",
+                (nid, node["number"]))
     node["identifiers"] = cur.fetchall()
-    cur.execute(
-        f"SELECT nb.rel, nb.forward, nb.edge_id, n.id, n.kind, n.title, n.tags, {TASK_NUMBER}"
-        " FROM neighbor nb JOIN node n ON n.id = nb.to_id"
-        " WHERE nb.from_id = %s ORDER BY nb.rel, n.title NULLS LAST LIMIT 500",
-        (nid,),
-    )
+    cur.execute(SHOW_LINKS.format(tags=", n.tags") + " LIMIT 500", (nid,))
     node["links"] = cur.fetchall()
     return node
+
+
+ITEM_PAGE = 20
+
+
+def item_cursor(parent_id, part):
+    section = 3 if part["relation"] == "attached" else 1 if part["key"] else 2
+    return pack_page_cursor("item:" + str(parent_id),
+                            [section, part["key"] if section == 1 else "", str(part["id"]), str(part["edge_id"])])
+
+
+def read_item(cur, caller, query, body, ref, *, columns=NODE_COLUMNS):
+    if query.keys() - {"limit", "after"} or any(len(v) != 1 for v in query.values()):
+        raise Fail(400, "item takes limit and after, each at most once")
+    limit = page_limit(query, default=ITEM_PAGE, maximum=ITEM_PAGE)
+    nid = find_node(cur, ref)
+    seek, position = "", []
+    if "after" in query:
+        position = unpack_page_cursor(query["after"][0], "item:" + str(nid))
+        seek = 'WHERE (section, sort_key, id, edge_id) > (%s, %s COLLATE "C", %s::uuid, %s::uuid)'
+    # One snapshot of the live parent, edges and parts. Page visible IDs before
+    # loading bodies; the lookahead counts neither tombstones nor hidden rows.
+    cur.execute(f"""
+        WITH parent AS (
+            SELECT id FROM node WHERE id = %s AND kind = ANY(%s) AND deleted_at IS NULL
+        ), visible AS (
+            SELECT p.id, CASE WHEN e.type = 'attached' THEN 3 WHEN e.key = '' THEN 2 ELSE 1 END AS section,
+                   e.key, e.id AS edge_id, (CASE WHEN e.type = 'contains' THEN e.key ELSE '' END) COLLATE "C" AS sort_key
+            FROM parent JOIN edge e ON (e.type = 'contains' AND e.src = parent.id
+                                        OR e.type = 'attached' AND e.dst = parent.id)
+            JOIN node p ON p.id = CASE WHEN e.type = 'contains' THEN e.dst ELSE e.src END
+            WHERE e.retracted_at IS NULL AND p.deleted_at IS NULL AND
+                  (e.type = 'contains' AND p.kind = 'note' AND (e.key = '' OR e.key ~ %s)
+                   OR e.type = 'attached' AND p.kind = 'file')
+        ), parts AS (
+            SELECT id, section, key, edge_id FROM visible {seek}
+            ORDER BY section, sort_key, id, edge_id LIMIT %s
+        ), members AS (
+            SELECT id, 0 AS section, '' AS key, NULL::uuid AS edge_id FROM parent
+            UNION ALL (SELECT * FROM parts ORDER BY section, (CASE WHEN section = 1 THEN key END) COLLATE "C",
+                                                    id, edge_id LIMIT %s)
+        ), content AS MATERIALIZED (
+            SELECT {columns} {NODE_FROM} JOIN (SELECT DISTINCT id FROM members) ids ON ids.id = n.id
+        )
+        SELECT content.*, m.section, m.key, m.edge_id, (SELECT count(*) > %s FROM parts) AS more
+        FROM content JOIN members m ON m.id = content.id
+        ORDER BY m.section, (CASE WHEN m.section = 1 THEN m.key END) COLLATE "C", m.id, m.edge_id
+        """, (nid, list(ITEM_PARENTS), f"^{DOC_KEY_PATTERN}$", *position, limit + 1, limit, limit))
+    parent = cur.fetchone()
+    if parent is None:
+        raise Fail(404, f"no live item {ref} within your clearance")
+    more = parent.pop("more")
+    for field in ("section", "key", "edge_id"):
+        del parent[field]
+    parts = cur.fetchall()
+    for part in parts:
+        part["relation"] = "attached" if part.pop("section") == 3 else "contains"
+        del part["more"]
+    return {"parent": parent, "parts": parts, "next_cursor": item_cursor(nid, parts[-1]) if more else None}
 
 
 def history(cur, caller, query, body, nid):
@@ -526,7 +736,7 @@ def history(cur, caller, query, body, nid):
     fetch_node(cur, nid)
     cur.execute(
         "SELECT r.revision, r.kind, r.title, r.body, r.props, r.tags,"
-        " r.trust::text AS trust, r.occurred_at, r.deleted_at, r.written_at, r.written_by,"
+        " r.trust::text AS trust, r.occurred_at, r.deleted_at, r.written_at, w.id AS written_by,"
         " w.title AS written_by_title"
         " FROM revision r LEFT JOIN node w ON w.id = r.written_by"
         " WHERE r.node_id = %s ORDER BY r.revision DESC",
@@ -591,18 +801,46 @@ def edge_fields(body):
     confidence = body.get("confidence")
     if confidence is not None and (type(confidence) not in (int, float) or not 0 <= confidence <= 1):
         raise Fail(400, "confidence must be a number between 0 and 1")
-    return (text_field(body, "type", 64, True), text_field(body, "key", 512) or "",
-            Jsonb(object_field(body, "props") or {}), text_field(body, "method", 64) or "manual",
-            confidence, trust_field(body))
+    rel, key = text_field(body, "type", 64, True), text_field(body, "key", 512) or ""
+    props, method = object_field(body, "props") or {}, text_field(body, "method", 64) or "manual"
+    for field, text in (("type", rel), ("key", key), ("method", method)):
+        reject_secret(field, text)
+    if props:
+        reject_secret("props", json.dumps(props))
+    if rel == "contains" and key.startswith("doc:") and not re.fullmatch(DOC_KEY_PATTERN, key):
+        raise Fail(400, "a contains key starting with doc: needs exactly six ASCII digits after doc:")
+    if rel == "attached" and key:
+        raise Fail(400, "an attached edge takes no key")
+    return rel, key, Jsonb(props), method, confidence, trust_field(body)
+
+
+def live_edge_ends(cur, refs, *, with_tags=False):
+    """Resolve each submitted end once, under the writer's clearance and change lock."""
+    ids = {ref: resolve_node_ref(cur, ref, "link end") for ref in dict.fromkeys(refs)}
+    columns = "id, kind, tags" if with_tags else "id, kind"
+    cur.execute(f"SELECT {columns} FROM node WHERE id = ANY(%s::uuid[]) AND deleted_at IS NULL",
+                (list(ids.values()),))
+    rows = {str(row["id"]): row for row in cur.fetchall()}
+    if any(nid not in rows for nid in ids.values()):
+        raise Fail(404, "links need two live records within your clearance")
+    return {ref: rows[nid] for ref, nid in ids.items()}
 
 
 def insert_edge(cur, src, dst, fields):
+    rel, key = fields[:2]
+    if rel == "attached" or (rel == "contains" and key.startswith("doc:")):
+        parent, part = (dst, src) if rel == "attached" else (src, dst)
+        if src["id"] == dst["id"]:
+            raise Fail(400, "an item cannot be its own part")
+        if parent["kind"] not in ITEM_PARENTS or part["kind"] != ("file" if rel == "attached" else "note"):
+            raise Fail(400, "attached links a file to a note or reference" if rel == "attached" else
+                       "an ordered contains edge links a note or reference to a note")
     cur.execute(
         "INSERT INTO edge (src, dst, type, key, props, method, confidence, trust)"
         " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
         " ON CONFLICT (src, dst, type, key) WHERE retracted_at IS NULL DO NOTHING"
         " RETURNING id, trust::text AS trust",
-        (src, dst, *fields),
+        (src["id"], dst["id"], *fields),
     )
     return cur.fetchone()
 
@@ -635,6 +873,21 @@ def link_fields(links, *, batch):
         yield outgoing, parse_node_ref(ref, "link end", batch=batch), edge_fields(link)
 
 
+def part_parent_tags(kind, links, ends):
+    """The union for a new direct item part, or None when no link makes it one."""
+    tags = None
+    for outgoing, ref, fields in links:
+        rel, key = fields[:2]
+        if ends[ref]["kind"] not in ITEM_PARENTS:
+            continue
+        if (kind == "file" and outgoing and rel == "attached"
+                or kind == "note" and not outgoing and rel == "contains" and (not key or key.startswith("doc:"))):
+            if tags is None:
+                tags = set()
+            tags.update(ends[ref]["tags"])
+    return sorted(tags) if tags is not None else None
+
+
 def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, submitted_links=None):
     if body.get("kind") == "note" and "sources" in (object_field(body, "props") or {}):
         raise Fail(400, SOURCES_ARE_PROJECTED)
@@ -652,8 +905,14 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
         raise Fail(400, "a task needs a title")
     text = text_field(body, "body", MAX_REQUEST)
     props = object_field(body, "props") or {}
-    tags, trust = tags_field(body) or [], trust_field(body)
-    occurred = text_field(body, "occurred_at", 64)
+    if kind == "file":
+        if "path_copy" in props:
+            raise Fail(400, "path_copy is not a writable file prop")
+        if "location" not in props:
+            props["location"] = {"kind": "unknown"}
+        check_file_location(props, text)
+    tags, trust = tags_field(body), trust_field(body)
+    occurred = occurrence_field(body)
     raw_ids, raw_links = body.get("identifiers"), body.get("links")
     if not batch:
         # Single creates have always treated falsey links and task identifiers as empty.
@@ -662,7 +921,8 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
             raw_ids = raw_ids or []
     identifiers = list(identifier_fields(raw_ids))
     links = list(link_fields(raw_links, batch=batch))
-    check_content({"kind": kind, "title": title, "body": text, "props": props})
+    record = {"kind": kind, "title": title, "body": text, "props": props, "occurred_at": occurred}
+    check_content(record, creating=True)
 
     # A retry may skip the write, never the checks on the submitted create.
     if task_client_id:
@@ -671,22 +931,35 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
         if row:
             return {**fetch_task(cur, row["node_id"]), "existing": True}
         identifiers.append(("client", task_client_id, None))
+    inherited = None
+    if links:
+        may_inherit = not tags and not isinstance(body.get("tags"), list) and kind in ("file", "note")
+        ends = live_edge_ends(cur, (ref for _, ref, _ in links), with_tags=may_inherit)
+        if may_inherit:
+            inherited = part_parent_tags(kind, links, ends)
+            if inherited is not None:
+                if "tags" in body:
+                    raise Fail(400, "omit tags to inherit, or give an explicit [] for an open part")
+                tags = inherited
     cur.execute(
         "INSERT INTO node (kind, title, body, props, tags, trust, occurred_at)"
         " VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
-        (kind, title, text, Jsonb(props), tags, trust, occurred),
+        (kind, title, text, Jsonb(props), tags or [], trust, record["occurred_at"]),
     )
     nid = cur.fetchone()["id"]
     insert_identifiers(cur, nid, identifiers)
-    for outgoing, ref, fields in links:
-        other = resolve_node_ref(cur, ref, "link end")
-        src, dst = (nid, other) if outgoing else (other, nid)
-        if insert_edge(cur, src, dst, fields) is None:
-            direction = "to" if outgoing else "from"
-            raise Fail(409, f"duplicate link {direction} {ref}: {fields[0]} (key {fields[1]!r})")
+    if links:
+        new = {"id": nid, "kind": kind}
+        for outgoing, ref, fields in links:
+            src, dst = (new, ends[ref]) if outgoing else (ends[ref], new)
+            if insert_edge(cur, src, dst, fields) is None:
+                direction = "to" if outgoing else "from"
+                raise Fail(409, f"duplicate link {direction} {ref}: {fields[0]} (key {fields[1]!r})")
     node = fetch_node(cur, nid)
     if node["kind"] in ("note", "task") and (node["body"] or links):
         link_body(cur, caller, node, submitted=submitted_links)
+    if inherited is not None:
+        node["inherited_tags"] = inherited
     return node
 
 
@@ -713,7 +986,7 @@ def add_node(cur, caller, query, body):
         props = object_field(body, "props") or {}
         if not all(isinstance(props.get(k), str) and props[k].strip() for k in ("front", "back")):
             raise Fail(400, "a flashcard needs props front and back (deck and extra are optional)")
-    return show(cur, caller, query, {}, create_node(cur, caller, query, body)["id"])
+    return node_details(cur, create_node(cur, caller, query, body))
 
 
 def edit_node(cur, caller, query, body, ref):
@@ -768,7 +1041,8 @@ def edit_node(cur, caller, query, body, ref):
 
 def update_node(cur, caller, query, body, nid, *, advance_revision=False):
     nid = find_node(cur, nid)
-    was = fetch_node(cur, nid)["kind"]
+    before = fetch_node(cur, nid)
+    was = before["kind"]
     if body.get("kind", was) == "note":
         # Before anything is written, so the answer says nothing of whether the id is taken.
         if names_org_id(body.get("identifiers")):
@@ -778,7 +1052,10 @@ def update_node(cur, caller, query, body, nid, *, advance_revision=False):
             if cur.fetchone() is not None:
                 raise Fail(400, ORG_ID_IS_PROJECTED)
     assignments, params = [], []
-    for column in ("title", "body", "kind", "occurred_at"):
+    if "occurred_at" in body:
+        assignments.append("occurred_at = %s")
+        params.append(occurrence_field(body))
+    for column in ("title", "body", "kind"):
         if column in body:
             assignments.append(f"{column} = %s")
             params.append(text_field(body, column, MAX_REQUEST if column == "body" else 1000))
@@ -793,18 +1070,25 @@ def update_node(cur, caller, query, body, nid, *, advance_revision=False):
     if "trust" in body:
         assignments.append("trust = %s")
         params.append(trust_field(body))
+    base = (object_field(body, "props") or {}) if "props" in body else before["props"]
+    changes = object_field(body, "set_props") or {}
+    unset = body.get("unset_props") or []
+    if not isinstance(unset, list) or not all(isinstance(k, str) for k in unset):
+        raise Fail(400, "unset_props must be a list of keys")
+    if body.get("kind", was) == "file":
+        changes, unset = file_location_changes(before, body, base, changes, unset)
+    props_expr = "props"
     if "props" in body:
-        assignments.append("props = %s")
-        params.append(Jsonb(object_field(body, "props") or {}))
-    if body.get("set_props"):
-        assignments.append("props = props || %s")
-        params.append(Jsonb(object_field(body, "set_props")))
-    if body.get("unset_props"):
-        keys = body["unset_props"]
-        if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
-            raise Fail(400, "unset_props must be a list of keys")
-        assignments.append("props = props - %s::text[]")
-        params.append(keys)
+        props_expr = "%s::jsonb"
+        params.append(Jsonb(base))
+    if changes:
+        props_expr += " || %s::jsonb"
+        params.append(Jsonb(changes))
+    if unset:
+        props_expr = f"({props_expr}) - %s::text[]"
+        params.append(unset)
+    if props_expr != "props":
+        assignments.append(f"props = {props_expr}")
     if "deleted" in body:
         assignments.append("deleted_at = CASE WHEN %s THEN coalesce(deleted_at, now()) END")
         params.append(bool(body["deleted"]))
@@ -823,7 +1107,11 @@ def update_node(cur, caller, query, body, nid, *, advance_revision=False):
         raise Fail(409, f"node {nid} is at revision {current['revision']}, not {expect}; show it again and retry")
     add_identifiers(cur, nid, body.get("identifiers"))
     node = fetch_node(cur, nid)
-    check_content(node)
+    # Old clients could put arbitrary JSON under "journal". Don't let an
+    # unrelated edit (in particular hiding or deleting) get stuck on it.
+    journal_write = ("kind" in body or "occurred_at" in body or "props" in body
+                     or "journal" in changes or "sources" in changes or "sources" in unset)
+    check_content(node, previous_file_props=before["props"] if was == "file" else None, journal_write=journal_write)
     return node
 
 
@@ -831,7 +1119,8 @@ def create_edge(cur, caller, query, body, *, over_mcp=False):
     src = find_node(cur, body.get("src"), "src")
     dst = find_node(cur, body.get("dst"), "dst")
     fields = edge_fields(body)
-    row = insert_edge(cur, src, dst, fields)
+    ends = live_edge_ends(cur, (src, dst))
+    row = insert_edge(cur, ends[src], ends[dst], fields)
     if row is None:
         raise Fail(409, f"live edge already exists: {body['src']} {fields[0]} {body['dst']} (key {fields[1]!r})")
     if over_mcp:
@@ -852,6 +1141,78 @@ def retract_edge(cur, caller, query, body, eid):
     if cur.fetchone() is None:
         raise Fail(404, f"no live edge {eid} within your clearance")
     return {"id": eid, "retracted": True}
+
+
+def save_zotero_item(cur, caller, query, body):
+    """Claim the reference identifiers and save all its parts in this write transaction."""
+    props = object_field(body, "props") or {}
+    title = text_field(props, "title", 1000, True)
+    base = text_field(body, "citekey", 2048, True)
+    parts = body.get("parts", [])
+    if not isinstance(parts, list) or not isinstance(body.get("tags"), list):
+        raise Fail(400, "parts and tags must be lists")
+    if len(parts) > 500:
+        raise Fail(413, "an atomic Zotero save takes at most 500 parts")
+
+    def claimed(scheme, value):
+        cur.execute("SELECT node_id FROM identifier WHERE scheme = %s AND value = %s", (scheme, value))
+        return cur.fetchone()
+
+    identifiers = []
+    for scheme, field in (("doi", "DOI"), ("url", "URL")):
+        value = text_field(props, field, 2048)
+        if value:
+            if scheme == "doi":
+                value = value.lower()
+            existing = claimed(scheme, value)
+            if existing:
+                return {"id": existing["node_id"], "created": False, "parts": []}
+            identifiers.append({"scheme": scheme, "value": value})
+    for suffix in ("", *"abcdefghijklmnopqrstuvwxyz"):
+        key = base + suffix
+        if not claimed("citekey", key):
+            break
+    else:
+        raise Fail(409, "all Zotero citekey suffixes for this item are taken")
+    identifiers.append({"scheme": "citekey", "value": key})
+    props["citation-key"] = key
+    parent = create_node(cur, caller, query, {"kind": "reference", "title": title, "body": props.get("abstract"),
+                                             "props": props, "identifiers": identifiers, "tags": body["tags"]})
+    if parent["tags"]:
+        # A small request can otherwise expand a large tag list onto every
+        # part, both in storage and in the connector's creation report.
+        copies = sum(isinstance(part, dict) and "tags" not in part for part in parts)
+        if copies and copies * len(json.dumps(parent["tags"])) > MAX_REQUEST:
+            raise Fail(413, "Zotero inherited tag copies exceed the request byte limit")
+    rid = str(parent["id"])
+    reports = []
+    for part in parts:
+        if not isinstance(part, dict):
+            raise Fail(400, "each Zotero part must be an object")
+        kind = part.get("kind")
+        if kind == "file":
+            fields = {"kind": kind, "title": part.get("title"), "props": part.get("props"),
+                      "links": [{"type": "attached", "to": rid}]}
+        elif kind == "note":
+            position = part.get("position")
+            if type(position) is not int or not 1 <= position <= 99_999:
+                raise Fail(400, "Zotero note position must be an integer between 1 and 99999")
+            # The note may later be published without its parent. Its label
+            # comes only from its own position in the export.
+            fields = {"kind": kind, "title": f"Note {position}", "body": part.get("body"),
+                      "links": [{"type": "contains", "from": rid, "key": f"doc:{position * 10:06d}"}]}
+        else:
+            raise Fail(400, "a Zotero part must be a file or note")
+        if "tags" in part:
+            if not isinstance(part["tags"], list):
+                raise Fail(400, "Zotero part tags must be a list")
+            fields["tags"] = part["tags"]
+        node = create_node(cur, caller, query, fields)
+        report = {"id": node["id"], "kind": kind, "tags": node["tags"]}
+        if "inherited_tags" in node:
+            report["inherited_tags"] = node["inherited_tags"]
+        reports.append(report)
+    return {"id": rid, "created": True, "parts": reports}
 
 
 IMPORT_HARNESSES = ("claude", "codex", "omp")
@@ -1220,17 +1581,17 @@ def matching(query, text):
     return clauses, params, words
 
 
-def search(cur, caller, query, body):
+def search(cur, caller, query, body, *, mcp=False):
     clauses, params, words = matching(query, query.get("q", [""])[0])
+    tags = MCP_TAGS + ", n.revision" if mcp else "n.tags"
     cur.execute(
-        "SELECT n.id, n.kind, n.title, n.tags, n.trust::text AS trust, n.updated_at,"
-        f" {TASK_NUMBER},"
+        f"SELECT n.id, n.kind, n.title, {tags}, n.trust::text AS trust, n.updated_at, {TASK_NUMBER},"
         " ts_rank_cd(n.search, q) AS rank,"
         " CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
         "   'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet"
         " FROM node n, websearch_to_tsquery('english', %s) q"
         f" WHERE {' AND '.join(clauses)}"
-        " ORDER BY rank DESC, n.updated_at DESC LIMIT %s",
+        " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
         (words, *params, limit_param(query)),
     )
     return {"results": cur.fetchall()}
@@ -1355,6 +1716,142 @@ def wake(cur, caller, query, body):
         (project, lines),
     )
     return {"total": total, "memories": cur.fetchall(), "hiding": cleared_hiding(caller)}
+
+
+# --- journal ---------------------------------------------------------------
+
+def journal_date(value):
+    try:
+        return brain_query.calendar_day(value)
+    except brain_query.Invalid as error:
+        raise Fail(400, str(error)) from None
+
+
+# Use the same zone registry in the input check and in SQL before paging.
+JOURNAL_ZONES = frozenset(name for name in available_timezones()
+                          if re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", name)
+                          and name not in ("localtime", "posixrules") and not name.startswith(("posix/", "right/")))
+# The allowed alphabet needs no array quoting; bind the fixed registry once
+# per query rather than adapting hundreds of individual names each time.
+JOURNAL_ZONE_ARRAY = "{" + ",".join(sorted(JOURNAL_ZONES)) + "}"
+
+
+def journal_zone(name):
+    if not isinstance(name, str) or name not in JOURNAL_ZONES:
+        raise Fail(400, "tz must name an IANA time zone")
+    return ZoneInfo(name)
+
+
+def journal_midnight(day, zone):
+    """UTC instant at the first midnight, or at the transition that skipped it."""
+    midnight = datetime.combine(day, datetime.min.time(), zone)
+    upper = midnight.astimezone(timezone.utc)  # fold=0: first midnight if repeated
+    if upper.astimezone(zone) == midnight:
+        return upper
+    # Midnight lies in a gap. Its two possible offsets bracket the jump;
+    # normalizing midnight alone could overshoot if the gap started yesterday.
+    lower = midnight.replace(fold=1).astimezone(timezone.utc)
+    while upper - lower > timedelta.resolution:
+        mid = lower + (upper - lower) // 2
+        if mid.astimezone(zone).date() < day:
+            lower = mid
+        else:
+            upper = mid
+    return upper
+
+
+def check_journal(node, *, creating):
+    props = node["props"]
+    if node["kind"] != "note" or "sources" in props:
+        raise Fail(400, "only a held note can have props.journal")
+    marker = props["journal"]
+    if not isinstance(marker, dict) or marker.keys() != {"date", "tz"}:
+        raise Fail(400, "props.journal must be an object with exactly date and tz")
+    day, zone = journal_date(marker["date"]), journal_zone(marker["tz"])
+    try:
+        if node["occurred_at"] is None:
+            if not creating:
+                raise Fail(400, "a journal entry needs an occurred_at")
+            node["occurred_at"] = journal_midnight(day, zone)
+        if node["occurred_at"].astimezone(zone).date() != day:
+            raise Fail(400, "occurred_at must be on the authored journal date in its time zone")
+    except OverflowError:
+        raise Fail(400, "journal occurrence must be representable in UTC and in its time zone") from None
+
+
+def add_journal(cur, caller, query, body):
+    if query or body.keys() - {"date", "tz", "title", "body", "tags", "occurred_at"}:
+        raise Fail(400, "journal add takes date, tz, title, body, tags and occurred_at in the JSON body")
+    if not isinstance(body.get("tags"), list):
+        raise Fail(400, "tags must be an explicit list; [] makes the entry public")
+    text = text_field(body, "body", MAX_REQUEST, required=True)
+    if not text or text.isspace():
+        raise Fail(400, "a journal entry needs a nonblank body")
+    title = text_field(body, "title", 1000, required="title" in body)
+    day = text_field(body, "date", 10, required=True)
+    marker = {"date": day, "tz": body.get("tz", "UTC")}
+    occurred = text_field(body, "occurred_at", 64, required="occurred_at" in body)
+    return add_node(cur, caller, {}, {"kind": "note", "title": title or day, "body": text,
+                                      "tags": body["tags"], "props": {"journal": marker}, "occurred_at": occurred})
+
+
+def journal_page_scope(query):
+    day = query["date"][0]
+    return f"journal:{day}:{query.get('to', [day])[0]}:{query.get('tz', [''])[0]}"
+
+
+def journal_cursor(query, entry):
+    return pack_page_cursor(journal_page_scope(query),
+                            [entry["occurred_at"].astimezone(timezone.utc).isoformat(), str(entry["id"])])
+
+
+def list_journal(cur, caller, query, body, *, mcp=False):
+    if query.keys() - {"date", "to", "tz", "limit", "after"} or any(len(v) != 1 for v in query.values()):
+        raise Fail(400, "journal list takes date, to, tz, limit and after, each at most once")
+    first = journal_date(query.get("date", [None])[0])
+    last = journal_date(query["to"][0]) if "to" in query else first
+    if last < first:
+        raise Fail(400, "to must not precede date")
+    display = journal_zone(query["tz"][0]) if "tz" in query else None
+    limit = page_limit(query, default=20, maximum=MAX_LIMIT)
+    resume, key = "", ()
+    if "after" in query:
+        values = unpack_page_cursor(query["after"][0], journal_page_scope(query))
+        if len(values) != 2 or not isinstance(values[1], str) or not UUID.fullmatch(values[1]):
+            raise Fail(400, "invalid journal cursor")
+        try:
+            instant = brain_query.instant(values[0])
+        except brain_query.Invalid:
+            raise Fail(400, "invalid journal cursor") from None
+        resume, key = " AND (occurred_at, id) > (%s, %s::uuid)", (instant, values[1])
+    tags = "CASE WHEN pg_column_size(tags) <= 8192 AND cardinality(tags) <= 128 THEN tags END" if mcp else "tags"
+    # Membership is the authored date. The wider UTC bounds only narrow the
+    # index scan: every zone offset is less than a day in either direction.
+    cur.execute(f"SELECT id, title, occurred_at, {tags} AS tags, revision, left(body, 240) AS snippet,"
+                " props #>> '{journal,date}' AS date, props #>> '{journal,tz}' AS tz FROM node"
+                " WHERE kind = 'note' AND deleted_at IS NULL AND NOT (props ? 'sources')"
+                " AND occurred_at >= ((%s::date - 1)::timestamp AT TIME ZONE 'UTC')"
+                " AND occurred_at < ((%s::date + 2)::timestamp AT TIME ZONE 'UTC')"
+                " AND (props #>> '{journal,date}') COLLATE \"C\" BETWEEN %s AND %s"
+                # Ignore old free-form props rather than counting them or
+                # failing a page while rendering a malformed authored zone.
+                " AND props->'journal' = jsonb_build_object('date', props #>> '{journal,date}',"
+                " 'tz', props #>> '{journal,tz}') AND props #>> '{journal,tz}' = ANY(%s::text[])"
+                " AND props #>> '{journal,date}' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'"
+                " AND pg_input_is_valid(props #>> '{journal,date}', 'date')"
+                + resume + " ORDER BY occurred_at, id LIMIT %s",
+                (first, last, first.isoformat(), last.isoformat(), JOURNAL_ZONE_ARRAY, *key, limit + 1))
+    entries = cur.fetchall()
+    cursor = None
+    if len(entries) > limit:
+        entries.pop()
+        cursor = journal_cursor(query, entries[-1])
+    for entry in entries:
+        try:
+            entry["occurred_at"] = entry["occurred_at"].astimezone(display or ZoneInfo(entry["tz"]))
+        except OverflowError:
+            raise Fail(400, "journal occurrence cannot be displayed in this time zone") from None
+    return {"entries": entries, "next_cursor": cursor}
 
 
 # --- tasks ------------------------------------------------------------------
@@ -1499,7 +1996,7 @@ def create_task(cur, caller, query, body, *, batch=False, derived_client_id=Fals
     node = create_node(cur, caller, query, {
         "kind": "task", "title": body.get("title"),
         "body": brain_tasks.replace_checklist(text, source["steps"]) if source else text,
-        "tags": body.get("tags"), "props": props, "trust": body.get("trust"),
+        **{k: body[k] for k in ("tags", "occurred_at") if k in body}, "props": props, "trust": body.get("trust"),
         "identifiers": body.get("identifiers"), "links": body.get("links"),
     }, task_client_id=client_id, batch=batch, submitted_links=body_links(text) if source else None)
     if source and not node.get("existing"):
@@ -1745,7 +2242,7 @@ def task_filters(query, clauses, params):
         params.append(wanted)
 
 
-def list_tasks(cur, caller, query, body):
+def list_tasks(cur, caller, query, body, *, columns=NODE_COLUMNS):
     clauses, params = ["n.kind = 'task'"], []
     text = query.get("q", [""])[0].strip()
     if text:
@@ -1762,7 +2259,7 @@ def list_tasks(cur, caller, query, body):
         raise Fail(400, "offset must be a number") from None
     # brain_tasks.sort_key in SQL, so a page is the start of the whole
     # ordered list; COLLATE "C" compares as Python compares strings.
-    cur.execute(f"SELECT {NODE_COLUMNS} {NODE_FROM} WHERE {' AND '.join(clauses)}"
+    cur.execute(f"SELECT {columns} {NODE_FROM} WHERE {' AND '.join(clauses)}"
                 " ORDER BY coalesce(n.props->>'state', 'todo') = ANY(%s),"
                 " coalesce(n.props->>'priority', 'B') COLLATE \"C\","
                 " coalesce(least(n.props->>'due' COLLATE \"C\", n.props->>'scheduled' COLLATE \"C\"), '9999'),"
@@ -1771,7 +2268,7 @@ def list_tasks(cur, caller, query, body):
     return {"tasks": cur.fetchall()}
 
 
-def agenda(cur, caller, query, body):
+def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
     """Open tasks by day: what is due or scheduled from `from` (default
     today, in UTC) for `days` days, what is overdue before it, and the next
     actions with no date."""
@@ -1786,7 +2283,8 @@ def agenda(cur, caller, query, body):
     project = query.get("projections") == ["1"]
     clauses, params = ["n.kind = 'task'", "coalesce(n.props->>'state', 'todo') = ANY(%s)"], [list(brain_tasks.OPEN)]
     filters({k: v for k, v in query.items() if k not in ("kind", "session")}, clauses, params)
-    cur.execute(f"SELECT {NODE_COLUMNS} {NODE_FROM} WHERE {' AND '.join(clauses)}", params)
+    order = " ORDER BY n.id" if columns == MCP_TASK_COLUMNS else ""
+    cur.execute(f"SELECT {columns} {NODE_FROM} WHERE {' AND '.join(clauses)}{order}", params)
     overdue, dated, undated = [], {}, []
     for task in cur.fetchall():
         props = task["props"]
@@ -1906,14 +2404,15 @@ def changes_after(cur, cursor, kinds, limit):
     if kinds:
         kind_clause = " AND n.kind = ANY(%s)"
         params.append(kinds)
+    # Migration 012 checks current and event-time clearance on change itself,
+    # before the limit and also when reading the after=now cursor.
     cur.execute(
         "SELECT c.seq, c.op, c.at, c.node_id, c.edge_id, n.id, n.kind, n.title, n.props,"
         " n.tags, n.trust::text AS trust, n.revision, n.deleted_at, n.updated_at,"
         f" {TASK_NUMBER},"
         " e.src, e.dst, e.type, e.key, e.retracted_at"
         " FROM change c LEFT JOIN node n ON n.id = c.node_id"
-        " LEFT JOIN (edge e JOIN node s ON s.id = e.src AND s.deleted_at IS NULL"
-        "                   JOIN node d ON d.id = e.dst AND d.deleted_at IS NULL) ON e.id = c.edge_id"
+        " LEFT JOIN edge e ON e.id = c.edge_id"
         f" WHERE c.seq > %s AND (n.id IS NOT NULL OR e.id IS NOT NULL){kind_clause}"
         + (" AND c.node_id IS NOT NULL" if kinds else "")
         + " ORDER BY c.seq LIMIT %s",
@@ -1929,12 +2428,24 @@ def changes_after(cur, cursor, kinds, limit):
 
 MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MCP_BODY_LIMIT = 60000
-WRITABLE_KINDS = ["memory", "note", "task", "reference", "flashcard"]
-LINK_TYPES = ["about", "cites", "links_to", "contains", "supersedes", "similar_to"]
+MCP_READ_BYTES = 64 * 1024
+MCP_READS = {"brain_show", "brain_item", "brain_wake", "brain_search", "brain_tasks", "brain_journal_list"}
+MCP_TAGS = "CASE WHEN cardinality(n.tags) <= 128 AND octet_length(n.tags::text) <= 8192 THEN n.tags END AS tags"
+MCP_COLUMNS = (NODE_METADATA + f", left(n.body, {MCP_BODY_LIMIT + 1}) AS body, {MCP_TAGS},"
+               " CASE WHEN octet_length(n.props::text) <= 16384 THEN n.props END AS props")
+# Task summaries don't use the body, checklist, or arbitrary other properties.
+MCP_TASK_COLUMNS = (NODE_METADATA + f", {MCP_TAGS}, jsonb_build_object("
+                    "'state', coalesce(n.props->>'state', 'todo'), 'priority', n.props->>'priority', 'due', n.props->>'due',"
+                    " 'scheduled', n.props->>'scheduled', 'recur', n.props->>'recur', 'waiting_on',"
+                    " CASE WHEN length(n.props->>'waiting_on') > 1024 THEN '[use brain_read_field field=props]'"
+                    " ELSE n.props->>'waiting_on' END) AS props")
+WRITABLE_KINDS = ["memory", "note", "task", "reference", "flashcard", "file"]
+LINK_TYPES = ["about", "cites", "links_to", "contains", "attached", "supersedes", "similar_to"]
 # The tags that hide a record, each with who sees one (make_server sets it).
 HIDING = {}
 QUERY_HELP = ("Words to find; \"quoted phrases\" and -exclusions work. tag:x finds what carries the tag x and "
               "kind:task what is of that kind; task:20261201-151207 finds one task. "
+              "date:YYYY-MM-DD or date:YYYY-MM-DD..YYYY-MM-DD matches occurrences on those UTC days, inclusive. "
               "Join with and, or, not and ( ); * finds everything.")
 
 MCP_INSTRUCTIONS = """\
@@ -1968,6 +2479,8 @@ def mcp_tools(caller):
             "description": "Free words to file it under, e.g. a project or a topic; none is needed." + hides}
     ref = {"type": "string", "description": "A record id: the 8 characters brain shows, the whole id, "
            "or a scheme:value identifier, e.g. task:20261201-151207 or doi:10.1000/x."}
+    edge_key = {"type": "string", "description": "On contains, doc: followed by six ASCII digits orders a "
+                "note within its note or reference parent (e.g. doc:000010). No key on attached."}
     nullable_text = {"type": ["string", "null"]}
     repeat_help = ("Org interval (+1w, ++1d, .+1m), weekdays (tue,thu) "
                    f"or up to {brain_tasks.DATE_LIST_LIMIT} fixed dates (dates:2026-12-04,2026-12-18). "
@@ -1988,9 +2501,10 @@ def mcp_tools(caller):
         "waiting_on": nullable_text,
     }
     line = {"type": "integer", "minimum": 1, "description": "Source line; defaults to the operation number."}
+    journal_day = {"type": "string", "description": "Authored journal date, YYYY-MM-DD."}
     read_only = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
     write = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
-    return [
+    tools = [
         {
             "name": "brain_wake",
             "description": "The owner's memory at a glance: up to 96 one-line memories, pinned ones first, "
@@ -2011,16 +2525,15 @@ def mcp_tools(caller):
             "that may exist.",
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string", "description": QUERY_HELP},
-                "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session",
-                                                           "file", "flashcard", "summary"})},
+                "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session", "summary"})},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
             }},
             "annotations": {"title": "Search brain", **read_only},
         },
         {
             "name": "brain_show",
-            "description": "One record in full: body, properties, identifiers, links in both directions and its "
-            "current revision. Use this to read a search hit, or before brain_edit.",
+            "description": "Open a record: its current revision, text, properties, identifiers and links. "
+            "Use brain_read_field for an oversized field. Read before brain_edit.",
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
                 "id": ref,
                 "history": {"type": "boolean", "default": False, "description": "Also show earlier versions."},
@@ -2028,24 +2541,54 @@ def mcp_tools(caller):
             "annotations": {"title": "Show a brain record", **read_only},
         },
         {
+            "name": "brain_item",
+            "description": "Open a reference or note with its visible documents in reading order, then its files. "
+                           "Pass the continuation shown for another page.",
+            "inputSchema": {"type": "object", "required": ["id"], "properties": {
+                "id": ref, "limit": {"type": "integer", "minimum": 1, "maximum": ITEM_PAGE},
+                "after": {"type": "string", "description": "Next parts cursor from the preceding response."},
+            }},
+            "annotations": {"title": "Read an item and its parts", **read_only},
+        },
+        {
+            "name": "brain_read_field",
+            "description": "Read a record field in chunks. Returns JSON with text, revision and next_offset. "
+                           "Pass the revision and next_offset as offset to continue. Join chunks before "
+                           "decoding props or tags as JSON. Text offsets count Unicode characters.",
+            "inputSchema": {"type": "object", "required": ["id", "field"], "additionalProperties": False,
+                            "properties": {"id": ref, "field": {"type": "string", "enum": ["body", "props", "tags"]},
+                                           "revision": {"type": "integer", "minimum": 1},
+                                           "offset": {"type": "integer", "minimum": 0}}},
+            "annotations": {"title": "Read one brain record field", **read_only},
+        },
+        {
             "name": "brain_add",
             "description": "Record something new. memory: one durable fact, decision or preference (title "
             "at most 280 bytes, short body). note: longer writing, ideas, summaries. task: prefer brain_task. "
             "reference: a citable work (props: CSL-JSON). flashcard: a card for the owner's Anki (title: the "
             "question; props: front, back, optional extra and deck; it reaches Anki within 15 minutes). "
+            "file: text or metadata pointing to a file, never a binary upload. "
             "Use this when the owner asks you to remember something, or "
             "a durable fact comes up; refused if it looks like a secret, or if a similar memory exists.",
             "inputSchema": {"type": "object", "required": ["kind", "title"], "properties": {
                 "kind": {"type": "string", "enum": WRITABLE_KINDS},
                 "title": {"type": "string", "description": "One line: for a memory, the fact itself."},
                 "body": {"type": "string", "description": "Why it matters, how to apply it, the details."},
-                "tags": tags,
-                "props": {"type": "object", "description": "Structured properties, e.g. {\"due\": \"2026-11-01\"}."},
+                "occurred_at": {"type": "string", "description": "When it happened, as an ISO timestamp with offset."},
+                "tags": {**tags, "description": "On a new item part, omit to copy all parent tags once; "
+                         "give [] for an open part or a list to choose its own tags. " + tags["description"]},
+                "props": {"type": "object", "description": "File location examples: {\"location\":{\"kind\":\"body\"}} "
+                          "uses body as the original; {\"location\":{\"kind\":\"path\",\"host\":\"files.example.org\","
+                          "\"path\":\"/path/to/clip.mp4\"}} points to a file, without reading it. Omit location "
+                          "if unknown. Filename, mime, size (bytes), duration (seconds) and sha256 are optional."},
                 "identifiers": {"type": "array", "items": {"type": "string"},
                                 "description": "External ids, scheme:value: url:..., doi:..., isbn:..."},
-                "links": {"type": "array", "items": {"type": "object", "required": ["type", "to"], "properties": {
-                    "type": {"type": "string", "enum": LINK_TYPES}, "to": ref}},
-                    "description": "Links from the new record to existing ones."},
+                "links": {"type": "array", "items": {"type": "object", "required": ["type"],
+                    "oneOf": [{"required": ["from"]}, {"required": ["to"]}], "additionalProperties": False,
+                    "properties": {"type": {"type": "string", "enum": LINK_TYPES}, "to": ref, "from": ref,
+                                   "key": edge_key}},
+                    "description": "For each link, name the existing record using to or from. A file is attached "
+                    "to its note or reference parent; a document note is contained by its parent (from)."},
                 "force": {"type": "boolean", "default": False,
                           "description": "Add a memory although similar ones exist; only if it is a distinct fact."},
             }},
@@ -2076,11 +2619,38 @@ def mcp_tools(caller):
             "name": "brain_link",
             "description": "Connect two records: SRC TYPE DST. about: SRC is about DST. "
             "cites, links_to, contains (DST is part of SRC), supersedes (SRC replaces DST, which "
-            "stays for history), similar_to. Use this to file and connect what belongs together.",
+            "stays for history), similar_to. For media: FILE attached PARENT (a note or reference).",
             "inputSchema": {"type": "object", "required": ["src", "type", "dst"], "properties": {
-                "src": ref, "type": {"type": "string", "enum": LINK_TYPES}, "dst": ref,
+                "src": ref, "type": {"type": "string", "enum": LINK_TYPES}, "dst": ref, "key": edge_key,
             }},
             "annotations": {"title": "Link brain records", **write},
+        },
+        {
+            "name": "brain_journal_add",
+            "description": "Create a held Markdown journal entry for the author's date and zone. Several entries "
+            "can share a date. Choose tags explicitly; only use [] for a deliberately public entry.",
+            "inputSchema": {"type": "object", "required": ["date", "body", "tags"], "additionalProperties": False,
+                            "properties": {"date": journal_day,
+                                           "tz": {"type": "string", "default": "UTC", "description": "Authored IANA zone."},
+                                           "occurred_at": {"type": "string", "description": "Offset-bearing instant "
+                                                           "on the authored date. Defaults to its first instant."},
+                                           "title": {"type": "string", "description": "Defaults to the date."},
+                                           "body": {"type": "string", "description": "Nonblank Markdown text."},
+                                           "tags": {**tags, "description": "An explicit list; [] means public." + hides}}},
+            "annotations": {"title": "Add a journal entry", **write},
+        },
+        {
+            "name": "brain_journal_list",
+            "description": "List visible journal entries by authored date or inclusive range, in occurrence then "
+            "id order. Pass after to continue; use brain_show for the full text of an entry.",
+            "inputSchema": {"type": "object", "required": ["date"], "additionalProperties": False, "properties": {
+                "date": journal_day, "to": {**journal_day, "description": "Last authored date, inclusive."},
+                "tz": {"type": "string", "description": "Display instants in this IANA zone instead of each entry's "
+                                                        "authored zone. Does not change membership."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 20},
+                "after": {"type": "string", "description": "The continuation from the preceding journal page."},
+            }},
+            "annotations": {"title": "List journal entries", **read_only},
         },
         {
             "name": "brain_tasks",
@@ -2164,6 +2734,186 @@ def mcp_tools(caller):
             "annotations": {"title": "Apply a batch of brain task operations", **write, "destructiveHint": True},
         },
     ]
+    for tool in tools:
+        if tool["name"] in MCP_READS:
+            tool["inputSchema"]["properties"]["page"] = {
+                "type": "string", "description": "Next page token; repeat the other arguments unchanged."}
+    return tools
+
+
+def mcp_read_field(cur, args):
+    fields = {"body": "coalesce(body, '')", "props": "props::text", "tags": "to_json(tags)::text"}
+    field = args.get("field")
+    if not isinstance(field, str) or field not in fields:
+        raise Fail(400, "field must be body, props or tags")
+    offset, revision = args.get("offset", 0), args.get("revision")
+    if type(offset) is not int or not 0 <= offset <= 2**31 - 8192:
+        raise Fail(400, "offset must be a nonnegative character position")
+    if revision is not None and (type(revision) is not int or not 1 <= revision <= 2**31 - 1):
+        raise Fail(400, "revision must be a positive integer")
+    if offset and revision is None:
+        raise Fail(400, "continue with the revision from the previous chunk")
+    nid = find_node(cur, args.get("id"))
+    # Both branches run under RLS. Pin chunks to a revision even if the current
+    # record is edited (or the caller loses clearance) between reads.
+    select = f"SELECT revision, substring({fields[field]} FROM %s FOR 4097) AS text FROM "
+    sql, params = select + "node WHERE id = %s", [offset + 1, nid]
+    if revision is not None:
+        sql += " AND revision = %s UNION ALL " + select + "revision WHERE node_id = %s AND revision = %s"
+        params += [revision, offset + 1, nid, revision]
+    cur.execute(sql, params)
+    row = cur.fetchone()
+    if row is None:
+        raise Fail(404, "no such record revision within your clearance")
+    text = row["text"]
+    return json.dumps({"revision": row["revision"], "text": text[:4096],
+                       "next_offset": offset + 4096 if len(text) > 4096 else None}, ensure_ascii=False)
+
+
+def mcp_db_rows(cur, sql, params):
+    # Don't transfer and buffer an entire history or identifier set just to
+    # discard everything beyond the current response budget.
+    with cur.connection.cursor(name="mcp_show_rows") as rows:
+        rows.itersize = 8
+        rows.execute(sql, params)
+        yield from rows
+
+
+def mcp_show_rows(cur, args, start):
+    nid = find_node(cur, args.get("id"))
+    group, position = start or (0, 0)
+    record = fetch_node(cur, nid, MCP_COLUMNS if group == 0 else "n.id")
+    if group == 0:
+        if record["number"] is not None:
+            record["identifiers"] = [{"scheme": "task", "value": record["number"]}]
+        yield [0, 0], brain_format.node(record, body_limit=MCP_BODY_LIMIT)
+    if group <= 1:
+        index = position if group == 1 else 0
+        # A task's canonical ID is in the first block; legacy numbers are lookup aliases only.
+        sql = SHOW_IDENTIFIERS + " AND scheme <> 'task' ORDER BY scheme, value OFFSET %s"
+        with closing(mcp_db_rows(cur, sql, (nid, index))) as rows:
+            for i, ident in enumerate(rows, index):
+                yield [1, i], f"  id:       {ident['scheme']}:{ident['value']}"
+    if group <= 2:
+        index = position if group == 2 else 0
+        sql = SHOW_LINKS.format(tags="") + " LIMIT %s OFFSET %s"
+        with closing(mcp_db_rows(cur, sql, (nid, 500 - index, index))) as rows:
+            for i, link in enumerate(rows, index):
+                yield [2, i], brain_format.link_text(link)
+    if args.get("history"):
+        before = " AND r.revision <= %s" if group == 3 else ""
+        sql = (f"SELECT r.node_id AS id, r.revision, r.title, left(r.body, {MCP_BODY_LIMIT + 1}) AS body,"
+               " CASE WHEN cardinality(r.tags) <= 128 THEN r.tags END AS tags, r.trust, r.deleted_at,"
+               " r.written_at, w.title AS written_by_title FROM revision r LEFT JOIN node w ON w.id = r.written_by"
+               f" WHERE r.node_id = %s{before} ORDER BY r.revision DESC")
+        with closing(mcp_db_rows(cur, sql, (nid, position) if group == 3 else (nid,))) as rows:
+            for rev in rows:
+                yield [3, rev["revision"]], brain_format.revision_text(rev, MCP_BODY_LIMIT)
+
+
+def mcp_keyed_rows(cur, caller, name, args, start):
+    """The size boundary and the SQL row boundary use the same live keyset."""
+    query = {k: [v] for k, v in args.items() if not (name == "brain_item" and k == "id")}
+    after = args.get("after")
+    if start is not None:
+        after, remaining = start
+        query["limit"] = [remaining]
+        if after is not None:
+            query["after"] = [after]
+    if name == "brain_item":
+        out = read_item(cur, caller, query, {}, args.get("id"), columns=MCP_COLUMNS)
+        if start is None:
+            yield None, brain_format.node(out["parent"], body_limit=MCP_BODY_LIMIT)
+        rows, default = out["parts"], ITEM_PAGE
+    else:
+        out = list_journal(cur, caller, query, {}, mcp=True)
+        rows, default = out["entries"], 20
+        if not rows:
+            yield start, brain_format.journal(out)
+    remaining = int(query.get("limit", [default])[0])
+    for i, row in enumerate(rows):
+        anchor = [after, remaining - i]
+        if name == "brain_item":
+            text = brain_format.item_part(row, MCP_BODY_LIMIT)
+            if i + 1 == len(rows) and out["next_cursor"]:
+                text += "\nMore parts: after " + out["next_cursor"]
+            yield anchor, text
+            if i + 1 < len(rows):
+                after = item_cursor(out["parent"]["id"], row)
+        else:
+            yield anchor, brain_format.journal({"entries": [row],
+                                               "next_cursor": out["next_cursor"] if i + 1 == len(rows) else None})
+            if i + 1 < len(rows):
+                after = journal_cursor(query, row)
+
+
+def mcp_read_rows(cur, caller, name, args, start):
+    if name in ("brain_item", "brain_journal_list"):
+        yield from mcp_keyed_rows(cur, caller, name, args, start)
+        return
+    if name == "brain_show":
+        yield from mcp_show_rows(cur, args, start)
+        return
+    if name == "brain_wake":
+        query = {"lines": [args.get("lines", WAKE_LINES)], "project": [args.get("project")]}
+        yield 0, brain_format.wake(wake(cur, caller, query, {}), commands="mcp")
+        return
+    if name == "brain_search":
+        query = {key: [args[key]] for key in ("kind", "limit") if args.get(key) is not None}
+        query["q"] = [args.get("query", "")]
+        rows = search(cur, caller, query, {}, mcp=True)["results"]
+        lines = (brain_format.results((row,)) for row in rows) if rows else ("nothing found",)
+    else:
+        query = {key: [str(args[key])] for key in ("days", "from", "state", "tag") if args.get(key) is not None}
+        if args.get("view", "agenda") == "agenda":
+            lines = brain_format.agenda_lines(agenda(cur, caller, query, {}, columns=MCP_TASK_COLUMNS))
+        else:
+            if args.get("query"):
+                query["q"] = [args["query"]]
+            rows = list_tasks(cur, caller, query, {}, columns=MCP_TASK_COLUMNS)["tasks"]
+            lines = (brain_format.task_line(row) for row in rows) if rows else ("no tasks",)
+    for i, text in enumerate(lines):
+        if start is None or i >= start:
+            yield i, text
+
+
+def mcp_read_page(cur, caller, name, args):
+    options = {k: v for k, v in args.items() if k != "page"}
+    def scope():
+        return "mcp:" + hashlib.sha256(json.dumps([name, options, str(caller.actor), sorted(caller.clearance)],
+                                                  sort_keys=True).encode()).hexdigest()
+
+    start, offset, fingerprint = unpack_page_cursor(args["page"], scope()) if "page" in args else (None, 0, None)
+    # Reserve room for the continuation and the JSON-RPC envelope. Count
+    # escaped bytes, not code points: e.g. an astral character costs 12 here.
+    left, pieces = MCP_READ_BYTES - 4096, []
+    with closing(mcp_read_rows(cur, caller, name, options, start)) as rows:
+        for anchor, text in rows:
+            if offset and hashlib.sha256(text.encode()).hexdigest() != fingerprint:
+                raise Fail(409, "this partial record changed; restart the read")
+            rest = text[offset:offset + left + 1]
+            if offset + len(rest) == len(text) and (size := len(json.dumps(rest)) - 2) <= left:
+                pieces.append(rest)
+                left -= size + 2  # encoded newline before the next record
+                offset = 0
+                continue
+            if not pieces:
+                # Even one record may not fit. Split only on a Unicode boundary
+                # and authenticate its fingerprint so changed text cannot splice in.
+                lo, hi = 0, min(left, len(rest))
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if len(json.dumps(rest[:mid])) - 2 <= left:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                pieces.append(rest[:lo])
+                offset += lo
+                fingerprint = hashlib.sha256(text.encode()).hexdigest()
+            token = pack_page_cursor(scope(), [anchor, offset, fingerprint if offset else None])
+            pieces.append("Next page: " + token)
+            break
+    return "\n".join(pieces) or "no more visible results"
 
 
 def shown_whole(cur, ref):
@@ -2178,6 +2928,12 @@ def mcp_call(cur, caller, name, args):
     """Run one tool and return its text; a Fail becomes the tool's error."""
     if "scope" in args:
         raise Fail(400, NO_SCOPE)
+    if name == "brain_read_field":
+        return mcp_read_field(cur, args)
+    if not isinstance(name, str):
+        raise Fail(400, "name must be a tool name")
+    if name in MCP_READS:
+        return mcp_read_page(cur, caller, name, args)
     if name == "brain_task_batch":
         return brain_format.task_batch(task_batch(cur, caller, {}, args, over_mcp=True))
     cur.execute("SELECT brain_change_lock()")
@@ -2186,28 +2942,22 @@ def mcp_call(cur, caller, name, args):
         record = show(cur, caller, {}, {}, nid)
         return brain_format.node(record, body_limit=MCP_BODY_LIMIT)
 
-    if name == "brain_wake":
-        query = {"lines": [args.get("lines", WAKE_LINES)], "project": [args.get("project")]}
-        return brain_format.wake(wake(cur, caller, query, {}), commands="mcp")
-    if name == "brain_search":
-        query = {key: [args[key]] for key in ("kind", "limit") if args.get(key) is not None}
-        query["q"] = [args.get("query", "")]
-        return brain_format.results(search(cur, caller, query, {})["results"])
-    if name == "brain_show":
-        nid = find_node(cur, args.get("id"))
-        record = show(cur, caller, {}, {}, nid)
-        revisions = history(cur, caller, {}, {}, nid)["revisions"] if args.get("history") else ()
-        return brain_format.node(record, revisions, body_limit=MCP_BODY_LIMIT)
     if name == "brain_add":
-        body = {key: args.get(key) for key in ("kind", "title", "body", "tags", "props", "force")}
+        body = {key: args[key] for key in ("kind", "title", "body", "tags", "props", "force", "occurred_at") if key in args}
         body["identifiers"] = []
         for ident in args.get("identifiers") or []:
             scheme, sep, value = str(ident).partition(":")
             if not sep or not scheme or not value:
                 raise Fail(400, f"identifiers are written scheme:value, not {ident!r}")
             body["identifiers"].append({"scheme": scheme, "value": value})
-        body["links"] = [{"type": link.get("type"), "to": link.get("to")} for link in args.get("links") or []]
-        return "added:\n" + node_text(add_node(cur, caller, {}, body)["id"])
+        links = args.get("links")
+        if links is not None and (not isinstance(links, list) or any(
+                not isinstance(link, dict) or link.keys() - {"type", "to", "from", "key"} for link in links)):
+            raise Fail(400, "links must be a list of objects with type, to or from, and optional key")
+        body["links"] = links
+        node = add_node(cur, caller, {}, body)
+        text = node_text(node["id"]) if node["kind"] == "task" else brain_format.node(node, body_limit=MCP_BODY_LIMIT)
+        return "added:\n" + text + brain_format.inherited_tags(node)
     if name == "brain_edit":
         if args.get("expect_revision") is None:
             raise Fail(400, "expect_revision is required: the revision brain_show reported")
@@ -2219,15 +2969,11 @@ def mcp_call(cur, caller, name, args):
         return "changed:\n" + node_text(edited["id"]) + brain_format.warning(edited)
     if name == "brain_link":
         return create_edge(cur, caller, {}, {"src": args.get("src"), "type": args.get("type"),
-                                             "dst": args.get("dst"), "method": "agent"}, over_mcp=True)
-    if name == "brain_tasks":
-        query = {key: [str(args[key])] for key in ("days", "from", "state", "tag")
-                 if args.get(key) is not None}
-        if args.get("view", "agenda") == "agenda":
-            return brain_format.agenda(agenda(cur, caller, query, {}))
-        if args.get("query"):
-            query["q"] = [args["query"]]
-        return brain_format.tasks(list_tasks(cur, caller, query, {})["tasks"])
+                                             "dst": args.get("dst"), "key": args.get("key"),
+                                             "method": "agent"}, over_mcp=True)
+    if name == "brain_journal_add":
+        entry = add_journal(cur, caller, {}, args)
+        return "added:\n" + brain_format.node(entry, body_limit=MCP_BODY_LIMIT)
     if name == "brain_task":
         body = {key: args[key] for key in ("title", "body", "tags", "expect_revision", *brain_tasks.FIELDS,
                                            *CHECKLIST_FIELDS) if key in args}
@@ -2285,37 +3031,45 @@ def mcp(cur, caller, query, body):
                     raise failure from error
         except Fail as failure:
             text, failed = failure.message, True
+            if isinstance(params.get("name"), str) and (params["name"] in MCP_READS or params["name"] == "brain_read_field"):
+                text = text[:4096]
             if failure.details.get("similar"):
                 text += "\n" + brain_format.similar(failure.details["similar"])
         return answer({"content": [{"type": "text", "text": text}], "isError": failed})
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"no method {method}"}}
 
 
-ROUTES = [
-    ("POST", re.compile(r"^/mcp$"), mcp),
-    ("GET", re.compile(r"^/v1/whoami$"), whoami),
-    ("GET", re.compile(r"^/v1/kinds$"), kinds),
-    ("GET", re.compile(r"^/v1/resolve$"), resolve),
-    ("GET", re.compile(r"^/v1/search$"), search),
-    ("POST", re.compile(r"^/v1/tag$"), retag),
-    ("GET", re.compile(r"^/v1/titles$"), titles),
-    ("GET", re.compile(r"^/v1/recent$"), recent),
-    ("GET", re.compile(r"^/v1/wake$"), wake),
-    ("POST", re.compile(r"^/v1/nodes$"), add_node),
-    ("GET", re.compile(r"^/v1/nodes/([^/]+)$"), show),
-    ("GET", re.compile(r"^/v1/nodes/([^/]+)/history$"), history),
-    ("PATCH", re.compile(r"^/v1/nodes/([^/]+)$"), edit_node),
-    ("POST", re.compile(r"^/v1/edges$"), create_edge),
-    ("POST", re.compile(r"^/v1/edges/([^/]+)/retract$"), retract_edge),
-    ("POST", re.compile(r"^/v1/sessions$"), import_session),
-    ("POST", re.compile(r"^/v1/projection$"), project_notes),
-    ("GET", re.compile(r"^/v1/tasks$"), list_tasks),
-    ("POST", re.compile(r"^/v1/tasks$"), create_task),
-    ("POST", re.compile(r"^/v1/tasks/batch$"), task_batch),
-    ("PATCH", re.compile(r"^/v1/tasks/([^/]+)$"), update_task),
-    ("GET", re.compile(r"^/v1/agenda$"), agenda),
-    ("GET", re.compile(r"^/v1/changes$"), changes),
-]
+# Match and log the same registered template. Never log the substituted reference.
+ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.split("{ref}")))), handler)
+          for method, template, handler in (
+    ("POST", "/mcp", mcp),
+    ("GET", "/v1/whoami", whoami),
+    ("GET", "/v1/kinds", kinds),
+    ("GET", "/v1/resolve", resolve),
+    ("GET", "/v1/search", search),
+    ("POST", "/v1/tag", retag),
+    ("GET", "/v1/titles", titles),
+    ("GET", "/v1/recent", recent),
+    ("GET", "/v1/wake", wake),
+    ("GET", "/v1/items/{ref}", read_item),
+    ("POST", "/v1/nodes", add_node),
+    ("POST", "/v1/zotero/items", save_zotero_item),
+    ("GET", "/v1/nodes/{ref}", show),
+    ("GET", "/v1/nodes/{ref}/history", history),
+    ("PATCH", "/v1/nodes/{ref}", edit_node),
+    ("POST", "/v1/edges", create_edge),
+    ("POST", "/v1/edges/{ref}/retract", retract_edge),
+    ("POST", "/v1/sessions", import_session),
+    ("POST", "/v1/projection", project_notes),
+    ("POST", "/v1/journal", add_journal),
+    ("GET", "/v1/journal", list_journal),
+    ("GET", "/v1/tasks", list_tasks),
+    ("POST", "/v1/tasks", create_task),
+    ("POST", "/v1/tasks/batch", task_batch),
+    ("PATCH", "/v1/tasks/{ref}", update_task),
+    ("GET", "/v1/agenda", agenda),
+    ("GET", "/v1/changes", changes),
+)]
 
 # The finder lists and searches titles on the same route.
 NOTE_ROUTES = (titles, show, add_node, edit_node)
@@ -2598,24 +3352,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self, method, url):
         started = time.monotonic()
-        status, label = 500, "-"
+        status, label, route = 500, "-", "<unmatched>"
         try:
             raw = self.raw_body()
             if method == "GET" and url.path == "/v1/health":
-                status = 200
+                status, route = 200, "/v1/health"
                 return self.reply(200, {"ok": True})
             if method == "GET" and url.path == "/mcp":
+                route = "/mcp"
                 raise Fail(405, "no event stream: POST JSON-RPC messages")
-            for route_method, pattern, handler in ROUTES:
-                match = pattern.match(url.path)
-                if match and route_method == method:
+            for route_method, template, pattern, handler in ROUTES:
+                if route_method == method and (match := pattern.fullmatch(url.path)):
+                    route = template
                     break
             else:
                 raise Fail(404, f"no route {method} {url.path}")
             caller = self.caller(handler, method == "GET")
             label = caller.label
             body = self.body(raw) if method in ("POST", "PATCH") else {}
-            query = parse_qs(url.query)
+            query = parse_qs(url.query, keep_blank_values=handler is read_item or url.path == "/v1/journal")
             if "scope" in body or "scope" in query:
                 raise Fail(400, NO_SCOPE)
             session = (self.headers.get("X-Brain-Session") or "")[:200]
@@ -2647,12 +3402,12 @@ class Handler(BaseHTTPRequestHandler):
             # A string the database cannot hold (half of a surrogate pair).
             status = 400
             self.reply(400, {"error": "the request holds text that is not valid Unicode"})
-        except Exception as error:  # noqa: BLE001 - the client gets a 500, the log the cause
-            print(f"error {method} {url.path}: {error!r}", file=sys.stderr, flush=True)
+        except Exception as error:  # exception messages may contain request data
+            print(f"error {method} {route}: {type(error).__name__}", file=sys.stderr, flush=True)
             self.reply(500, {"error": "internal error; see the brain service log"})
         finally:
             elapsed = (time.monotonic() - started) * 1000
-            print(f"{method} {url.path} {status} {label} {elapsed:.0f}ms{' (client gone)' if self.gone else ''}", flush=True)
+            print(f"{method} {route} {status} {label} {elapsed:.0f}ms{' (client gone)' if self.gone else ''}", flush=True)
 
     def _dispatch(self):
         method = self.command

@@ -1,8 +1,10 @@
 # The brain command line on a host where the owner and their agents work,
-# pointed at a brain service elsewhere (server.nix). `brain` uses the agent
-# token; `brain --owner` uses the owner's where the host has it. If both are
-# readable by the same user, that split guards against mistakes, not against
-# a hostile agent.
+# pointed at a brain service elsewhere (server.nix). `brain` prefers a stored
+# sign-in at the terminal. Agent launchers, including the wake hook below,
+# set BRAIN_AGENT so `brain` uses only the agent token. `brain --owner` uses
+# the owner's token where the host has it, or the stored sign-in otherwise.
+# If both are readable by the same user, that split guards against mistakes,
+# not against a hostile agent.
 {
   config,
   lib,
@@ -15,7 +17,7 @@
   # like Claude's. A hook in requirements.toml is managed, so Codex runs it
   # without asking each user to trust it.
   codexBrainWake = pkgs.writeShellScript "codex-brain-wake" ''
-    /run/current-system/sw/bin/brain wake 2>&1 \
+    BRAIN_AGENT=1 /run/current-system/sw/bin/brain wake 2>&1 \
       || echo "brain wake failed (above): memory was not loaded this session; that is not an empty memory."
   '';
   loginConfig = pkgs.writeText "brain-login.json" (builtins.toJSON cfg.login);
@@ -158,7 +160,8 @@ in {
         Type = "oneshot";
         User = user;
         ExecStart = "${brainCommand}/bin/brain import" + lib.concatMapStrings (tag: " --tag ${lib.escapeShellArg tag}") cfg.importSessions.tags;
-        Environment = "XDG_STATE_HOME=${config.users.users.${user}.home}/.local/state";
+        # Unattended: BRAIN_AGENT keeps it on the static token, not a sign-in that expires.
+        Environment = ["XDG_STATE_HOME=${config.users.users.${user}.home}/.local/state" "BRAIN_AGENT=1"];
         Nice = 10;
         IOSchedulingClass = "idle";
         NoNewPrivileges = true;
