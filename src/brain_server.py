@@ -1253,6 +1253,215 @@ def remember(cur, caller, query, body):
     return node_details(cur, fetch_node(cur, nid))
 
 
+# --- decks and reviews --------------------------------------------------------
+# A deck is any record with a live contains edge to a live flashcard; a card
+# may be in several decks, or in none. A review is a row of review
+# (migrations/014-card-reviews.sql), seen by whoever sees its card.
+
+AT_ONCE = 500  # cards a membership request names, reviews a request sends
+REVIEW_FIELDS = ("id", "card", "grade", "reviewed_at", "duration_ms", "mode")
+CARD_COLUMNS = (
+    "c.id, c.title, c.props, c.tags,"
+    " ARRAY(SELECT DISTINCT e.src FROM edge e JOIN node d ON d.id = e.src AND d.deleted_at IS NULL"
+    "       WHERE e.dst = c.id AND e.type = 'contains' AND e.retracted_at IS NULL ORDER BY e.src) AS decks"
+)
+REVIEW_SELECT = (
+    "SELECT r.id, r.seq, r.card_id AS card, r.grade, r.reviewed_at, r.duration_ms, r.mode,"
+    " a.id AS created_by, a.title AS created_by_title, r.received_at"
+    " FROM review r LEFT JOIN node a ON a.id = r.created_by"
+)
+
+
+def list_decks(cur, caller, query, body):
+    """GET /v1/decks: every live record that contains a live flashcard, with
+    the number of them, counting only what the caller sees."""
+    cur.execute(
+        "SELECT d.id, d.kind, d.title, d.tags, count(DISTINCT c.id) AS cards"
+        " FROM edge e JOIN node d ON d.id = e.src JOIN node c ON c.id = e.dst"
+        " WHERE e.type = 'contains' AND e.retracted_at IS NULL AND c.kind = 'flashcard'"
+        " AND c.deleted_at IS NULL AND d.deleted_at IS NULL"
+        " GROUP BY d.id ORDER BY d.title NULLS LAST, d.id"
+    )
+    return {"decks": cur.fetchall()}
+
+
+def card_page(cur, query, condition="true", params=()):
+    """A page of live flashcards in id order, each with the decks it is in."""
+    limit = page_limit(query, default=MAX_LIMIT, maximum=MAX_LIMIT)
+    after = node_id(query["after"][0], "after") if "after" in query else str(uuid.UUID(int=0))
+    cur.execute(f"SELECT {CARD_COLUMNS} FROM node c WHERE c.kind = 'flashcard' AND c.deleted_at IS NULL"
+                f" AND {condition} AND c.id > %s ORDER BY c.id LIMIT %s", (*params, after, limit + 1))
+    cards = cur.fetchall()
+    cursor = None
+    if len(cards) > limit:
+        cards.pop()
+        cursor = str(cards[-1]["id"])
+    return {"cards": cards, "next_cursor": cursor}
+
+
+def list_cards(cur, caller, query, body):
+    """GET /v1/cards: every card the caller sees, a page at a time."""
+    return card_page(cur, query)
+
+
+def live_deck(cur, ref):
+    deck = fetch_node(cur, find_node(cur, ref, "deck"), "n.id, n.kind, n.title, n.tags, n.deleted_at")
+    if deck.pop("deleted_at"):
+        raise Fail(404, f"no deck {ref} within your clearance")
+    return deck
+
+
+def deck_cards(cur, caller, query, body, ref):
+    """GET /v1/decks/{ref}: a deck and a page of its cards."""
+    deck = live_deck(cur, ref)
+    page = card_page(cur, query, "EXISTS (SELECT FROM edge e WHERE e.src = %s AND e.dst = c.id"
+                     " AND e.type = 'contains' AND e.retracted_at IS NULL)", (deck["id"],))
+    return {"deck": deck, **page}
+
+
+def deck_members(cur, body, ref):
+    """The deck and the cards a membership request names, each a live flashcard
+    the caller sees; a card named twice counts once."""
+    if body.keys() - {"cards"}:
+        raise Fail(400, "a deck's cards are changed with cards, a list of the cards")
+    cards = body.get("cards")
+    if not isinstance(cards, list) or not cards:
+        raise Fail(400, "cards is a list of the cards")
+    if len(cards) > AT_ONCE:
+        raise Fail(413, f"at most {AT_ONCE} cards at once")
+    deck_ref = parse_node_ref(ref, "deck")
+    refs = [parse_node_ref(card, "card", batch=True) for card in cards]
+    ends = live_edge_ends(cur, [deck_ref, *refs])
+    deck, members = ends[deck_ref], {}
+    for card_ref in refs:
+        card = ends[card_ref]
+        if card["kind"] != "flashcard":
+            raise Fail(400, f"{card_ref} is not a flashcard: a deck's cards are flashcards")
+        if card["id"] == deck["id"]:
+            raise Fail(400, "a card cannot be its own deck")
+        members.setdefault(str(card["id"]), (card_ref, card))
+    return deck, members.values()
+
+
+def add_to_deck(cur, caller, query, body, ref):
+    """POST /v1/decks/{ref}/cards: a contains edge from the deck to each card,
+    as POST /v1/edges makes one; all or none."""
+    deck, members = deck_members(cur, body, ref)
+    added = []
+    for card_ref, card in members:
+        cur.execute("SELECT FROM edge WHERE src = %s AND dst = %s AND type = 'contains' AND retracted_at IS NULL",
+                    (deck["id"], card["id"]))
+        if cur.fetchone() is not None:
+            raise Fail(409, f"{card_ref} is in this deck already")
+        edge = insert_edge(cur, deck, card, edge_fields({"type": "contains"}))
+        added.append({"card": str(card["id"]), "edge": str(edge["id"])})
+    return {"deck": str(deck["id"]), "added": added}
+
+
+def remove_from_deck(cur, caller, query, body, ref):
+    """POST /v1/decks/{ref}/cards/remove: retract the deck's contains edges to
+    each card, as POST /v1/edges/{id}/retract does; all or none."""
+    deck, members = deck_members(cur, body, ref)
+    removed = []
+    for card_ref, card in members:
+        cur.execute("UPDATE edge SET retracted_at = now() WHERE src = %s AND dst = %s AND type = 'contains'"
+                    " AND retracted_at IS NULL RETURNING id", (deck["id"], card["id"]))
+        edges = cur.fetchall()
+        if not edges:
+            raise Fail(404, f"{card_ref} is not in this deck")
+        removed += [{"card": str(card["id"]), "edge": str(edge["id"])} for edge in edges]
+    return {"deck": str(deck["id"]), "removed": removed}
+
+
+def review_row(row):
+    row["cursor"] = str(row.pop("seq"))
+    return row
+
+
+def add_review(cur, caller, review):
+    if not isinstance(review, dict):
+        raise Fail(400, "a review is an object")
+    other = sorted(review.keys() - {*REVIEW_FIELDS})
+    if other:
+        raise Fail(400, f"a review takes {', '.join(REVIEW_FIELDS)}, not {', '.join(other)}")
+    if not isinstance(review.get("id"), str):
+        raise Fail(400, "id is the client's UUID for the review")
+    rid = node_id(review["id"], "id")
+    grade = review.get("grade")
+    if type(grade) is not int or not -2 <= grade <= 4:
+        raise Fail(400, "grade is an integer from -2 to 4")
+    try:
+        reviewed_at = brain_query.instant(review.get("reviewed_at"))
+    except brain_query.Invalid as error:
+        raise Fail(400, f"reviewed_at: {error}") from None
+    duration = review.get("duration_ms")
+    if duration is not None and (type(duration) is not int or not 0 <= duration < 2 ** 31):
+        raise Fail(400, "duration_ms is a whole number of milliseconds")
+    mode = text_field(review, "mode", 64)
+    if mode is not None and not (mode and mode.isprintable()):
+        raise Fail(400, "mode is a short name on one line")
+    card_ref = parse_node_ref(review.get("card"), "card", batch=True)
+    card = resolve_node_ref(cur, card_ref, "card")
+    cur.execute("SELECT kind FROM node WHERE id = %s AND deleted_at IS NULL", (card,))
+    row = cur.fetchone()
+    if row is None:
+        raise Fail(404, f"no card {card_ref} within your clearance")
+    if row["kind"] != "flashcard":
+        raise Fail(400, f"{card_ref} is not a flashcard")
+    cur.execute("INSERT INTO review (id, card_id, grade, reviewed_at, duration_ms, mode)"
+                " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING RETURNING id",
+                (rid, card, grade, reviewed_at, duration, mode))
+    stored = cur.fetchone() is not None
+    cur.execute(REVIEW_SELECT + " WHERE r.id = %s", (rid,))
+    row = cur.fetchone()
+    if stored:
+        return review_row(row)
+    # A resend: the same review from the same writer is the one stored.
+    cur.execute("SELECT FROM review WHERE id = %s AND card_id = %s AND grade = %s AND reviewed_at = %s"
+                " AND duration_ms IS NOT DISTINCT FROM %s AND mode IS NOT DISTINCT FROM %s AND created_by = %s",
+                (rid, card, grade, reviewed_at, duration, mode, caller.actor))
+    if row is None or cur.fetchone() is None:
+        raise Fail(409, f"id {rid} is another review's")
+    return {**review_row(row), "existing": True}
+
+
+def add_reviews(cur, caller, query, body):
+    """POST /v1/reviews: append reviews to the log, all or none. A review
+    whose id is stored already, sent again as it was by the same writer, is
+    answered as stored, with existing; any other use of the id is refused."""
+    if body.keys() - {"reviews"}:
+        raise Fail(400, "send reviews, a list of reviews")
+    reviews = body.get("reviews")
+    if not isinstance(reviews, list) or not reviews:
+        raise Fail(400, "reviews is a list of reviews")
+    if len(reviews) > AT_ONCE:
+        raise Fail(413, f"at most {AT_ONCE} reviews at once")
+    saved = []
+    for number, review in enumerate(reviews, 1):
+        try:
+            saved.append(add_review(cur, caller, review))
+        except Fail as failure:
+            raise Fail(failure.status, f"review {number}: {failure.message}") from None
+    return {"reviews": saved}
+
+
+def list_reviews(cur, caller, query, body):
+    """GET /v1/reviews: the reviews of the cards the caller sees, in the order
+    brain received them, after a cursor; card= keeps one card's."""
+    try:
+        after = int(query.get("after", ["0"])[0])
+    except ValueError:
+        raise Fail(400, "after is a cursor from an earlier answer") from None
+    clauses, params = ["r.seq > %s"], [after]
+    if "card" in query:
+        clauses.append("r.card_id = %s")
+        params.append(fetch_node(cur, find_node(cur, query["card"][0], "card"), "n.id")["id"])
+    cur.execute(REVIEW_SELECT + f" WHERE {' AND '.join(clauses)} ORDER BY r.seq LIMIT %s",
+                (*params, limit_param(query, 100)))
+    reviews = [review_row(row) for row in cur.fetchall()]
+    return {"reviews": reviews, "cursor": reviews[-1]["cursor"] if reviews else str(after)}
+
+
 def save_zotero_item(cur, caller, query, body):
     """Claim the reference identifiers and save all its parts in this write transaction."""
     props = object_field(body, "props") or {}
@@ -3181,6 +3390,13 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("GET", "/v1/agenda", agenda),
     ("GET", "/v1/changes", changes),
     ("POST", "/v1/log/lines", remember),
+    ("GET", "/v1/decks", list_decks),
+    ("GET", "/v1/decks/{ref}", deck_cards),
+    ("POST", "/v1/decks/{ref}/cards", add_to_deck),
+    ("POST", "/v1/decks/{ref}/cards/remove", remove_from_deck),
+    ("GET", "/v1/cards", list_cards),
+    ("POST", "/v1/reviews", add_reviews),
+    ("GET", "/v1/reviews", list_reviews),
 )]
 
 # The finder lists and searches titles on the same route.

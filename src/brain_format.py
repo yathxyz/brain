@@ -183,6 +183,47 @@ def journal(out):
     return "\n".join(lines) or "no journal entries"
 
 
+def count(n, what):
+    return f"{n} {what}" + ("" if n == 1 else "s")
+
+
+def decks(rows):
+    """One line a deck: short id, kind, title, how many cards, tags."""
+    return "\n".join(f"{short_id(d['id'])}  {d['kind']:<9} {d['title'] or '(untitled)'}  {count(d['cards'], 'card')}"
+                     f"{tag_list(d)}" for d in rows) or "no decks"
+
+
+def card_line(card):
+    """A card by its title (else its front), with the decks it is in when there are several."""
+    title = card["title"] or (card["props"] or {}).get("front") or "(untitled)"
+    others = f"  decks {' '.join(map(short_id, card['decks']))}" if len(card["decks"]) > 1 else ""
+    return f"{short_id(card['id'])}  {title}{tag_list(card)}{others}"
+
+
+def deck(out):
+    head = out["deck"]
+    return "\n".join([f"{short_id(head['id'])}  {head['title'] or '(untitled)'}  {count(len(out['cards']), 'card')}"
+                      f"{tag_list(head)}", *("  " + card_line(c) for c in out["cards"])])
+
+
+GRADES = {-2: "bury", -1: "suspend", 0: "undo", 1: "again", 2: "hard", 3: "good", 4: "easy"}
+
+
+def reviews(rows):
+    """One line a review: cursor, when it was made, card, grade, mode, time taken, writer."""
+    lines = []
+    for r in rows:
+        line = f"{r['cursor']} {r['reviewed_at']} {short_id(r['card'])} {r['grade']:>2} {GRADES[r['grade']]:<7}"
+        if r["mode"]:
+            line += f" {r['mode']}"
+        if r["duration_ms"] is not None:
+            line += f" {r['duration_ms']}ms"
+        if r["created_by_title"]:
+            line += f"  by {r['created_by_title']}"
+        lines.append(line)
+    return "\n".join(lines) or "no reviews"
+
+
 def task_line(task):
     """task:20261201-151207 [A] next   Title  due 2026-10-20  waiting on X  :tag:tag:  by Claude"""
     if task.get("projected"):

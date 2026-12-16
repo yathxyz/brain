@@ -260,7 +260,7 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path)
 def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_config, tmp_path):
     """The deployed database's path: 001-010 and 011-change-clearance, its
     tasks numbered by the sequence of 003, then the service started on the
-    full set. Only 012 and 013 apply, and the numbers stay usable as aliases."""
+    full set. Only 012 and later apply, and the numbers stay usable as aliases."""
     db = "brain_deployed"
     cluster["psql"](f"CREATE DATABASE {db} OWNER brain")
     cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)
@@ -298,7 +298,8 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
     brain_server.migrate(config)
     with brain_server.connect(config) as conn, conn.cursor() as cur:
         cur.execute("SELECT name FROM schema_migrations ORDER BY name")
-        assert [r["name"] for r in cur.fetchall()] == before + ["012-task-time-ids.sql", "013-memory-log.sql"]
+        assert [r["name"] for r in cur.fetchall()] == before + ["012-task-time-ids.sql", "013-memory-log.sql",
+                                                                  "014-card-reviews.sql"]
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None
     listening = dict(brain_server.LISTEN_DATABASE)

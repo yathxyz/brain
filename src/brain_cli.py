@@ -423,6 +423,62 @@ def task_batch(client, args, parser):
     return client.call("POST", "/v1/tasks/batch", body=body)
 
 
+def card_pages(client, path):
+    """Every card GET PATH lists, page after page; the last page's other fields."""
+    cards, after = [], None
+    while True:
+        page = client.call("GET", path, {"after": after})
+        cards += page["cards"]
+        after = page["next_cursor"]
+        if after is None:
+            return {**page, "cards": cards, "next_cursor": None}
+
+
+def decks_from_props(client, dry_run):
+    """Each card the caller sees whose props.deck is a text and which is in no
+    deck, into the note of that title tagged deck: found, or made with the tag
+    deck and the tags all those cards carry. props.deck stays as it is."""
+    waiting = {}
+    for card in card_pages(client, "/v1/cards")["cards"]:
+        name = (card["props"] or {}).get("deck")
+        if isinstance(name, str) and name.strip() and not card["decks"]:
+            waiting.setdefault(name, []).append(card)
+    report = []
+    for name, cards in sorted(waiting.items()):
+        found = [row for row in client.call("GET", "/v1/titles", {"q": name, "kind": "note", "tag": "deck",
+                                                                  "limit": 200})["results"] if row["title"] == name]
+        if len(found) > 1:
+            raise BrainError(f"several notes tagged deck are titled {name!r} "
+                             f"({', '.join(brain_format.short_id(row['id']) for row in found)}): "
+                             "add the cards to one with brain deck add")
+        common = set.intersection(*(set(card["tags"]) for card in cards))
+        entry = {"title": name, "deck": found[0]["id"] if found else None, "created": not found,
+                 "tags": found[0]["tags"] if found else sorted(common | {"deck"}),
+                 "cards": [card["id"] for card in cards]}
+        if not dry_run:
+            if not found:
+                entry["deck"] = client.call("POST", "/v1/nodes", body={"kind": "note", "title": name,
+                                                                        "tags": entry["tags"]})["id"]
+            for start in range(0, len(cards), 500):
+                client.call("POST", f"/v1/decks/{entry['deck']}/cards",
+                            body={"cards": entry["cards"][start:start + 500]})
+        report.append(entry)
+    return {"dry_run": dry_run, "decks": report}
+
+
+def decks_from_props_text(out):
+    lines = []
+    for entry in out["decks"]:
+        cards = brain_format.count(len(entry["cards"]), "card")
+        deck = f"deck {brain_format.short_id(entry['deck'])} " if entry["deck"] else "deck "
+        made = f"{deck}{json.dumps(entry['title'], ensure_ascii=False)} (tags {' '.join(entry['tags'])})"
+        if out["dry_run"]:
+            lines.append(f"would create {made} and add {cards}" if entry["created"] else f"would add {cards} to {made}")
+        else:
+            lines.append(f"created {made} and added {cards}" if entry["created"] else f"added {cards} to {made}")
+    return "\n".join(lines) or "nothing to do: every card with a props.deck is in a deck"
+
+
 def main():
     try:
         command()
@@ -473,6 +529,18 @@ def command():
     p.add_argument("--about", action="append", metavar="REF",
                    help="a record the line is about (repeatable, at most 4): an id or scheme:value")
     p.add_argument("--client-id", help="makes a retried remember return the first one's line")
+
+    commands.add_parser("decks", help="the decks: records that contain flashcards, with how many")
+    p = commands.add_parser("deck", help="a deck's cards; deck add or deck remove changes them")
+    p.add_argument("words", nargs="+", metavar="DECK | add DECK CARD... | remove DECK CARD...",
+                   help="a deck (id or scheme:value) to list its cards, or add or remove, a deck and cards")
+    p = commands.add_parser("decks-from-props", help="once: put each card whose props.deck names a deck, and"
+                            " which is in none, into the note of that title tagged deck, made if need be")
+    p.add_argument("--dry-run", action="store_true", help="say what would be done, and do nothing")
+    p = commands.add_parser("reviews", help="card reviews, in the order brain received them, after a cursor")
+    p.add_argument("--card", metavar="REF", help="only this card's reviews")
+    p.add_argument("--after", default="0", help="a cursor from an earlier answer")
+    p.add_argument("-n", "--limit", type=int, default=100)
 
     p = commands.add_parser("show", help="a node with its identifiers and links")
     p.add_argument("ref", help="node id or scheme:value identifier")
@@ -738,6 +806,37 @@ def command():
         out = client.call("POST", "/v1/log/lines", body={k: v for k, v in body.items() if v is not None})
         if not args.json:
             print(f"Saved as #{out['props']['pos']}.")
+    elif args.command == "decks":
+        out = client.call("GET", "/v1/decks")
+        if not args.json:
+            print(brain_format.decks(out["decks"]))
+    elif args.command == "deck":
+        action, *refs = args.words
+        if action in ("add", "remove") and refs:
+            if len(refs) < 2:
+                parser.error(f"deck {action} takes a deck and at least one card")
+            deck = urllib.parse.quote(refs[0], safe="")
+            out = client.call("POST", f"/v1/decks/{deck}/cards" + ("/remove" if action == "remove" else ""),
+                              body={"cards": refs[1:]})
+            if not args.json:
+                done = out["added" if action == "add" else "removed"]
+                print(f"{'added' if action == 'add' else 'removed'} {brain_format.count(len(done), 'card')}"
+                      f" {'to' if action == 'add' else 'from'} deck {brain_format.short_id(out['deck'])}")
+        elif refs:
+            parser.error("deck takes one deck to list, or add or remove, a deck and cards")
+        else:
+            out = card_pages(client, f"/v1/decks/{urllib.parse.quote(action, safe='')}")
+            if not args.json:
+                print(brain_format.deck(out))
+    elif args.command == "decks-from-props":
+        out = decks_from_props(client, args.dry_run)
+        if not args.json:
+            print(decks_from_props_text(out))
+    elif args.command == "reviews":
+        out = client.call("GET", "/v1/reviews", {"after": args.after, "card": args.card, "limit": args.limit})
+        if not args.json:
+            print(brain_format.reviews(out["reviews"]))
+            print(f"cursor {out['cursor']}", file=sys.stderr)
     elif args.command == "item":
         ref = urllib.parse.quote(args.ref, safe="")
         out = client.call("GET", f"/v1/items/{ref}", {"limit": args.limit, "after": args.after})

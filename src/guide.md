@@ -261,6 +261,10 @@ contacting a server or reading a token.
     brain new "<title>" [-t TAG]...    a note, written in $VISUAL or $EDITOR
     brain remember "<line>" [--about REF]... [--client-id K]   a line of the memory log (at most 4 REFs)
     brain link <src> <type> <dst>      brain unlink <edge-id>
+    brain decks                        brain deck <deck>      the decks, a deck's cards
+    brain deck add|remove <deck> <card>...                   put cards in a deck, take them out
+    brain reviews [--card REF] [--after CURSOR]              card reviews, oldest first
+    brain decks-from-props [--dry-run]                       once: decks from the cards' props.deck
     brain agenda [--from DATE] [--days N] [--tag T] [--projections | --no-projections]
     brain tasks [<query>] [--state open|closed|all|S,S] [--tag T]
     brain task add "<title>" [--due D] [--scheduled D] [-p A|B|C] [-t TAG]

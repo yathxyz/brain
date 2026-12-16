@@ -1,4 +1,4 @@
-# brain API (0.17)
+# brain API (0.19)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -22,7 +22,7 @@ One writer per fact, not per file.
 | Note structure in brain (notes kept in files, their links, org ids) | the server's edwind, the one projector (§11) | reads brain |
 | Notes that hold their own text | brain (§11) | write through `/v1/nodes`, `brain new`, `brain edit` |
 | Tasks | brain | write through §5: CLI, MCP, CalDAV, Edwin, Workbench |
-| Flashcard reviews | edwind's `.reviews/<host>.jsonl`, forwarded to brain (§8, planned) | |
+| Flashcard reviews | brain, appended by a review client through `POST /v1/reviews` (§14) | read `GET /v1/reviews` |
 | Agent memory, decisions, references | brain | |
 | Coding sessions | `brain import`, hourly where a host sets `programs.brain.importSessions.user` (no host does) | |
 
@@ -296,6 +296,10 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions |
 | `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
 | `POST /v1/log/lines` | add a line to the memory log (§13) |
+| `GET /v1/decks`, `GET /v1/decks/{ref}?after=&limit=` | the decks, a deck's cards (§14) |
+| `POST /v1/decks/{ref}/cards`, `…/cards/remove` | add cards to a deck, take them out (§14) |
+| `GET /v1/cards?after=&limit=` | every card, with the decks it is in (§14) |
+| `POST /v1/reviews`, `GET /v1/reviews?after=&card=&limit=` | append card reviews, read them (§14) |
 | `POST /v1/projection` | one note file's structure, from the projector (§11) |
 | `POST /mcp` | the MCP tools (§7) |
 | `/dav/…`, `/.well-known/caldav` | CalDAV (§9) |
@@ -725,9 +729,6 @@ chatbots under the same names, with the `connectors` token.
 
 ## 8. Planned, not built yet
 
-- **Review forwarding.** edwind forwards new lines of
-  `.reviews/<host>.jsonl` to brain as review records of the card (cards
-  have stable anchors since workbench F-A35).
 - **Workbench as a task client.** Edwin reads `/v1/tasks` and `/v1/agenda`
   and writes `PATCH /v1/tasks` with `base_revision` from the revision it
   showed (through edwind, with a read-only token and a task token, §2).
@@ -1204,6 +1205,110 @@ KEY]` prints `Saved as #N.`; run again with the same key, it prints the
 first line's position and stores nothing. It files the line under the project (as `brain add memory`
 does) and names the harness when `CLAUDE_CODE_SESSION_ID` or
 `OMP_BRAIN=1` says which.
+
+
+## 14. Decks and card reviews (0.19)
+
+A card is a node of kind `flashcard`: `title`, `props.front` and
+`props.back`, and optionally `extra`, `card_kind` and `status`. A **deck**
+is any live record with a live `contains` edge to a live flashcard, of any
+kind (a note, usually); there is no deck kind. A card may be in several
+decks, or in none. `props.deck`, the deck's name as text, is from before
+0.19: brain reads it only in `brain decks-from-props` (below).
+
+Every read is as the caller sees: a hidden or deleted card is neither
+listed nor counted, and a hidden or deleted deck is not listed, nor named
+in a card's decks. `GET /v1/decks/{ref}` of one answers 404.
+
+- `GET /v1/decks` answers `{"decks": [{id, kind, title, tags, cards}]}`,
+  `cards` the number of its cards, by title. It lists every deck at once.
+- `GET /v1/decks/{ref}` answers `{"deck": {id, kind, title, tags}, "cards":
+  […], "next_cursor"}`; a record that contains no card answers with none.
+- `GET /v1/cards` answers `{"cards": […], "next_cursor"}`: every card,
+  what a review client loads.
+
+A card there is `{id, title, props, tags, decks}`, `decks` the ids of the
+decks it is in (`[]` for none). Cards come in id order, at most `limit`
+(1–200, default 200) a page; pass `next_cursor` back as `after` for the
+next page, until it is `null`.
+
+**Membership.** `POST /v1/decks/{ref}/cards` with `{"cards": [REF, …]}`
+(at most 500) adds a `contains` edge from the deck to each card, as
+`POST /v1/edges` would, with the writer's trust; it answers `{"deck",
+"added": [{card, edge}]}`. `POST /v1/decks/{ref}/cards/remove` with the
+same body retracts the deck's live `contains` edges to each card, as
+`POST /v1/edges/{id}/retract` would, and answers `{"deck", "removed":
+[{card, edge}]}`. Either is all or none, and has the rules of edges: both
+ends live and seen (404 otherwise), and an agent does not retract an
+edge the owner made (403). A card named twice counts once. Refused (400):
+a destination that is not a flashcard, and a card as its own deck. Adding
+a card the deck holds already, by any `contains` edge, answers 409;
+removing one it does not hold, 404. `brain link DECK contains CARD` makes
+a membership too, without these checks.
+
+**Reviews** are an append-only log, apart from the nodes: a review client
+writes many and none ever changes. `POST /v1/reviews` takes `{"reviews":
+[…]}`, 1 to 500 reviews, all or none (a refusal names `review N`):
+
+| Field | Value |
+|---|---|
+| `id` | the client's UUID for the review (required) |
+| `card` | a reference (§3) to a live flashcard the caller sees (required) |
+| `grade` | an integer from −2 to 4 (required): 1 to 4 again, hard, good, easy; 0 undoes the card's previous review; −1 suspends the card, −2 buries it. brain stores it as given and schedules nothing |
+| `reviewed_at` | when the client made it: `YYYY-MM-DDTHH:MM:SS`, optional fraction, `Z` or `±HH:MM` (required) |
+| `duration_ms` | how long it took, a whole number of milliseconds |
+| `mode` | how it was made, at most 64 characters on one line |
+
+No other field is taken (400). A card that is hidden, deleted or unknown
+is refused alike (404), one of another kind with 400. brain records who
+wrote it (`created_by`) and when it came (`received_at`). The answer is
+`{"reviews": […]}` in the order sent, each review as read below.
+
+A review whose `id` is stored already, sent again with the same fields by
+the same writer (a resend after a lost answer), is answered as stored with
+`"existing": true` and stores nothing; any other use of the id answers
+409.
+
+`GET /v1/reviews?after=CURSOR` answers `{"reviews": […], "cursor"}`: the
+reviews of the cards the caller sees, in the order brain received them
+(not by `reviewed_at`), each `{cursor, id, card, grade, reviewed_at,
+duration_ms, mode, created_by, created_by_title, received_at}`; at most
+`limit` (default 100, at most 200). `after=0`, the default, starts from the
+first; ask again with `cursor` for what came since. `card=REF` keeps one
+card's reviews. Cursors are safe as the change feed's are (§6): reviews
+are written under the writers' lock, so none becomes visible behind a
+cursor already given. Gaps are reviews of cards hidden from the caller,
+or rolled-back writes. A card hidden later takes its reviews with it.
+
+Who may write. Writing a review asks what adding an edge asks (§4): a
+token for the general routes (a read-only, task, note or projector token
+is refused, 403) that sees the card, whatever its trust. A review, like a
+link, says something about the card and changes nothing on it. Nothing
+changes or removes a review but a purge (`schema.md`), which removes it
+with its card.
+
+The command line:
+
+    brain decks                          the decks, with their card counts
+    brain deck DECK                      its cards (all pages)
+    brain deck add DECK CARD...          brain deck remove DECK CARD...
+    brain reviews [--card REF] [--after CURSOR] [-n N]   reviews, oldest first; the next cursor on stderr
+    brain decks-from-props [--dry-run]   once, for cards from before 0.19
+
+`brain decks-from-props` takes every card the caller sees whose
+`props.deck` is a text that is not blank and that is in no deck, and puts
+it in the deck of that name: the live note titled exactly so and tagged
+`deck`, or, where there is none, a new note of that title tagged `deck`
+and the tags all those cards carry (so the deck hides what all its cards
+hide). It prints what it did, or with `--dry-run` would do; run again, it
+does nothing. `props.deck` stays. Cards hidden from the caller are left
+for a token that sees them. Two notes tagged `deck` with one title stop it
+(add the cards to one with `brain deck add`).
+
+There are no MCP tools for decks or reviews: a chatbot adds a card with
+`brain_add` and puts it in a deck with `brain_link` (`contains`). A
+read-only token reads decks, cards and reviews; a task or note token
+does not (403).
 
 ## Known limits
 
