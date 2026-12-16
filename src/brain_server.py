@@ -1310,11 +1310,39 @@ def list_cards(cur, caller, query, body):
     return card_page(cur, query)
 
 
+LIVE_CARD = "n.kind = 'flashcard' AND n.deleted_at IS NULL"
+LIVE_DECK = ("n.deleted_at IS NULL AND EXISTS (SELECT FROM edge e JOIN node c ON c.id = e.dst"
+             " WHERE e.src = n.id AND e.type = 'contains' AND e.retracted_at IS NULL"
+             " AND c.kind = 'flashcard' AND c.deleted_at IS NULL)")
+
+
+def find_among(cur, ref, what, condition):
+    """The node REF (parsed) names among the visible nodes that meet
+    CONDITION (on n), as find_task_token_ref finds a task: one that does not
+    meet it is refused as one that does not exist (404), so the answer tells
+    no more of the records the caller sees than a listing would."""
+    if ":" in ref:
+        scheme, _, rest = ref.partition(":")
+        sql, params = "FROM identifier i JOIN node n ON n.id = i.node_id WHERE i.scheme = %s AND i.value = %s", \
+            (scheme, rest)
+    elif len(ref) == 8:
+        sql, params = "FROM node n WHERE right(n.id::text, 8) = %s", (ref,)
+    else:
+        sql, params = "FROM node n WHERE n.id = %s", (ref,)
+    cur.execute(f"SELECT n.id {sql} AND {condition} LIMIT 2", params)
+    rows = cur.fetchall()
+    if not rows:
+        raise Fail(404, f"no {what} {ref} within your clearance")
+    if len(rows) > 1:
+        raise Fail(409, f"{what} {ref} is ambiguous; give the whole id")
+    return str(rows[0]["id"])
+
+
 def live_deck(cur, ref):
-    deck = fetch_node(cur, find_node(cur, ref, "deck"), "n.id, n.kind, n.title, n.tags, n.deleted_at")
-    if deck.pop("deleted_at"):
-        raise Fail(404, f"no deck {ref} within your clearance")
-    return deck
+    """A deck, by the rule of GET /v1/decks: a live record that contains a
+    live flashcard the caller sees."""
+    return fetch_node(cur, find_among(cur, parse_node_ref(ref, "deck"), "deck", LIVE_DECK),
+                      "n.id, n.kind, n.title, n.tags")
 
 
 def deck_cards(cur, caller, query, body, ref):
@@ -1407,13 +1435,7 @@ def add_review(cur, caller, review):
     if mode is not None and not (mode and mode.isprintable()):
         raise Fail(400, "mode is a short name on one line")
     card_ref = parse_node_ref(review.get("card"), "card", batch=True)
-    card = resolve_node_ref(cur, card_ref, "card")
-    cur.execute("SELECT kind FROM node WHERE id = %s AND deleted_at IS NULL", (card,))
-    row = cur.fetchone()
-    if row is None:
-        raise Fail(404, f"no card {card_ref} within your clearance")
-    if row["kind"] != "flashcard":
-        raise Fail(400, f"{card_ref} is not a flashcard")
+    card = find_among(cur, card_ref, "card", LIVE_CARD)
     # The id is the writer's own (unique on created_by, id): another writer's
     # use of it neither conflicts nor shows.
     cur.execute("INSERT INTO review (id, card_id, grade, reviewed_at, duration_ms, mode)"
@@ -1463,7 +1485,7 @@ def list_reviews(cur, caller, query, body):
     clauses, params = ["r.seq > %s"], [after]
     if "card" in query:
         clauses.append("r.card_id = %s")
-        params.append(fetch_node(cur, find_node(cur, query["card"][0], "card"), "n.id")["id"])
+        params.append(find_among(cur, parse_node_ref(query["card"][0], "card"), "card", LIVE_CARD))
     cur.execute(REVIEW_SELECT + f" WHERE {' AND '.join(clauses)} ORDER BY r.seq LIMIT %s",
                 (*params, limit_param(query, 100)))
     reviews = [review_row(row) for row in cur.fetchall()]
