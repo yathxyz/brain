@@ -79,7 +79,7 @@ CREATE TABLE node (
     title       text,
     body        text,
     props       jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(props) = 'object'),
-    -- Who may see it: a path such as infra.libra under one of five roots.
+    -- Who may see it: a path such as infra.backup under one of five roots.
     -- Clearances are path prefixes.
     scope       ltree NOT NULL
                 CHECK (subpath(scope, 0, 1)::text IN ('pub', 'ref', 'work', 'infra', 'self')),

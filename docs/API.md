@@ -18,8 +18,8 @@ One writer per fact, not per file.
 
 | Fact | Its one writer | Everyone else |
 |---|---|---|
-| Text of a note kept in a file | the files in `~/work/notes` on ex44; any editor writes them | reads the files |
-| Note structure in brain (notes kept in files, their links, org ids) | ex44's edwind, the one projector (§11) | reads brain |
+| Text of a note kept in a file | the files in `~/work/notes` on the server; any editor writes them | reads the files |
+| Note structure in brain (notes kept in files, their links, org ids) | the server's edwind, the one projector (§11) | reads brain |
 | Notes that hold their own text | brain (§11) | write through `/v1/nodes`, `brain new`, `brain edit` |
 | Tasks | brain | write through §5: CLI, MCP, CalDAV, Edwin, Workbench |
 | Flashcard reviews | edwind's `.reviews/<host>.jsonl`, forwarded to brain (§8, planned) | |
@@ -239,7 +239,7 @@ Identifier schemes in use:
 | `org-id` | an Org `:ID:` | the task importer; the projector (§11), the only writer that gives a note one |
 | `ical-uid`, `ical-href` | a CalDAV client's UID and resource name | CalDAV, the task importer |
 | `org-entry` | an Org heading without an ID, by file and outline path | the task importer |
-| `control-task` | a libra control-panel work item | the task importer |
+| `control-task` | a control-panel work item | the task importer |
 | `client` | a client's id for a create, so a retry is not a second create | any client (`client_id`) |
 | `claude-session`, `codex-session`, `omp-session`, `…-message` | coding sessions | `brain import` |
 
@@ -720,7 +720,7 @@ props/tags. Each chunk checks current-record and revision clearance.
 given to `brain_edit`, `brain_task` or a batch `set` replaces the whole of it.
 They refuse a body for a record whose body is longer than that; change it
 with the `brain` command. A batch checks this at each operation's turn.
-libra's gateway (computer's `modules/yath-remote-mcp.nix`) offers them to
+The public gateway (computer's `modules/yath-remote-mcp.nix`) offers them to
 chatbots under the same names, with the `connectors` token.
 
 ## 8. Planned, not built yet
@@ -825,8 +825,8 @@ Apple Reminders, Thunderbird) at `/dav/`, and their dates to calendar apps.
   collection's `getctag` changes), `MKCALENDAR`, `MOVE`, writing an event,
   and a `time-range` in a `calendar-query` (every member is returned).
 
-The service listens on ex44's WireGuard address. The phone reaches it
-through libra's Caddy.
+The service listens on the server's private network address. The phone
+reaches it through a reverse proxy on the public gateway host.
 
 ## 10. Changes from the 2026-10-15 proposal
 
@@ -834,7 +834,7 @@ The proposal is not part of this repository. Where this contract differs from it
 
 1. **Notes are projected by edwind, not mirrored by brain.** The proposal
    had brain read `~/work/roam` itself. edwind already parses those files;
-   one parser, on ex44, sends the structure (§11).
+   one parser, on the server, sends the structure (§11).
 2. **No `inbox.org` drained by brain.** Capture goes straight to brain
    (`brain task add`, MCP, CalDAV), with `client_id` for retries. The old
    inbox files were archived at the cutover, not imported.
@@ -919,7 +919,7 @@ whose body is longer than `brain_show` shows (§7); `brain edit` changes it.
 
 ### Projection
 
-ex44's edwind parses the files and sends one record per file whenever the
+The server's edwind parses the files and sends one record per file whenever the
 saved file changes; brain makes the record true.
 
 `POST /v1/projection`, with a projector token (§2):
@@ -950,7 +950,7 @@ saved file changes; brain makes the record true.
   they came in. The files hold the text and its history.
 - The record's `tags` go on every note of the file, beside each note's own
   (its Org tags, with what a tag cannot hold turned into `_`). edwind
-  sends its configured ones: `prv` on ex44, the hiding tag there, so only
+  sends its configured ones: `prv` on the server, the hiding tag there, so only
   the tokens cleared for it see the notes, and the agents and the chatbots
   do not. A note's tags are node tags, not a prop.
 - `links` are the names the note's text links to: `id:<org id>` (with or

@@ -1,6 +1,6 @@
 # brain: one graph for notes, references and agent memory
 
-Status: v1 running on ex44; tasks, the change feed and CalDAV added in
+Status: v1 running on the deployment's server; tasks, the change feed and CalDAV added in
 0.3, note projection in 0.4, the title finder and read-only tokens in 0.5,
 task tokens in 0.6, alarms on CalDAV tasks in 0.7, tasks anyone cleared works
 on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
@@ -10,8 +10,8 @@ which the service (`../nix/server.nix`, deployed by computer's
 `modules/brain.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
 the agent-facing manual. `../tests` runs against a throwaway PostgreSQL;
-computer's `tests/ex44-postgresql-cluster.nix` runs the service on ex44's
-exact server build next to Lemonguard's database.
+computer's PostgreSQL cluster test runs the service on the server's exact
+build next to Lemonguard's database.
 
 ## Goal
 
@@ -163,7 +163,7 @@ Everything that reads `nodes` today has to be ported or retired when brain
 replaces it:
 
 - `pkgs/nodes-mcp` (done: removed 2026-11-14, nothing ran it; brain serves its own MCP tools)
-- `pkgs/nodes-bib-export` (done: `brain export bib`, the brain-bib-export timer on nova)
+- `pkgs/nodes-bib-export` (done: `brain export bib`, the brain-bib-export timer on the desktop)
 - `pkgs/nodes-anki-publish` (done: `pkgs/brain-anki-publish`, reading brain)
 - `modules/zotero-connector/server.py` (done: `brain zotero-connector`)
 - `scripts/migrate-zotero.py` (done: removed with the nodes database, 2026-11-14)
@@ -171,10 +171,10 @@ replaces it:
 - `pkgs/nodes-org-roam-sync` (done: removed with the roam notes, 2026-11-14)
 - a reference in `portable/dot_config/emacs/init.el`
 
-## Placement: a separate database in ex44's cluster
+## Placement: a separate database in the server's cluster
 
 brain is its own database next to `lemonguard` in the one PostgreSQL 18
-cluster on ex44. The two databases share no tables, schemas or data, and
+cluster on the server. The two databases share no tables, schemas or data, and
 pg_hba and CONNECT admit each role to its own database only. What they share is
 cluster-wide, and each item below needs handling.
 
@@ -186,25 +186,25 @@ cluster-wide, and each item below needs handling.
    switch restarts the cluster and the bot loses its connections. brain's
    two pg_hba lines are therefore all it will ever need: `local brain all
    peer` (CONNECT, revoked from PUBLIC, decides who gets in, so a new role is
-   a GRANT) and one for libra's hourly dump.
-3. **Synchronous commit is cluster-wide.** brain's commits wait for libra's
+   a GRANT) and one for the backup host's hourly dump.
+3. **Synchronous commit is cluster-wide.** brain's commits wait for the backup host's
    WAL receiver like Lemonguard's do, and the sync watchdog's fallback
    applies to both. That gives brain near-zero data loss for free. Bulk
    importers should run with `synchronous_commit=local`, as the fleet jobs
    already do.
-4. **Backups cover brain, but restores are cluster-wide.** libra's
+4. **Backups cover brain, but restores are cluster-wide.** The backup host's
    `pg_receivewal` and `pg_basebackup` copy every database, so brain is
    backed up with no extra work. A point-in-time restore, though, rewinds
-   both databases together, so libra and ex44 also dump brain hourly
+   both databases together, so the backup host and the server also dump brain hourly
    (`modules/brain-backup.nix`, each in its own `/var/lib/brain-backup`:
-   every dump for two days, a dump a day for 30). ex44's
+   every dump for two days, a dump a day for 30). The server's
    (`my.brainBackup.local`) dumps as postgres over the local socket and
    shares a machine with the database. To restore, create the role `brain`
    and an empty database `brain` it owns, then run `pg_restore -d brain
    FILE` as a superuser; the dump brings its three extensions, so the
    server needs pgvector. A whole restore creates the write triggers after
    the rows; only a data-only one needs `--disable-triggers`.
-5. **Shared readers.** libra's backup role has `pg_read_all_data` on the
+5. **Shared readers.** The backup host's backup role has `pg_read_all_data` on the
    whole cluster, and BYPASSRLS so that pg_dump sees past brain's row-level
    security. That is no new exposure, since it already receives every byte
    as WAL. The `postgres` superuser sees both.
@@ -212,16 +212,16 @@ cluster-wide, and each item below needs handling.
    `REVOKE CONNECT ON DATABASE ... FROM PUBLIC` on both databases, as
    defence in depth behind pg_hba. Roles are cluster-global, so role names
    must not collide.
-7. **No new network exposure.** The brain service runs on ex44 and connects
-   over the Unix socket with peer auth. Clients reach the service on ex44's
-   private network address, never PostgreSQL.
+7. **No new network exposure.** The brain service runs on the server and connects
+   over the Unix socket with peer auth. Clients reach the service on the
+   server's private network address, never PostgreSQL.
 
 ## The v1 service
 
 - **Callers are tokens.** Each static bearer token in `secrets/brain.yaml`
   is configured in `modules/brain.nix` with an actor (the node its writes
   are attributed to), a clearance (the hiding tags it sees past, of those
-  `modules/brain.nix` declares) and a trust ceiling. nova has two: the
+  `modules/brain.nix` declares) and a trust ceiling. The desktop has two: the
   owner's (`brain --owner`) and one shared by every agent there, with
   agent trust. Both are readable by the same Unix user, so that split
   guards against mistakes, not against a hostile agent.
@@ -249,7 +249,7 @@ cluster-wide, and each item below needs handling.
 
 ## MCP for chatbots
 
-Chatbots without a shell reach brain through libra's gateway
+Chatbots without a shell reach brain through the public gateway
 (`docs/yath-remote-mcp.md`), which signs them in with Kanidm and forwards to
 `POST /mcp` on the service with the `connectors` token. How it is presented:
 
@@ -296,7 +296,7 @@ Chatbots without a shell reach brain through libra's gateway
   of a note, can only be removed by a real DELETE as the owner role. The
   procedure has to cover `revision`, `embedding`, `identifier`, edges and
   any summaries built from the purged node, and the WAL and base backups on
-  libra still hold it until they age out. Done once by hand (2026-10-15, 371
+  the backup host still hold it until they age out. Done once by hand (2026-10-15, 371
   imported messages with credentials): as `postgres`, in one transaction,
   deleting `embedding`, `revision`, `identifier`, `edge`, then `node` rows,
   after checking every match was a message with no outgoing edges; then the

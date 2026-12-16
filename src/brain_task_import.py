@@ -6,7 +6,7 @@ task's own; a hiding tag keeps them from the tokens not cleared for it):
   an Org file, or a directory of them      TODO headings (brain_org)
   a directory of .ics files, or one file   VTODOs, e.g. a copy of Radicale's
                                            collection (brain_ical)
-  a tasks.json                             libra's control-panel work items
+  a tasks.json                             a control panel's work items
 
 Each task is keyed by an identifier (org-id, ical-uid, org-entry,
 control-task), so a second run adds only what the first did not. A VTODO

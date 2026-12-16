@@ -32,7 +32,7 @@ offline and needs no token.
 | `nix/tests.nix`, `tests/` | tests against a throwaway PostgreSQL |
 | `flake.nix` | all of the above, for use outside computer |
 
-computer deploys brain on ex44 with `modules/brain.nix` and sets up the
+computer deploys brain on its server with `modules/brain.nix` and sets up the
 command line on its hosts with `modules/brain-client.nix`; both import this
 folder's modules and add only computer's wiring.
 

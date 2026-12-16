@@ -2534,7 +2534,7 @@ def changes_after(cur, cursor, kinds, limit):
 
 # --- MCP ------------------------------------------------------------------
 # The same handlers as the HTTP API, as MCP tools (Streamable HTTP, JSON
-# responses only): for chatbots through libra's gateway (modules/yath-remote-mcp.nix)
+# responses only): for chatbots through the public gateway (modules/yath-remote-mcp.nix)
 # and for agents on WireGuard. What a caller is offered follows its token.
 
 MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]

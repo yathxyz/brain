@@ -1,4 +1,4 @@
--- Notes are projected from their files by ex44's edwind (docs/API.md §11).
+-- Notes are projected from their files by the server's edwind (docs/API.md §11).
 -- The files hold their history, so brain keeps no old versions of a note.
 UPDATE kind SET versioned = false WHERE name = 'note';
 

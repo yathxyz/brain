@@ -2,7 +2,7 @@
 `session` nodes containing `message` nodes.
 
 What is kept: the owner's messages, the agent's replies, and one line per tool
-call ("Bash: build ex44"). What is not: tool output, thinking, sub-agent
+call ("Bash: build the server"). What is not: tool output, thinking, sub-agent
 sidechains, compaction summaries, and what the harness injects into the
 conversation (hook output such as brain's own snapshot, system reminders,
 environment context). Secrets are redacted before anything is sent.
@@ -260,7 +260,7 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
                     out = client.call("POST", "/v1/sessions", body=request)
                     totals["added"] += out["added"]
                     totals["present"] += out["present"]
-                    # Its writes reach libra through the replication Lemonguard
+                    # Its writes reach the backup host through the replication Lemonguard
                     # waits on: keep a backfill from crowding it.
                     time.sleep(len(json.dumps(request)) / rate)
             except error_type as error:
