@@ -45,7 +45,7 @@ learns, the next can find.
 - External identifiers make records findable and stop duplicates:
   `--id url:https://...`, `--id doi:10...`, `--id commit:<sha>`.
   `brain show doi:10...` resolves them.
-- Tags file a record: any words you like, `-t infra -t ex44` when adding,
+- Tags file a record: any words you like, `-t infra -t server` when adding,
   and `brain search tag:infra` finds them again. A record is read by every
   client of brain, the owner's chatbots among them, unless it carries a
   hiding tag; `brain whoami` lists those you may use, often none. Only the
@@ -64,7 +64,7 @@ cleared for that tag it is refused, and the text is kept in the file
 named. `brain edit` refuses if the record changed meanwhile, keeping the
 text too. A link written `[label](task:20261201-151207)`, `[label](brain:<id>)` or
 `[label](doi:...)` in a note's text links the note to that record.
-A few notes are kept in files instead, in Edwin's notes folder on ex44, and
+A few notes are kept in files instead, in Edwin's notes folder on the server, and
 brain holds only their titles, tags and links: `brain cat` and `brain edit`
 name the file, which is where to change them.
 
@@ -259,6 +259,7 @@ contacting a server or reading a token.
                [--expect-revision N]
     brain edit <id>                    its body, in $VISUAL or $EDITOR
     brain new "<title>" [-t TAG]...    a note, written in $VISUAL or $EDITOR
+    brain remember "<line>" [--about REF]... [--client-id K]   a line of the memory log (at most 4 REFs)
     brain link <src> <type> <dst>      brain unlink <edge-id>
     brain agenda [--from DATE] [--days N] [--tag T] [--projections | --no-projections]
     brain tasks [<query>] [--state open|closed|all|S,S] [--tag T]

@@ -151,7 +151,10 @@ in {
         The tags that hide a record, each with who sees one, in words (told
         to the callers that do). A record carrying such a tag is seen and
         written only by tokens whose clearance lists every such tag on it.
-        Tags are otherwise free: brain's code names none.
+        Tags are otherwise free. brain's code names one: log, which it puts
+        on every line of the memory log. Declare it, and clear the tokens
+        that may read and write the log for it; without it, the log is
+        closed to every token.
       '';
     };
     tokens = lib.mkOption {

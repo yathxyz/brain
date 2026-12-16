@@ -10,10 +10,11 @@ from conftest import HIDING
 
 def test_whoami_and_the_tags_that_hide(api):
     assert api.ok("GET", "/v1/whoami")["trust"] == "owner"
-    assert list(api.ok("GET", "/v1/whoami")["hiding"]) == ["own", "prv", "roam"]
+    assert list(api.ok("GET", "/v1/whoami")["hiding"]) == ["log", "own", "prv", "roam"]
     agent = api.ok("GET", "/v1/whoami", token="agents")
     # A caller is told of the hiding tags it may use, and of no other.
-    assert agent["trust"] == "agent" and agent["hiding"] == {"prv": "the owner and the agents"}
+    assert agent["trust"] == "agent"
+    assert agent["hiding"] == {"log": "the owner and the agents", "prv": "the owner and the agents"}
     assert api.ok("GET", "/v1/whoami", token="chatbots")["hiding"] == {}
     assert api.ok("GET", "/v1/kinds", token="agents")["hiding"] == agent["hiding"]
     # Tags are no records: there is no kind for one, and no relation to one.

@@ -18,8 +18,8 @@ One writer per fact, not per file.
 
 | Fact | Its one writer | Everyone else |
 |---|---|---|
-| Text of a note kept in a file | the files in `~/work/notes` on ex44; any editor writes them | reads the files |
-| Note structure in brain (notes kept in files, their links, org ids) | ex44's edwind, the one projector (§11) | reads brain |
+| Text of a note kept in a file | the files in `~/work/notes` on the server; any editor writes them | reads the files |
+| Note structure in brain (notes kept in files, their links, org ids) | the server's edwind, the one projector (§11) | reads brain |
 | Notes that hold their own text | brain (§11) | write through `/v1/nodes`, `brain new`, `brain edit` |
 | Tasks | brain | write through §5: CLI, MCP, CalDAV, Edwin, Workbench |
 | Flashcard reviews | edwind's `.reviews/<host>.jsonl`, forwarded to brain (§8, planned) | |
@@ -41,7 +41,7 @@ Static tokens are declared in Nix (`services.brain.tokens.<label>`), each with:
 - `trust`: the most its writes are believed (`external < agent < owner`).
 
 Who reads a record (0.9). Every record carries tags (§3), free words that
-brain's code knows none of. A record is open to every token, read and
+brain's code knows none of but `log`, the memory log's (§13). A record is open to every token, read and
 write, unless one of its tags is a hiding tag. Those are declared in Nix
 beside the tokens (`services.brain.hiding.<tag>`, each with a line saying
 who sees one), and a token sees and writes a record only when its
@@ -235,10 +235,11 @@ Identifier schemes in use:
 | Scheme | Meaning | Written by |
 |---|---|---|
 | `task` | the task's UTC creation-time ID, or a legacy numeric alias for lookup | brain only; refused from writers |
+| `line` | a line's position in the memory log (§13) | brain only; refused from writers |
 | `org-id` | an Org `:ID:` | the task importer; the projector (§11), the only writer that gives a note one |
 | `ical-uid`, `ical-href` | a CalDAV client's UID and resource name | CalDAV, the task importer |
 | `org-entry` | an Org heading without an ID, by file and outline path | the task importer |
-| `control-task` | a libra control-panel work item | the task importer |
+| `control-task` | a control-panel work item | the task importer |
 | `client` | a client's id for a create, so a retry is not a second create | any client (`client_id`) |
 | `claude-session`, `codex-session`, `omp-session`, `…-message` | coding sessions | `brain import` |
 
@@ -294,6 +295,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `POST /v1/tasks/batch` | add, change and complete tasks in order, all or none (§5) |
 | `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions |
 | `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
+| `POST /v1/log/lines` | add a line to the memory log (§13) |
 | `POST /v1/projection` | one note file's structure, from the projector (§11) |
 | `POST /mcp` | the MCP tools (§7) |
 | `/dav/…`, `/.well-known/caldav` | CalDAV (§9) |
@@ -332,7 +334,8 @@ not fall back to creation, update, task due or scheduled time.
 limit, in one transaction. It answers `{matched, changed, unchanged,
 refused, dry_run}`: `unchanged` already read so; `refused` are not the
 caller's to change and are left alone (a record trusted above the caller
-that is not a task; a projected note, whose tags are its file's, §11).
+that is not a task; a projected note, whose tags are its file's, §11; a
+line of the memory log, §13).
 With `dry_run` nothing is written and the counts say what would be.
 Removing a hiding tag takes owner trust (403).
 
@@ -717,7 +720,7 @@ props/tags. Each chunk checks current-record and revision clearance.
 given to `brain_edit`, `brain_task` or a batch `set` replaces the whole of it.
 They refuse a body for a record whose body is longer than that; change it
 with the `brain` command. A batch checks this at each operation's turn.
-libra's gateway (computer's `modules/yath-remote-mcp.nix`) offers them to
+The public gateway (computer's `modules/yath-remote-mcp.nix`) offers them to
 chatbots under the same names, with the `connectors` token.
 
 ## 8. Planned, not built yet
@@ -822,8 +825,8 @@ Apple Reminders, Thunderbird) at `/dav/`, and their dates to calendar apps.
   collection's `getctag` changes), `MKCALENDAR`, `MOVE`, writing an event,
   and a `time-range` in a `calendar-query` (every member is returned).
 
-The service listens on ex44's WireGuard address. The phone reaches it
-through libra's Caddy.
+The service listens on the server's private network address. The phone
+reaches it through a reverse proxy on the public gateway host.
 
 ## 10. Changes from the 2026-10-15 proposal
 
@@ -831,7 +834,7 @@ The proposal is not part of this repository. Where this contract differs from it
 
 1. **Notes are projected by edwind, not mirrored by brain.** The proposal
    had brain read `~/work/roam` itself. edwind already parses those files;
-   one parser, on ex44, sends the structure (§11).
+   one parser, on the server, sends the structure (§11).
 2. **No `inbox.org` drained by brain.** Capture goes straight to brain
    (`brain task add`, MCP, CalDAV), with `client_id` for retries. The old
    inbox files were archived at the cutover, not imported.
@@ -916,7 +919,7 @@ whose body is longer than `brain_show` shows (§7); `brain edit` changes it.
 
 ### Projection
 
-ex44's edwind parses the files and sends one record per file whenever the
+The server's edwind parses the files and sends one record per file whenever the
 saved file changes; brain makes the record true.
 
 `POST /v1/projection`, with a projector token (§2):
@@ -947,7 +950,7 @@ saved file changes; brain makes the record true.
   they came in. The files hold the text and its history.
 - The record's `tags` go on every note of the file, beside each note's own
   (its Org tags, with what a tag cannot hold turned into `_`). edwind
-  sends its configured ones: `prv` on ex44, the hiding tag there, so only
+  sends its configured ones: `prv` on the server, the hiding tag there, so only
   the tokens cleared for it see the notes, and the agents and the chatbots
   do not. A note's tags are node tags, not a prop.
 - `links` are the names the note's text links to: `id:<org id>` (with or
@@ -1139,6 +1142,68 @@ to read. The CLI uses `BRAIN_NOTE_TAGS` when no
 tags are given; use `--public` to deliberately omit them. These routes
 do not expand the rights of task, note or projector tokens. A read-only
 token can read the HTTP views, not write or use MCP.
+
+## 13. The memory log
+
+The memory log holds one line per memory, written by the owner's agents
+and the owner, append-only and numbered
+0, 1, 2 … without gaps. This is its first part: lines and their links. The
+summaries above them, and their place in `brain wake`, are not built yet.
+
+A line is a node of kind `line`: `title` is its text, `props.pos` its
+position, `props.project` and `props.harness` (`claude` or `omp`) where the
+writer gave them, `occurred_at` when it was saved, and `created_in` the
+session (`X-Brain-Session`). Its identifier `line:N` names position N, so
+`GET /v1/nodes/line:N` opens it. It has agent trust, or less with a token
+trusted less.
+
+`POST /v1/log/lines` takes `{"text": "…", "about": ["task:20261216-101500", …],
+"client_id": "…", "project": "…", "harness": "claude"}`; only `text` is
+needed, and no other field is taken (400). It answers the line as
+`GET /v1/nodes/{ref}` shows it.
+
+- `text` is one line: at most 280 bytes, not blank, with no line break or
+  control character, and nothing that looks like a secret (400).
+- `about` is a list naming at most 4 records, each as any reference (§3). Each gets an
+  `about` edge from the line (read back as `subject of` from the record);
+  a record named twice is linked once. A malformed reference is refused
+  (400); an unknown, hidden or deleted record is refused alike (404), and no
+  line is written.
+- `client_id`: a retry with the key of a line already stored, from the
+  same writer with the same text and records as first sent, returns that
+  line with `"existing": true`, at the same position; any other request
+  with the key answers 409. The log's keys are its own, apart from the
+  `client` identifiers of other records (§3), so a token outside the log
+  cannot tell a key is taken by a line.
+- The position is the one after the last line. The request holds the
+  writers' lock (§6), so concurrent lines take consecutive positions, and
+  a refused or rolled-back line takes none.
+
+Every line carries the tag `log`, and only it: a request that gives tags
+is refused (400). The deployment declares `log` a hiding tag (in
+`services.brain.hiding`, cleared for the owner and the agents), so a line is
+seen, by every read, search, the change feed and as either end of a link,
+only by the tokens cleared for `log`. A token not cleared for it, or every
+token where `log` is not declared, gets 404 on this route, as for a
+hidden record. A read-only, task, note or projector token is refused
+(403), as on any write route it is not for (§2). Where `log` is not
+declared, the database hides it all the same, from every token, since a
+token is cleared only for declared tags: taking `log` out of `hiding`
+closes the log rather than opening it.
+
+A line never changes, whoever asks: `PATCH /v1/nodes` on one answers 403
+(its text, props, tags, trust, kind, and deleting it), no node becomes a
+line, `POST /v1/nodes` does not make one (400), `POST /v1/tag` counts it
+as refused, and edges from it are neither added nor retracted (403).
+Records may link to a line. The database refuses a change to a line's
+content too (an immutable kind). A leaked secret is purged by hand
+(`schema.md`).
+
+The command line: `brain remember "<line>" [--about REF]... [--client-id
+KEY]` prints `Saved as #N.`; run again with the same key, it prints the
+first line's position and stores nothing. It files the line under the project (as `brain add memory`
+does) and names the harness when `CLAUDE_CODE_SESSION_ID` or
+`OMP_BRAIN=1` says which.
 
 ## Known limits
 

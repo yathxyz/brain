@@ -273,6 +273,7 @@ def test_login_whoami_and_static_precedence(flow, service_config):
     assert run(as_agent, "whoami") == (
         "agents@test (token agents): trust agent\n"
         "tags that hide a record (what carries none is open to every client of brain):\n"
+        "  log      from all but the owner and the agents\n"
         "  prv      from all but the owner and the agents\n")
     assert json.loads(run(as_agent, "--json", "whoami"))["token"] == "agents"
     assert json.loads(run(as_agent, "--owner", "--json", "whoami"))["token"] == "owner"
