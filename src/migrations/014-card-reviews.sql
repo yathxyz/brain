@@ -1,11 +1,10 @@
 -- Decks and card reviews (docs/API.md §14). A deck is any record with a live
 -- contains edge to a flashcard: no new kind or table for it, only the
--- descriptions below. A review is a row of its own table, not a node: a
+-- description below. (A card's props.deck stays: it names the card's Anki
+-- deck for the Anki publisher.) A review is a row of its own table, not a node: a
 -- review client writes many, none ever changes, and none needs versions,
 -- tags or links.
 
-UPDATE kind SET description = 'A spaced-repetition card; props hold front and back; decks contain it'
-    WHERE name = 'flashcard';
 UPDATE edge_type SET description = 'Hierarchy: a session its messages, a note its sections, a deck its cards'
     WHERE name = 'contains';
 

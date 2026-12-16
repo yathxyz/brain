@@ -289,7 +289,8 @@ def test_the_command_line(api, brain):  # noqa: F811
     assert brain("deck", "remove", deck["id"], two["id"]).stdout == f"removed 1 card from deck {deck['id'][-8:]}\n"
     failed = brain("deck", "add", deck["id"], one["id"], check=False)
     assert failed.returncode == 1 and "in this deck already (HTTP 409)" in failed.stderr
-    assert brain("deck", "add", deck["id"], check=False).returncode == 2
+    for words in (("add", deck["id"]), ("remove",), (deck["id"], one["id"])):
+        assert brain("deck", *words, check=False).returncode == 2, words
 
     sent = review(one, 4, mode="cram", duration_ms=900)
     api.ok("POST", "/v1/reviews", token="agents", body={"reviews": [sent]})
@@ -370,8 +371,8 @@ def test_migration_014_applies_on_a_database_at_013(cluster, service_config, tmp
         cur.execute("SELECT name FROM schema_migrations ORDER BY name DESC LIMIT 2")
         assert [r["name"] for r in cur.fetchall()] == ["014-card-reviews.sql", "013-memory-log.sql"]
         brain_server.set_context(cur, config, owner.actor, owner.clearance, owner.trust, "test")
-        cur.execute("SELECT description FROM kind WHERE name = 'flashcard'")
-        assert "decks contain it" in cur.fetchone()["description"]
+        cur.execute("SELECT description FROM edge_type WHERE name = 'contains'")
+        assert cur.fetchone()["description"].endswith(", a deck its cards")
         # Edges written before the migration are memberships.
         assert brain_server.list_decks(cur, owner, {}, {})["decks"][0]["cards"] == 2
         saved = brain_server.add_reviews(cur, owner, {}, {"reviews": [

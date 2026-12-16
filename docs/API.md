@@ -1213,8 +1213,9 @@ A card is a node of kind `flashcard`: `title`, `props.front` and
 `props.back`, and optionally `extra`, `card_kind` and `status`. A **deck**
 is any live record with a live `contains` edge to a live flashcard, of any
 kind (a note, usually); there is no deck kind. A card may be in several
-decks, or in none. `props.deck`, the deck's name as text, is from before
-0.19: brain reads it only in `brain decks-from-props` (below).
+decks, or in none. `props.deck`, a deck's name as text, is apart from
+these: the Anki publisher files the card in Anki by it, and brain reads it
+only in `brain decks-from-props` (below). Neither changes the other.
 
 Every read is as the caller sees: a hidden or deleted card is neither
 listed nor counted, and a hidden or deleted deck is not listed, nor named
@@ -1293,7 +1294,7 @@ The command line:
     brain deck DECK                      its cards (all pages)
     brain deck add DECK CARD...          brain deck remove DECK CARD...
     brain reviews [--card REF] [--after CURSOR] [-n N]   reviews, oldest first; the next cursor on stderr
-    brain decks-from-props [--dry-run]   once, for cards from before 0.19
+    brain decks-from-props [--dry-run]   once: decks from the cards' props.deck
 
 `brain decks-from-props` takes every card the caller sees whose
 `props.deck` is a text that is not blank and that is in no deck, and puts

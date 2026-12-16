@@ -812,7 +812,7 @@ def command():
             print(brain_format.decks(out["decks"]))
     elif args.command == "deck":
         action, *refs = args.words
-        if action in ("add", "remove") and refs:
+        if action in ("add", "remove"):
             if len(refs) < 2:
                 parser.error(f"deck {action} takes a deck and at least one card")
             deck = urllib.parse.quote(refs[0], safe="")
