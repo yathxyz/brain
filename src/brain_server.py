@@ -1408,20 +1408,22 @@ def add_review(cur, caller, review):
         raise Fail(404, f"no card {card_ref} within your clearance")
     if row["kind"] != "flashcard":
         raise Fail(400, f"{card_ref} is not a flashcard")
+    # The id is the writer's own (unique on created_by, id): another writer's
+    # use of it neither conflicts nor shows.
     cur.execute("INSERT INTO review (id, card_id, grade, reviewed_at, duration_ms, mode)"
-                " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING RETURNING id",
+                " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (created_by, id) DO NOTHING RETURNING seq",
                 (rid, card, grade, reviewed_at, duration, mode))
     stored = cur.fetchone() is not None
-    cur.execute(REVIEW_SELECT + " WHERE r.id = %s", (rid,))
+    cur.execute(REVIEW_SELECT + " WHERE r.created_by = %s AND r.id = %s", (caller.actor, rid))
     row = cur.fetchone()
     if stored:
         return review_row(row)
-    # A resend: the same review from the same writer is the one stored.
-    cur.execute("SELECT FROM review WHERE id = %s AND card_id = %s AND grade = %s AND reviewed_at = %s"
-                " AND duration_ms IS NOT DISTINCT FROM %s AND mode IS NOT DISTINCT FROM %s AND created_by = %s",
-                (rid, card, grade, reviewed_at, duration, mode, caller.actor))
+    # A resend: the same review is the one this writer stored.
+    cur.execute("SELECT FROM review WHERE created_by = %s AND id = %s AND card_id = %s AND grade = %s"
+                " AND reviewed_at = %s AND duration_ms IS NOT DISTINCT FROM %s AND mode IS NOT DISTINCT FROM %s",
+                (caller.actor, rid, card, grade, reviewed_at, duration, mode))
     if row is None or cur.fetchone() is None:
-        raise Fail(409, f"id {rid} is another review's")
+        raise Fail(409, f"id {rid} is another of your reviews")
     return {**review_row(row), "existing": True}
 
 
@@ -1966,6 +1968,10 @@ def titles(cur, caller, query, body):
     quote = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
     clauses, params = ["n.title IS NOT NULL"], []
     filters(query, clauses, params)
+    if "title" in query:
+        # This title exactly, case and all.
+        clauses.append("n.title = %s")
+        params.append(query["title"][0])
     if not query.get("kind", [None])[0]:
         # As in search.
         clauses.append("n.kind <> 'message'")

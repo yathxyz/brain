@@ -77,11 +77,14 @@ Decisions taken:
    history and rules. A review is a row of `review`, not a node: a review
    client writes many, and none changes, so none needs a revision, tags or
    links. It names its card (`card_id`, deleted with it by a purge), the
-   grade as sent (−2 to 4), the client's time and its own UUID, the key
-   that makes a resend store nothing. Its writer and arrival time are the
-   database's, as for every write; a trigger refuses every change to one.
-   Row-level security shows a review to whoever sees its card, and writes
-   one only for a live flashcard the writer sees. `seq` orders them for
+   grade as sent (−2 to 4), the client's time and its own UUID, unique
+   per writer (`created_by`, `id`): the key that makes a resend store
+   nothing, which tells no writer of another's ids. `seq` is the primary
+   key. Its writer and arrival time are the database's, as for every
+   write. Row-level security shows a review to whoever sees its card,
+   writes one only for a live flashcard the writer sees, and has no policy
+   to update or delete one; a trigger refuses both to the roles that
+   bypass it, but for the cascade of a card's purge. `seq` orders them for
    the reviews' cursor, safe because the service writes them under the
    writers' lock (`docs/API.md` §14).
 

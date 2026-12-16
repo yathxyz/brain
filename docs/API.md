@@ -281,7 +281,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `POST /v1/journal`, `GET /v1/journal?date=&to=&tz=&limit=&after=` | create a held entry or list entries by authored dates (§12) |
 | `POST /v1/zotero/items` | save a connector reference and its notes and file metadata atomically (§12) |
 | `POST /v1/tag` | add and remove tags on every record a search finds (below) |
-| `GET /v1/titles?q=&kind=&tag=&limit=` | nodes by name, for a finder (below) |
+| `GET /v1/titles?q=&title=&kind=&tag=&limit=` | nodes by name, for a finder (below) |
 | `GET /v1/recent?kind=&tag=&session=` | recently written nodes; session messages only with `kind=message`, as in search |
 | `GET /v1/wake?project=&lines=` | the memories a session starts with |
 | `POST /v1/nodes` | add a node, with identifiers and links; answered as `GET` shows it (a task as `POST /v1/tasks` answers) |
@@ -348,6 +348,7 @@ Removing a hiding tag takes owner trust (403).
 in its title, or every word is in one of its `props.aliases`; words match
 in any order, in any case, and as parts of words. Names that start with
 `q` come first, then shorter names; without `q` the nodes changed last.
+`title=` keeps the nodes titled exactly so (case and all).
 Each result has `id`, `kind`, `title`, `tags`, `updated_at`, `alias` (the
 alias that matched, when the title did not), `org_id` (its Org id, if it
 has one), `path` (for a projected note, the file that holds it, §11), and
@@ -1231,7 +1232,10 @@ in a card's decks. `GET /v1/decks/{ref}` of one answers 404.
 A card there is `{id, title, props, tags, decks}`, `decks` the ids of the
 decks it is in (`[]` for none). Cards come in id order, at most `limit`
 (1–200, default 200) a page; pass `next_cursor` back as `after` for the
-next page, until it is `null`.
+next page, until it is `null`. Paging reads the cards live, not as of the
+first page: a card added with an id behind the cursor, or one that
+becomes visible to the caller later, shows only in a new scan from the
+start. `GET /v1/decks` is one list, not paged.
 
 **Membership.** `POST /v1/decks/{ref}/cards` with `{"cards": [REF, …]}`
 (at most 500) adds a `contains` edge from the deck to each card, as
@@ -1253,7 +1257,7 @@ writes many and none ever changes. `POST /v1/reviews` takes `{"reviews":
 
 | Field | Value |
 |---|---|
-| `id` | the client's UUID for the review (required) |
+| `id` | the client's UUID for the review, unique among its writer's reviews (required) |
 | `card` | a reference (§3) to a live flashcard the caller sees (required) |
 | `grade` | an integer from −2 to 4 (required): 1 to 4 again, hard, good, easy; 0 undoes the card's previous review; −1 suspends the card, −2 buries it. brain stores it as given and schedules nothing |
 | `reviewed_at` | when the client made it: `YYYY-MM-DDTHH:MM:SS`, optional fraction, `Z` or `±HH:MM` (required) |
@@ -1265,10 +1269,13 @@ is refused alike (404), one of another kind with 400. brain records who
 wrote it (`created_by`) and when it came (`received_at`). The answer is
 `{"reviews": […]}` in the order sent, each review as read below.
 
-A review whose `id` is stored already, sent again with the same fields by
-the same writer (a resend after a lost answer), is answered as stored with
-`"existing": true` and stores nothing; any other use of the id answers
-409.
+An `id` is the writer's own: each writer (`created_by`) has its own ids,
+and another writer's use of one neither refuses nor answers a review. A
+review whose `id` the same writer stored already, sent again with the same
+fields (a resend after a lost answer), is answered as stored with
+`"existing": true` and stores nothing; the writer's use of it for another
+review answers 409. The reviews read below can therefore share an `id`
+between writers.
 
 `GET /v1/reviews?after=CURSOR` answers `{"reviews": […], "cursor"}`: the
 reviews of the cards the caller sees, in the order brain received them
@@ -1278,15 +1285,19 @@ duration_ms, mode, created_by, created_by_title, received_at}`; at most
 first; ask again with `cursor` for what came since. `card=REF` keeps one
 card's reviews. Cursors are safe as the change feed's are (§6): reviews
 are written under the writers' lock, so none becomes visible behind a
-cursor already given. Gaps are reviews of cards hidden from the caller,
-or rolled-back writes. A card hidden later takes its reviews with it.
+cursor already given. The cursors have gaps: reviews of cards hidden
+from the caller, and rolled-back writes; so a caller sees that reviews it
+cannot read were written, and how many. A card hidden later takes its
+reviews with it; one that becomes visible later brings its reviews behind
+the cursor, seen only from `after=0`.
 
 Who may write. Writing a review asks what adding an edge asks (§4): a
 token for the general routes (a read-only, task, note or projector token
 is refused, 403) that sees the card, whatever its trust. A review, like a
 link, says something about the card and changes nothing on it. Nothing
-changes or removes a review but a purge (`schema.md`), which removes it
-with its card.
+changes or removes a review but a purge of its card (`schema.md`), which
+removes it with the card; the database refuses the rest, even to its
+superuser.
 
 The command line:
 
@@ -1298,13 +1309,24 @@ The command line:
 
 `brain decks-from-props` takes every card the caller sees whose
 `props.deck` is a text that is not blank and that is in no deck, and puts
-it in the deck of that name: the live note titled exactly so and tagged
-`deck`, or, where there is none, a new note of that title tagged `deck`
-and the tags all those cards carry (so the deck hides what all its cards
-hide). It prints what it did, or with `--dry-run` would do; run again, it
-does nothing. `props.deck` stays. Cards hidden from the caller are left
-for a token that sees them. Two notes tagged `deck` with one title stop it
-(add the cards to one with `brain deck add`).
+it in the deck of that name: the live note titled exactly so (case and
+all) and tagged `deck`, or, where there is none, a new note of that title
+tagged `deck`, every hiding tag any of those cards carries, and the other
+tags all of them carry. So the deck, whose title came from the cards, is
+hidden from whoever does not see all of them. It prints what it did, or
+with `--dry-run` would do; run again, it does nothing. `props.deck` stays.
+
+It looks every deck up before it writes any. Two notes tagged `deck` with
+one title stop it before it writes anything (add the cards to one with
+`brain deck add`). A name no title can be (over 1000 characters, or more
+than one line) is reported, with its cards, and left out; the rest go on
+(`--json` lists them under `skipped`).
+
+Run it once, with a token cleared for every card (`brain --owner
+decks-from-props`), and not twice at once. A less-cleared caller sees a
+card in a deck hidden from it as in no deck, and would make it a second
+deck; cards hidden from the caller wait for a token that sees them; two
+runs at once can both make the same deck.
 
 There are no MCP tools for decks or reviews: a chatbot adds a card with
 `brain_add` and puts it in a deck with `brain_link` (`contains`). A

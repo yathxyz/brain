@@ -434,36 +434,56 @@ def card_pages(client, path):
             return {**page, "cards": cards, "next_cursor": None}
 
 
+DECK_TITLE_CHARS = 1000  # a node's title, as the service takes it
+
+
+def deck_title_problem(name):
+    if "\n" in name or "\r" in name:
+        return "a title is one line"
+    if len(name) > DECK_TITLE_CHARS:
+        return f"a title is at most {DECK_TITLE_CHARS} characters"
+    return None
+
+
 def decks_from_props(client, dry_run):
     """Each card the caller sees whose props.deck is a text and which is in no
     deck, into the note of that title tagged deck: found, or made with the tag
-    deck and the tags all those cards carry. props.deck stays as it is."""
+    deck, every hiding tag any of those cards carries and the other tags all of
+    them carry. props.deck stays as it is. Names no title can be are left out,
+    and every deck is looked up before any is written."""
     waiting = {}
     for card in card_pages(client, "/v1/cards")["cards"]:
         name = (card["props"] or {}).get("deck")
         if isinstance(name, str) and name.strip() and not card["decks"]:
             waiting.setdefault(name, []).append(card)
-    report = []
+    hiding = set(client.call("GET", "/v1/whoami")["hiding"])
+    report, skipped = [], []
     for name, cards in sorted(waiting.items()):
-        found = [row for row in client.call("GET", "/v1/titles", {"q": name, "kind": "note", "tag": "deck",
-                                                                  "limit": 200})["results"] if row["title"] == name]
+        ids = [card["id"] for card in cards]
+        problem = deck_title_problem(name)
+        if problem:
+            skipped.append({"title": name, "reason": problem, "cards": ids})
+            continue
+        found = client.call("GET", "/v1/titles", {"title": name, "kind": "note", "tag": "deck",
+                                                  "limit": 2})["results"]
         if len(found) > 1:
             raise BrainError(f"several notes tagged deck are titled {name!r} "
                              f"({', '.join(brain_format.short_id(row['id']) for row in found)}): "
                              "add the cards to one with brain deck add")
-        common = set.intersection(*(set(card["tags"]) for card in cards))
-        entry = {"title": name, "deck": found[0]["id"] if found else None, "created": not found,
-                 "tags": found[0]["tags"] if found else sorted(common | {"deck"}),
-                 "cards": [card["id"] for card in cards]}
-        if not dry_run:
-            if not found:
-                entry["deck"] = client.call("POST", "/v1/nodes", body={"kind": "note", "title": name,
+        tags = [set(card["tags"]) for card in cards]
+        hidden = set().union(*tags) & hiding
+        report.append({"title": name, "deck": found[0]["id"] if found else None, "created": not found,
+                       "tags": found[0]["tags"] if found else sorted(set.intersection(*tags) | hidden | {"deck"}),
+                       "cards": ids})
+    if not dry_run:
+        for entry in report:
+            if entry["created"]:
+                entry["deck"] = client.call("POST", "/v1/nodes", body={"kind": "note", "title": entry["title"],
                                                                         "tags": entry["tags"]})["id"]
-            for start in range(0, len(cards), 500):
+            for start in range(0, len(entry["cards"]), 500):
                 client.call("POST", f"/v1/decks/{entry['deck']}/cards",
                             body={"cards": entry["cards"][start:start + 500]})
-        report.append(entry)
-    return {"dry_run": dry_run, "decks": report}
+    return {"dry_run": dry_run, "decks": report, "skipped": skipped}
 
 
 def decks_from_props_text(out):
@@ -476,6 +496,10 @@ def decks_from_props_text(out):
             lines.append(f"would create {made} and add {cards}" if entry["created"] else f"would add {cards} to {made}")
         else:
             lines.append(f"created {made} and added {cards}" if entry["created"] else f"added {cards} to {made}")
+    for entry in out["skipped"]:
+        name = json.dumps(entry["title"][:40], ensure_ascii=False) + ("..." if len(entry["title"]) > 40 else "")
+        lines.append(f"cannot make a deck titled {name}: {entry['reason']} "
+                     f"({brain_format.count(len(entry['cards']), 'card')})")
     return "\n".join(lines) or "nothing to do: every card with a props.deck is in a deck"
 
 

@@ -188,10 +188,10 @@ def test_reviews_are_appended_and_a_resend_stores_nothing(api):
     assert again[0]["existing"] is True and again[0]["cursor"] == out[0]["cursor"]
     assert len(reviews_of(api, one)) == 2
     # The same id for another review, or from another writer, is refused.
-    for token, sent in (("agents", {**first, "grade": 4}), ("agents", {**first, "mode": None}),
-                        ("owner", first)):
-        refused = api("POST", "/v1/reviews", token=token, body={"reviews": [sent]})
-        assert refused.status == 409 and "another review's" in refused.json()["error"], (token, sent)
+    # The same id for another review is refused.
+    for sent in ({**first, "grade": 4}, {**first, "mode": None}):
+        refused = api("POST", "/v1/reviews", token="agents", body={"reviews": [sent]})
+        assert refused.status == 409 and "another of your reviews" in refused.json()["error"], sent
     # All or none: a refused review keeps the others out.
     refused = api("POST", "/v1/reviews", body={"reviews": [review(one), review(one, 9)]})
     assert (refused.status, refused.json()["error"]) == (400, "review 2: grade is an integer from -2 to 4")
@@ -265,13 +265,54 @@ def test_the_review_cursor_pages_oldest_first(api):
     assert api.ok("GET", f"/v1/reviews?after={cursor}&card={one['id']}")["reviews"] == []
 
 
-def test_a_review_never_changes_in_the_database(api, service_config):
+def test_a_client_id_is_the_writers_own(api):
+    """Each writer has its own ids: another writer's use of one, even on a card
+    the caller does not see, neither refuses nor answers its review."""
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    hidden, open_card = card(api, f"Owner's id card {tag}", tags=["own"]), card(api, f"Open id card {tag}")
+    owners = review(hidden, 2)
+    api.ok("POST", "/v1/reviews", body={"reviews": [owners]})
+    agents = {**review(open_card, 4), "id": owners["id"]}
+    saved, = api.ok("POST", "/v1/reviews", token="agents", body={"reviews": [agents]})["reviews"]
+    assert "existing" not in saved and (saved["card"], saved["grade"]) == (open_card["id"], 4)
+    again, = api.ok("POST", "/v1/reviews", token="agents", body={"reviews": [agents]})["reviews"]
+    assert again["existing"] is True and again["cursor"] == saved["cursor"]
+    # The owner's resend is still the owner's review.
+    mine, = api.ok("POST", "/v1/reviews", body={"reviews": [owners]})["reviews"]
+    assert mine["existing"] is True and mine["card"] == hidden["id"]
+    assert api("POST", "/v1/reviews", body={"reviews": [{**owners, "grade": 1}]}).status == 409
+
+
+def test_a_review_never_changes_in_the_database(api, service_config, cluster):
     one = card(api, f"Immutable review card {uuid.uuid4().hex[:8]}")
     saved, = api.ok("POST", "/v1/reviews", body={"reviews": [review(one)]})["reviews"]
-    with brain_server.connect(service_config) as conn, conn.transaction(), conn.cursor() as cur:
+    # The service's role, as the owner: no policy lets it change or delete one.
+    with brain_server.connect(service_config) as conn, conn.cursor() as cur:
         brain_server.set_context(cur, service_config, brain_server.SYSTEM_ACTOR, list(HIDING), "owner", "test")
-        with pytest.raises(psycopg.errors.RaiseException, match="never changes"):
-            cur.execute("UPDATE review SET grade = 1 WHERE id = %s", (saved["id"],))
+        for statement in ("UPDATE review SET grade = 1 WHERE seq = %s", "DELETE FROM review WHERE seq = %s"):
+            cur.execute(statement, (saved["cursor"],))
+            assert cur.rowcount == 0, statement
+    # Nor does the database's superuser, but with its card.
+    with psycopg.connect(host=str(cluster["sockets"]), dbname="brain", user="postgres") as conn:
+        for statement, refusal in (("UPDATE review SET grade = 1 WHERE seq = %s", "never changes"),
+                                   ("DELETE FROM review WHERE seq = %s", "goes only with its card")):
+            with pytest.raises(psycopg.errors.RaiseException, match=refusal), conn.transaction():
+                conn.execute(statement, (saved["cursor"],))
+    assert len(reviews_of(api, one)) == 1
+
+
+def test_a_purged_card_takes_its_reviews(api, cluster):
+    one, kept = (card(api, f"{what} card {uuid.uuid4().hex[:8]}") for what in ("Purged", "Kept"))
+    sent = [review(one), review(one, 1), review(kept)]
+    api.ok("POST", "/v1/reviews", body={"reviews": sent})
+    with psycopg.connect(host=str(cluster["sockets"]), dbname="brain", user="postgres") as conn:
+        # As schema.md's purge does it, for a card with no edges.
+        for table in ("change", "revision", "identifier", "embedding"):
+            conn.execute(f"DELETE FROM {table} WHERE node_id = %s", (one["id"],))
+        conn.execute("DELETE FROM node WHERE id = %s", (one["id"],))
+        left = conn.execute("SELECT id::text FROM review WHERE id = ANY(%s::uuid[])",
+                            ([r["id"] for r in sent],)).fetchall()
+    assert left == [(sent[2]["id"],)]
 
 
 def test_the_command_line(api, brain):  # noqa: F811
@@ -338,6 +379,64 @@ def test_decks_from_props(api, brain):  # noqa: F811
     again = brain("decks-from-props").stdout
     assert tag not in again, again
     assert brain("decks-from-props").stdout == again
+
+
+def test_a_deck_made_from_props_hides_what_any_of_its_cards_hides(api, brain):  # noqa: F811
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    name = f"Hidden props deck {tag}"
+    for n, tags in enumerate((["prv", "bio", "x"], ["own", "bio"], ["bio", "roam"])):
+        card(api, f"Hidden props card {n} {tag}", tags=tags, props={"deck": name})
+    assert f'would create deck "{name}" (tags bio deck own prv roam) and add 3 cards' in \
+        brain("decks-from-props", "--dry-run").stdout.splitlines()
+    brain("decks-from-props")
+    made, = api.ok("GET", f"/v1/titles?q={tag}&kind=note&tag=deck")["results"]
+    assert (made["title"], made["tags"]) == (name, ["bio", "deck", "own", "prv", "roam"])
+    for token in ("agents", "chatbots", "notes-reader"):
+        assert made["id"] not in decks(api, token), token
+
+
+def test_decks_from_props_finds_its_deck_by_the_exact_title(api, brain):  # noqa: F811
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    words = f"one two three four five six seven {tag}"
+    name = words + " nine"
+    deck = note(api, name, tags=["deck"])
+    # Notes whose titles start alike come first in a search for the name: more than a search answers.
+    for n in range(201):
+        note(api, words, tags=["deck"])
+    one = card(api, f"Exact title card {tag}", props={"deck": name})
+    assert f'added 1 card to deck {deck["id"][-8:]} "{name}" (tags deck)' in \
+        brain("decks-from-props").stdout.splitlines()
+    assert all_cards(api, "/v1/cards")[one["id"]]["decks"] == [deck["id"]]
+    # Another note tagged deck of the same title is ambiguous: nothing is written for it.
+    twin, other = f"Twin deck {tag}", f"Single deck {tag}"
+    for _ in range(2):
+        note(api, twin, tags=["deck"])
+    stuck, fine = card(api, f"Twin card {tag}", props={"deck": twin}), card(api, f"Single card {tag}", props={"deck": other})
+    failed = brain("decks-from-props", check=False)
+    assert failed.returncode == 1 and "several notes tagged deck are titled" in failed.stderr
+    cards = all_cards(api, "/v1/cards")
+    assert cards[stuck["id"]]["decks"] == [] and cards[fine["id"]]["decks"] == []
+    # Filed by hand, the card no longer waits, and the rest go on.
+    brain("deck", "add", failed.stderr.split("(")[1].split(",")[0], stuck["id"])
+    assert f'"{other}"' in brain("decks-from-props").stdout
+
+
+def test_decks_from_props_leaves_out_names_no_note_can_have(api, brain):  # noqa: F811
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    long, broken, good = f"Long {tag} " + "x" * 1000, f"Broken {tag}\nname", f"Good props deck {tag}"
+    cards = {name: card(api, f"Card for {name[:4]} {tag}", props={"deck": name}) for name in (long, broken, good)}
+    dry = [line for line in brain("decks-from-props", "--dry-run").stdout.splitlines() if tag in line]
+    lines = [line for line in brain("decks-from-props").stdout.splitlines() if tag in line]
+    assert dry[0] == f'would create deck "{good}" (tags deck) and add 1 card' and dry[1:] == lines[1:]
+    assert lines[0].startswith("created deck ") and lines[0].endswith(f'"{good}" (tags deck) and added 1 card')
+    assert f"cannot make a deck titled {json.dumps(long[:40])}...: a title is at most 1000 characters (1 card)" in lines
+    assert f"cannot make a deck titled {json.dumps(broken)}: a title is one line (1 card)" in lines
+    now = all_cards(api, "/v1/cards")
+    assert now[cards[long]["id"]]["decks"] == now[cards[broken]["id"]]["decks"] == []
+    assert len(now[cards[good]["id"]]["decks"]) == 1
+    skipped = json.loads(brain("--json", "decks-from-props", "--dry-run").stdout)["skipped"]
+    assert {(s["title"], tuple(s["cards"])) for s in skipped} >= {(long, (cards[long]["id"],)),
+                                                                   (broken, (cards[broken]["id"],))}
 
 
 def test_migration_014_applies_on_a_database_at_013(cluster, service_config, tmp_path):
