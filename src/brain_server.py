@@ -115,7 +115,8 @@ class Fail(Exception):
 
 
 class Caller:
-    def __init__(self, label, actor, clearance, trust, projector=False, read_only=False, tasks=False, notes=False):
+    def __init__(self, label, actor, clearance, trust, projector=False, read_only=False, tasks=False, notes=False,
+                 reviews=False):
         self.label = label
         self.actor = actor
         self.clearance = clearance
@@ -128,6 +129,8 @@ class Caller:
         self.tasks = tasks
         # A note token is good for the node finder and held-note writes (NOTE_ROUTES).
         self.notes = notes
+        # A review token is good for the deck, card and review routes (REVIEW_ROUTES).
+        self.reviews = reviews
 
 
 def connect(config):
@@ -294,9 +297,12 @@ def _configured_caller(cur, config, label, token):
                          " the projector's nor read-only")
     if token.get("notes") and (token.get("tasks") or token.get("readOnly") or token.get("projector")):
         raise SystemExit(f"token {label}: a note token cannot also be for tasks, read-only or the projector's")
+    if token.get("reviews") and any(token.get(other) for other in ("notes", "tasks", "readOnly", "projector")):
+        raise SystemExit(f"token {label}: a review token cannot also be for notes, tasks, read-only"
+                         " or the projector's")
     return Caller(label, actor, token["clearance"], token["trust"],
                   token.get("projector", False), token.get("readOnly", False),
-                  token.get("tasks", False), token.get("notes", False))
+                  token.get("tasks", False), token.get("notes", False), token.get("reviews", False))
 
 
 def load_callers(config):
@@ -3407,6 +3413,8 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
 
 # The finder lists and searches titles on the same route.
 NOTE_ROUTES = (titles, show, add_node, edit_node)
+# What a review client reads and writes: decks, cards and their reviews.
+REVIEW_ROUTES = (list_decks, deck_cards, list_cards, list_reviews, add_reviews)
 
 
 def database_error(error):
@@ -3543,7 +3551,7 @@ class Handler(BaseHTTPRequestHandler):
         """Who is asking, of the route HANDLER answers (None: CalDAV). A
         projector's token is good for the projection route and nothing else,
         and no other token is good for it. A read-only token is good for a
-        route that only reads (READS true), a task or note token for its own routes."""
+        route that only reads (READS true), a task, note or review token for its own routes."""
         header = self.headers.get("Authorization", "")
         bearer = header.startswith("Bearer ")
         if bearer:
@@ -3578,6 +3586,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Fail(403, "this token is for tasks: it is good for /v1/tasks and /v1/agenda")
         if caller.notes and handler not in NOTE_ROUTES:
             raise Fail(403, "this token is for notes: it is good for the node finder and held-note writes")
+        if caller.reviews and handler not in REVIEW_ROUTES:
+            raise Fail(403, "this token is for reviews: it is good for decks, cards and reviews")
         return caller
 
     def raw_body(self):

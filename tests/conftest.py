@@ -46,6 +46,8 @@ TOKENS = {
     "notes": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv"], "trust": "owner", "notes": True},
     "agent-notes": {"actor": {"kind": "agent", "name": "agents@test"},
                     "clearance": ["prv"], "trust": "agent", "notes": True},
+    "reviews": {"actor": {"kind": "agent", "name": "reviewer@test"}, "clearance": ["prv"], "trust": "agent",
+                "reviews": True},
 }
 
 

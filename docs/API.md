@@ -106,6 +106,17 @@ a note kept in a file answers 409, and a record of another kind answers
 history, full-text search, MCP and CalDAV, refuse it (403) as for a task
 token. It cannot also be for tasks, read-only or the projector's.
 
+A token declared with `reviews = true` (0.19.1) is for a review client
+(§14). It is good for `GET /v1/decks`, `GET /v1/decks/{ref}`,
+`GET /v1/cards`, `GET /v1/reviews` and `POST /v1/reviews`, and refused
+(403) on everything else: other reads (`/v1/whoami` included), deck
+membership, nodes, edges, tasks, MCP and CalDAV. Clearance holds as for
+any token: it sees and reviews only the cards its clearance reaches.
+
+A token has at most one of `projector`, `readOnly`, `tasks`, `notes` and
+`reviews`: brain refuses to start with a token that has two, and the
+NixOS module refuses to build one.
+
 ### Provider access tokens (0.16)
 
 A person can also sign in at an OpenID provider and send its **access token**
@@ -1292,8 +1303,9 @@ reviews with it; one that becomes visible later brings its reviews behind
 the cursor, seen only from `after=0`.
 
 Who may write. Writing a review asks what adding an edge asks (§4): a
-token for the general routes (a read-only, task, note or projector token
-is refused, 403) that sees the card, whatever its trust. A review, like a
+token for the general routes or a review token (a read-only, task, note
+or projector token is refused, 403) that sees the card, whatever its
+trust. A review, like a
 link, says something about the card and changes nothing on it. Nothing
 changes or removes a review but a purge of its card (`schema.md`), which
 removes it with the card; the database refuses the rest, even to its
@@ -1330,8 +1342,9 @@ runs at once can both make the same deck.
 
 There are no MCP tools for decks or reviews: a chatbot adds a card with
 `brain_add` and puts it in a deck with `brain_link` (`contains`). A
-read-only token reads decks, cards and reviews; a task or note token
-does not (403).
+read-only token reads decks, cards and reviews; a review token (0.19.1,
+§2) reads them and writes reviews and nothing else; a task or note token
+does neither (403).
 
 ## Known limits
 

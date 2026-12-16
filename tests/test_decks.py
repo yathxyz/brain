@@ -482,3 +482,42 @@ def test_migration_014_applies_on_a_database_at_013(cluster, service_config, tmp
         brain_server.set_context(cur, config, agent.actor, agent.clearance, agent.trust, "test")
         assert [r["card"] for r in brain_server.list_reviews(cur, agent, {}, {})["reviews"]] == [uuid.UUID(open_card)]
         assert brain_server.list_decks(cur, agent, {}, {})["decks"][0]["cards"] == 1
+
+
+def test_a_review_token_reads_decks_cards_and_reviews_and_writes_reviews(api):
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    deck = note(api, f"Review deck {tag}")
+    cleared, hidden = card(api, f"Cleared card {tag}", tags=["prv"]), card(api, f"Hidden card {tag}", tags=["own"])
+    assert add(api, deck, cleared, hidden).status == 200
+
+    assert decks(api, "reviews")[deck["id"]]["cards"] == 1
+    assert set(all_cards(api, f"/v1/decks/{deck['id']}", token="reviews")) == {cleared["id"]}
+    assert cleared["id"] in all_cards(api, "/v1/cards", token="reviews")
+    sent = review(cleared, 4, duration_ms=1200, mode="flip")
+    stored = api.ok("POST", "/v1/reviews", token="reviews", body={"reviews": [sent]})["reviews"]
+    assert [(r["id"], r["card"], r["grade"]) for r in stored] == [(sent["id"], cleared["id"], 4)]
+    assert [r["id"] for r in reviews_of(api, cleared, token="reviews")] == [sent["id"]]
+    assert sent["id"] in {r["id"] for r in all_reviews(api, "reviews")}
+    # Clearance holds: a card it does not see is refused as one that does not exist.
+    assert api("POST", "/v1/reviews", token="reviews", body={"reviews": [review(hidden)]}).status == 404
+
+
+def test_a_review_token_is_refused_on_every_other_route(api):
+    """Walk the route table, so a route added later is refused by default."""
+    assert set(brain_server.REVIEW_ROUTES) <= {handler for _, _, _, handler in brain_server.ROUTES}
+    some = card(api, f"Walked card {uuid.uuid4().hex[:8]}")
+    for method, template, _, handler in brain_server.ROUTES:
+        if handler in brain_server.REVIEW_ROUTES:
+            continue
+        path = template.replace("{ref}", some["id"])
+        reply = api(method, path, token="reviews", body={} if method in ("POST", "PATCH") else None)
+        assert reply.status == 403, (method, template, reply.status)
+    # Named for the reader: what a review client must never reach.
+    for method, path in (("POST", "/v1/nodes"), ("PATCH", f"/v1/nodes/{some['id']}"), ("POST", "/v1/edges"),
+                         ("POST", f"/v1/decks/{some['id']}/cards"), ("POST", f"/v1/decks/{some['id']}/cards/remove"),
+                         ("GET", "/v1/tasks"), ("POST", "/v1/tasks"), ("GET", "/v1/titles"),
+                         ("POST", "/v1/log/lines"), ("GET", "/v1/search?q=x"), ("GET", "/v1/whoami"),
+                         ("POST", "/mcp")):
+        assert api(method, path, token="reviews", body={} if method != "GET" else None).status == 403, path
+    # CalDAV too, which answers outside the route table.
+    assert api("PROPFIND", "/dav/tasks/", token="reviews", basic=True, headers={"Depth": "1"}).status == 403
