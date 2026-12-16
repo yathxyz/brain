@@ -51,7 +51,8 @@ Decisions taken:
    unless the caller is cleared for it; every other node is open to every
    caller. Edges, revisions, identifiers and embeddings inherit visibility
    from their nodes. The service names one tag, `log`, which it puts on
-   each line of the memory log (5); the deployment declares it hiding.
+   each line of the memory log (5), and always passes as hiding: the
+   deployment declares it and clears tokens for it, or nobody sees it.
 4. **The API does not identify checklist sources.** Migration 009 stores
    the note ID in `task_checklist_source`, not in public task props,
    revisions or edges. This does not conceal the ID from direct SQL access

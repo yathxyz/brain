@@ -237,6 +237,13 @@ def test_brain_remember(api, remember_cli):
     assert done.returncode == 0 and api.ok("GET", f"/v1/nodes/line:{start + 1}")["props"]["harness"] == "omp"
     done = remember_cli("remember", "too many", *(f"--about=task:{task['number']}" for _ in range(5)))
     assert done.returncode == 1 and "at most 4 records (HTTP 400)" in done.stderr
+    # A key makes a retried save return the first line, not a second one.
+    once = remember_cli("remember", "saved once though run twice", "--client-id", f"cli-{uuid.uuid4()}")
+    key = once.args[once.args.index("--client-id") + 1]
+    twice = remember_cli("remember", "saved once though run twice", "--client-id", key)
+    assert (once.returncode, twice.returncode, twice.stdout) == (0, 0, once.stdout), (once, twice)
+    assert once.stdout == f"Saved as #{start + 2}.\n"
+    assert next_position(api) == start + 4
     done = remember_cli("remember", "from outside", token="chatbots")
     assert done.returncode == 1 and "no memory log within your clearance (HTTP 404)" in done.stderr
 
@@ -253,12 +260,25 @@ def test_a_line_retry_key_tells_nothing_outside_the_log(api):
     assert line(api, "a line under a record's key", client_id=other)["props"]["pos"] >= 0
 
 
-def test_brain_does_not_start_with_lines_and_log_undeclared(api, cluster):
-    line(api, "a line that log hides")
-    config = {"database": f"host={cluster['sockets']} dbname=brain user=brain", "tokens": {}}
-    with pytest.raises(SystemExit, match="log is not declared"):
-        brain_server.load_callers({**config, "hiding": {"prv": "the owner"}})
-    assert brain_server.load_callers({**config, "hiding": {"log": "the agents"}}) == ({}, None)
+def test_log_hides_its_lines_where_it_is_not_declared(api, service_config, tmp_path):
+    saved = line(api, "a line that log hides")
+    declared = {tag: who for tag, who in HIDING.items() if tag != "log"}
+    config = {**service_config, "hiding": declared, "tokens": {}}
+    # brain starts without log declared, and then nobody is cleared for it.
+    assert brain_server.load_callers(config) == ({}, None)
+    token = tmp_path / "log.token"
+    token.write_text("x" * 40)
+    with pytest.raises(SystemExit, match="hide nothing"):
+        brain_server.load_callers({**config, "tokens": {"log": {
+            "file": str(token), "actor": {"kind": "agent", "name": "log@test"}, "clearance": ["log"],
+            "trust": "agent"}}})
+    # A caller cleared for every declared tag still sees no line.
+    with brain_server.connect(config) as conn, conn.transaction(), conn.cursor() as cur:
+        brain_server.set_context(cur, config, brain_server.SYSTEM_ACTOR, list(declared), "owner", "test")
+        cur.execute("SELECT id FROM node WHERE kind = 'line'")
+        assert cur.fetchall() == []
+        cur.execute("SELECT FROM identifier WHERE node_id = %s", (saved["id"],))
+        assert cur.fetchall() == []
 
 
 def test_a_replay_is_the_writers_own_and_as_first_sent(api):
@@ -278,8 +298,10 @@ def test_a_replay_is_the_writers_own_and_as_first_sent(api):
 def test_about_must_be_a_list_and_text_valid_unicode(api):
     for about in (False, 0, "", None):
         assert remember(api, "about not a list", about=about).status == 400, about
-    response = api("POST", "/v1/log/lines", raw=b'{"text": "a\\ud800b"}')
-    assert response.status == 400, response.body
+    for raw in (b'{"text": "a\\ud800b"}', b'{"text": "a line", "client_id": "k\\ud800"}',
+                b'{"text": "a line", "project": "p\\udfff"}', b'{"text": "a line", "about": ["doi:10.1/\\ud800"]}'):
+        response = api("POST", "/v1/log/lines", raw=raw)
+        assert response.status == 400, (raw, response.body)
 
 
 def test_the_migration_refuses_line_identifiers_held_already(service_config):

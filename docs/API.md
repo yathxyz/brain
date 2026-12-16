@@ -1186,9 +1186,10 @@ seen, by every read, search, the change feed and as either end of a link,
 only by the tokens cleared for `log`. A token not cleared for it, or every
 token where `log` is not declared, gets 404 on this route, as for a
 hidden record. A read-only, task, note or projector token is refused
-(403), as on any write route it is not for (§2). Once the log holds a
-line, brain does not start with `log` left out of `hiding`, which would
-open the lines to every token.
+(403), as on any write route it is not for (§2). Where `log` is not
+declared, the database hides it all the same, from every token, since a
+token is cleared only for declared tags: taking `log` out of `hiding`
+closes the log rather than opening it.
 
 A line never changes, whoever asks: `PATCH /v1/nodes` on one answers 403
 (its text, props, tags, trust, kind, and deleting it), no node becomes a
@@ -1198,8 +1199,9 @@ Records may link to a line. The database refuses a change to a line's
 content too (an immutable kind). A leaked secret is purged by hand
 (`schema.md`).
 
-The command line: `brain remember "<line>" [--about REF]...` prints
-`Saved as #N.` It files the line under the project (as `brain add memory`
+The command line: `brain remember "<line>" [--about REF]... [--client-id
+KEY]` prints `Saved as #N.`; run again with the same key, it prints the
+first line's position and stores nothing. It files the line under the project (as `brain add memory`
 does) and names the harness when `CLAUDE_CODE_SESSION_ID` or
 `OMP_BRAIN=1` says which.
 

@@ -134,10 +134,17 @@ def connect(config):
     return psycopg.connect(config["database"], row_factory=dict_row)
 
 
+def hiding_tags(config):
+    """The tags that hide a record: those configured, and LOG_TAG always, so
+    the memory log stays hidden where it is not declared. A token is cleared
+    only for configured tags, so then nobody sees the log."""
+    return sorted({*config["hiding"], LOG_TAG})
+
+
 def set_context(cur, config, actor, clearance, trust, session):
     """Who writes and what they see in this transaction: CLEARANCE lists the
     hiding tags the caller is cleared for, and the rest are hidden from it."""
-    hiding = sorted(config["hiding"])
+    hiding = hiding_tags(config)
     cur.execute(
         "SELECT set_config('brain.actor', %s, true), set_config('brain.hiding', %s::text[]::text, true),"
         " set_config('brain.hidden', %s::text[]::text, true), set_config('brain.trust', %s, true),"
@@ -162,7 +169,7 @@ def migrate(config):
             if path.name in applied:
                 continue
             with conn.transaction(), conn.cursor() as cur:
-                set_context(cur, config, SYSTEM_ACTOR, list(config["hiding"]), "owner", "brain-migrate")
+                set_context(cur, config, SYSTEM_ACTOR, hiding_tags(config), "owner", "brain-migrate")
                 cur.execute(path.read_text())
                 cur.execute("INSERT INTO schema_migrations (name) VALUES (%s)", (path.name,))
             print(f"applied migration {path.name}", flush=True)
@@ -300,7 +307,7 @@ def load_callers(config):
         if not TAG.fullmatch(tag) or not tag.isprintable() or tag != brain_query.fold(tag):
             raise SystemExit(f"hiding: {tag!r} is not a tag in lower case")
     with connect(config) as conn, conn.transaction(), conn.cursor() as cur:
-        set_context(cur, config, SYSTEM_ACTOR, list(config["hiding"]), "owner", "brain-startup")
+        set_context(cur, config, SYSTEM_ACTOR, hiding_tags(config), "owner", "brain-startup")
         for label, token in config["tokens"].items():
             secret = Path(token["file"]).read_text().strip()
             if len(secret) < 32:
@@ -321,12 +328,6 @@ def load_callers(config):
                 caller = _configured_caller(cur, config, f"oidc:{name}", client)
                 clients[name] = (scope, frozenset(users), caller)
             oidc = Oidc(settings, clients)
-        # Undeclared, LOG_TAG hides nothing: the lines would be open to every token.
-        if LOG_TAG not in config["hiding"]:
-            cur.execute("SELECT EXISTS (SELECT FROM node WHERE kind = 'line') AS held")
-            if cur.fetchone()["held"]:
-                raise SystemExit(f"hiding: {LOG_TAG} is not declared, and the memory log holds lines "
-                                 "it would open to every token")
     return callers, oidc
 
 
@@ -1191,7 +1192,7 @@ def remember(cur, caller, query, body):
     the client_id of a line already stored, from its writer with the same
     text and records, returns that line. Keys are the log's own (line_key)."""
     if LOG_TAG not in caller.clearance:
-        # Also where LOG_TAG hides nothing: a caller is cleared only for hiding tags.
+        # Also where LOG_TAG is not declared: a caller is cleared only for declared tags.
         raise Fail(404, "no memory log within your clearance")
     if any(field in body for field in TAG_CHANGES):
         raise Fail(400, f"a line carries the log's tag, {LOG_TAG}, and no other")

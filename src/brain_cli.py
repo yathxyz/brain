@@ -472,6 +472,7 @@ def command():
     p.add_argument("line")
     p.add_argument("--about", action="append", metavar="REF",
                    help="a record the line is about (repeatable, at most 4): an id or scheme:value")
+    p.add_argument("--client-id", help="makes a retried remember return the first one's line")
 
     p = commands.add_parser("show", help="a node with its identifiers and links")
     p.add_argument("ref", help="node id or scheme:value identifier")
@@ -732,7 +733,8 @@ def command():
         if not args.json:
             print(brain_format.wake(out, args.max_bytes))
     elif args.command == "remember":
-        body = {"text": args.line, "about": args.about or [], "project": project_name(), "harness": harness()}
+        body = {"text": args.line, "about": args.about or [], "project": project_name(), "harness": harness(),
+                "client_id": args.client_id}
         out = client.call("POST", "/v1/log/lines", body={k: v for k, v in body.items() if v is not None})
         if not args.json:
             print(f"Saved as #{out['props']['pos']}.")
