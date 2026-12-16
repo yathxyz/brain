@@ -66,7 +66,7 @@ MEMORY_BODY_CHARS = 2000
 # Trigram similarity at which a new memory's title counts as a near-duplicate.
 DUPLICATE_SIMILARITY = 0.5
 WAKE_LINES = 96
-# Identifier schemes brain mints itself (migrations/011-task-time-ids.sql).
+# Identifier schemes brain mints itself (migrations/012-task-time-ids.sql).
 MINTED_SCHEMES = ("task",)
 CLIENT_ID_LIMIT = 200
 DERIVED_CLIENT_ID = re.compile(r".+:[0-9a-f]{64}", re.DOTALL)
@@ -2404,7 +2404,7 @@ def changes_after(cur, cursor, kinds, limit):
     if kinds:
         kind_clause = " AND n.kind = ANY(%s)"
         params.append(kinds)
-    # Migration 012 checks current and event-time clearance on change itself,
+    # Migration 011 checks current and event-time clearance on change itself,
     # before the limit and also when reading the after=now cursor.
     cur.execute(
         "SELECT c.seq, c.op, c.at, c.node_id, c.edge_id, n.id, n.kind, n.title, n.props,"

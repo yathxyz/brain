@@ -1,5 +1,6 @@
 """Schema upgrades on databases with records written before the upgrade."""
 
+import re
 import shutil
 from datetime import timezone
 
@@ -7,7 +8,7 @@ import brain_format
 import brain_server
 import psycopg
 import pytest
-from conftest import HIDING, SRC
+from conftest import HIDING, SRC, request, serving
 from psycopg.types.json import Jsonb
 
 SYSTEM = brain_server.SYSTEM_ACTOR
@@ -191,7 +192,7 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path)
     cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)
     migrations = SRC / "migrations"
     for path in sorted(migrations.glob("*.sql")):
-        if path.name.startswith("011-"):
+        if path.name.startswith("012-"):
             break
         shutil.copy(path, tmp_path)
     config = {"database": f"host={cluster['sockets']} dbname={db} user=brain", "hiding": HIDING}
@@ -214,7 +215,7 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path)
                     " WHERE i.scheme = 'task'")
         old = {r["title"]: (r["id"], r["value"]) for r in cur.fetchall()}
 
-    shutil.copy(migrations / "011-task-time-ids.sql", tmp_path)
+    shutil.copy(migrations / "012-task-time-ids.sql", tmp_path)
     brain_server.migrate({**config, "migrations": str(tmp_path)})
     owner = brain_server.Caller("owner", SYSTEM, list(HIDING), "owner")
     agent = brain_server.Caller("agent", SYSTEM, [], "agent")
@@ -254,21 +255,98 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path)
         converted = brain_server.fetch_task(cur, cur.fetchone()["id"])
         assert converted["number"] == "20261201-151210"
 
-    # Upgrade a database already on 011 with a change for a task link.
-    edge_changes = ("SELECT c.seq FROM change c JOIN edge e ON c.edge_id = e.id"
-                    " WHERE e.src = %s AND e.dst = %s")
-    old_edge = (note["id"], nid)
-    previous = rows(config, [], edge_changes, old_edge)
-    assert len(previous) == 1
-    brain_server.migrate({**config, "migrations": str(migrations)})
-    assert rows(config, HIDING, edge_changes, old_edge) == previous
-    assert rows(config, [], edge_changes, old_edge) == []
 
+
+def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_config, tmp_path):
+    """The deployed database's path: 001-010 and 011-change-clearance, its
+    tasks numbered by the sequence of 003, then the service started on the
+    full set. Only 012 applies, and the numbers stay usable as aliases."""
+    db = "brain_deployed"
+    cluster["psql"](f"CREATE DATABASE {db} OWNER brain")
+    cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)
+    migrations = SRC / "migrations"
+    for path in migrations.glob("*.sql"):
+        if path.name < "011-":
+            shutil.copy(path, tmp_path)
+    config = {**service_config, "database": f"host={cluster['sockets']} dbname={db} user=brain",
+              "migrations": str(tmp_path)}
+    brain_server.migrate(config)
+    numbered = "SELECT n.title, i.value FROM identifier i JOIN node n ON n.id = i.node_id WHERE i.scheme = 'task'"
     with brain_server.connect(config) as conn, conn.cursor() as cur:
-        brain_server.set_context(cur, config, SYSTEM, agent.clearance, agent.trust, "test")
-        hit = brain_server.show(cur, agent, {}, {}, f"task:{alias}")
-        assert (hit["id"], hit["number"]) == (nid, link["number"])
-        linked = brain_server.add_node(cur, agent, {}, {"kind": "note", "title": "New task link",
-                                                         "body": f"[errand](task:{link['number']})"})
-    (new_seq,), = rows(config, [], edge_changes, (linked["id"], nid))
-    assert new_seq > previous[0][0]
+        brain_server.set_context(cur, config, SYSTEM, list(HIDING), "owner", "test")
+        cur.execute("INSERT INTO node (kind, title, tags, trust) VALUES ('task', 'open task', '{}', 'owner'),"
+                    " ('task', 'hidden task', '{prv}', 'owner'), ('note', 'old note', '{}', 'owner') RETURNING id")
+        open_id, hidden_id, note_id = (r["id"] for r in cur.fetchall())
+        # A link written before 011: its feed event has no endpoint tags.
+        cur.execute("INSERT INTO edge (src, dst, type, method) VALUES (%s, %s, 'links_to', 'asserted')",
+                    (note_id, hidden_id))
+    shutil.copy(migrations / "011-change-clearance.sql", tmp_path)
+    brain_server.migrate(config)
+    with brain_server.connect(config) as conn, conn.cursor() as cur:
+        brain_server.set_context(cur, config, SYSTEM, list(HIDING), "owner", "test")
+        cur.execute("INSERT INTO node (kind, title, tags, trust) VALUES ('task', 'later task', '{}', 'owner')")
+        cur.execute(numbered)
+        aliases = {r["title"]: r["value"] for r in cur.fetchall()}
+        cur.execute("SELECT name FROM schema_migrations ORDER BY name")
+        before = [r["name"] for r in cur.fetchall()]
+    assert set(aliases) == {"open task", "hidden task", "later task"}
+    assert all(value.isdigit() for value in aliases.values())
+    assert before[-1] == "011-change-clearance.sql" and len(before) == 11
+
+    # As brain_server.main() starts: migrate the full set, then serve.
+    config["migrations"] = str(migrations)
+    brain_server.migrate(config)
+    with brain_server.connect(config) as conn, conn.cursor() as cur:
+        cur.execute("SELECT name FROM schema_migrations ORDER BY name")
+        assert [r["name"] for r in cur.fetchall()] == before + ["012-task-time-ids.sql"]
+        cur.execute("SELECT to_regclass('task_number') AS seq")
+        assert cur.fetchone()["seq"] is None
+    listening = dict(brain_server.LISTEN_DATABASE)
+    try:
+        with brain_server.make_server(config) as server, serving(server) as url:
+            def ok(method, path, token="owner", **kwargs):
+                response = request(url, method, path, token=token, **kwargs)
+                assert 200 <= response.status < 300, (response.status, response.body)
+                return response.json()
+
+            assert request(url, "GET", "/v1/health", token=None).status == 200
+            numbers = {}
+            for title, alias in aliases.items():
+                task = ok("GET", f"/v1/nodes/task:{alias}")
+                assert task["title"] == title and re.fullmatch(r"[0-9]{8}-[0-9]{6}", task["number"])
+                assert [i["value"] for i in task["identifiers"] if i["scheme"] == "task"] == [task["number"]]
+                assert ok("GET", f"/v1/nodes/task:{task['number']}")["id"] == task["id"]
+                numbers[title] = task["number"]
+            assert len(set(numbers.values())) == 3
+            # Backfilled in creation order, from the creation second on.
+            assert numbers["open task"] < numbers["hidden task"] < numbers["later task"]
+
+            # The hidden task stays hidden by either spelling.
+            for ref in (aliases["hidden task"], numbers["hidden task"]):
+                assert request(url, "GET", f"/v1/nodes/task:{ref}", token="laptop").status == 404
+            # An old number still links, and a write through it works.
+            note = ok("POST", "/v1/nodes", body={"kind": "note", "title": "New note",
+                                                 "body": f"[later](task:{aliases['later task']})"})
+            link, = note["links"]
+            assert (link["title"], link["number"]) == ("later task", numbers["later task"])
+            changed = ok("PATCH", f"/v1/tasks/task:{aliases['open task']}", body={"state": "next"})
+            assert changed["number"] == numbers["open task"] and changed["props"]["state"] == "next"
+            hit, = ok("GET", "/v1/search?q=task:" + aliases["open task"])["results"]
+            assert hit["number"] == numbers["open task"]
+
+            fresh = ok("POST", "/v1/tasks", body={"title": "New after upgrade"})
+            assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", fresh["number"]) and fresh["number"] > numbers["later task"]
+            batch = ok("POST", "/v1/tasks/batch", body={"operations": [
+                {"op": "add", "title": "Batched", "client_id": "deployed-batch"},
+                {"op": "done", "ref": f"task:{aliases['later task']}"}]})
+            added, done = batch["results"]
+            assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", added["number"]) and done["number"] == numbers["later task"]
+    finally:
+        brain_server.LISTEN_DATABASE.clear()
+        brain_server.LISTEN_DATABASE.update(listening)
+
+    # The pre-011 link event keeps the clearance 011 gave it: only readers
+    # cleared for every hiding tag see it.
+    edge_changes = "SELECT c.seq FROM change c JOIN edge e ON c.edge_id = e.id WHERE e.src = %s AND e.dst = %s"
+    assert len(rows(config, HIDING, edge_changes, (note_id, hidden_id))) == 1
+    assert rows(config, ["prv"], edge_changes, (note_id, hidden_id)) == []
