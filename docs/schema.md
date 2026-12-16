@@ -41,8 +41,8 @@ Decisions taken:
 1. **Separate `node` and `edge` tables**, reifying the rare n-ary case,
    instead of storing every edge as a node. Simpler joins everywhere.
 2. **Versioning now.** `revision` keeps each node's superseded content; the
-   node row is always current. Immutable kinds (`message`, `summary`) refuse
-   changes and so never use it.
+   node row is always current. Immutable kinds (`message`, `summary`,
+   `line`) refuse changes and so never use it.
 3. **`tags text[]`** on every node (0.9, migration 006; before it a
    `scope ltree` with fixed roots). Tags are free words, and the schema
    knows none of them (migration 007 moved this deployment's records from
@@ -50,7 +50,8 @@ Decisions taken:
    security hides a node that carries a tag the configuration calls hiding
    unless the caller is cleared for it; every other node is open to every
    caller. Edges, revisions, identifiers and embeddings inherit visibility
-   from their nodes.
+   from their nodes. The service names one tag, `log`, which it puts on
+   each line of the memory log (5); the deployment declares it hiding.
 4. **The API does not identify checklist sources.** Migration 009 stores
    the note ID in `task_checklist_source`, not in public task props,
    revisions or edges. This does not conceal the ID from direct SQL access
@@ -58,6 +59,16 @@ Decisions taken:
    current writer's clearance. If the note is gone or hidden, the task keeps
    its copied steps. The warning on repeat can reveal that there is or was a
    binding; it does not include the note's identity.
+5. **The memory log is a kind** (migration 013). A line is an immutable
+   `line` node with its position in `props.pos`, unique by a partial
+   expression index and by its identifier `line:N`. Positions come from
+   the highest one plus one, read under the writers' lock, not from a
+   sequence, which would leave a gap at each rolled-back write. The
+   service writes lines only through `POST /v1/log/lines` and refuses
+   every change to one, tags and tombstone included (`docs/API.md` §13).
+   A line's retry key is in `line_key`, not `identifier`, with its writer
+   and the records it was about as sent; no route reads it. The migration
+   stops on any `line:` identifier a writer gave a record before it.
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,

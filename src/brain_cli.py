@@ -83,6 +83,15 @@ def project_name():
     return re.sub(r"[^a-z0-9_-]+", "-", Path(top).name.lower()).strip("-") or None
 
 
+def harness():
+    """The coding harness this runs under, for a line of the memory log; None when unknown."""
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        return "claude"
+    if os.environ.get("OMP_BRAIN") == "1":
+        return "omp"
+    return None
+
+
 def agent_environment():
     return os.environ.get("BRAIN_AGENT", "") not in ("", "0")
 
@@ -459,6 +468,11 @@ def command():
     p.add_argument("--max-bytes", type=int, help="drop the lowest-ranked lines to fit")
     p.add_argument("--project", help="rank this project's memories first (default: the git repository)")
 
+    p = commands.add_parser("remember", help="add a line to the memory log: one line, at most 280 bytes")
+    p.add_argument("line")
+    p.add_argument("--about", action="append", metavar="REF",
+                   help="a record the line is about (repeatable, at most 4): an id or scheme:value")
+
     p = commands.add_parser("show", help="a node with its identifiers and links")
     p.add_argument("ref", help="node id or scheme:value identifier")
     p.add_argument("--history", action="store_true", help="also print earlier versions")
@@ -717,6 +731,11 @@ def command():
         out = client.call("GET", "/v1/wake", {"lines": args.lines, "project": args.project or project_name()})
         if not args.json:
             print(brain_format.wake(out, args.max_bytes))
+    elif args.command == "remember":
+        body = {"text": args.line, "about": args.about or [], "project": project_name(), "harness": harness()}
+        out = client.call("POST", "/v1/log/lines", body={k: v for k, v in body.items() if v is not None})
+        if not args.json:
+            print(f"Saved as #{out['props']['pos']}.")
     elif args.command == "item":
         ref = urllib.parse.quote(args.ref, safe="")
         out = client.call("GET", f"/v1/items/{ref}", {"limit": args.limit, "after": args.after})

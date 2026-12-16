@@ -3,7 +3,7 @@
 Callers authenticate with a static token or a provider's bearer access token.
 Each maps to an actor, a clearance and a trust ceiling. A record carries free tags, and every token
 sees every record but for the tags the configuration says hide one
-(`hiding`): a record that carries such a tag is seen and written only with a
+(`hiding`; the service names one, LOG_TAG, for the memory log): a record that carries such a tag is seen and written only with a
 token whose clearance lists it. The service sets these per transaction and
 the database enforces them with row-level security and triggers
 (migrations/006-tags.sql). The service applies pending migrations and creates
@@ -21,6 +21,7 @@ import math
 import re
 import sys
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict
 from contextlib import closing
@@ -66,8 +67,14 @@ MEMORY_BODY_CHARS = 2000
 # Trigram similarity at which a new memory's title counts as a near-duplicate.
 DUPLICATE_SIMILARITY = 0.5
 WAKE_LINES = 96
-# Identifier schemes brain mints itself (migrations/012-task-time-ids.sql).
-MINTED_SCHEMES = ("task",)
+# The memory log (migrations/013-memory-log.sql): its lines carry LOG_TAG,
+# the one tag brain's code names.
+LOG_TAG = "log"
+LINE_BYTES = 280
+LINE_ABOUT = 4
+LINE_HARNESSES = ("claude", "omp")
+# Identifier schemes brain mints itself (migrations/012-task-time-ids.sql, 013-memory-log.sql).
+MINTED_SCHEMES = ("task", "line")
 CLIENT_ID_LIMIT = 200
 DERIVED_CLIENT_ID = re.compile(r".+:[0-9a-f]{64}", re.DOTALL)
 # The longest a GET /v1/changes may wait for a change, below Handler.timeout.
@@ -314,6 +321,12 @@ def load_callers(config):
                 caller = _configured_caller(cur, config, f"oidc:{name}", client)
                 clients[name] = (scope, frozenset(users), caller)
             oidc = Oidc(settings, clients)
+        # Undeclared, LOG_TAG hides nothing: the lines would be open to every token.
+        if LOG_TAG not in config["hiding"]:
+            cur.execute("SELECT EXISTS (SELECT FROM node WHERE kind = 'line') AS held")
+            if cur.fetchone()["held"]:
+                raise SystemExit(f"hiding: {LOG_TAG} is not declared, and the memory log holds lines "
+                                 "it would open to every token")
     return callers, oidc
 
 
@@ -828,6 +841,8 @@ def live_edge_ends(cur, refs, *, with_tags=False):
 
 def insert_edge(cur, src, dst, fields):
     rel, key = fields[:2]
+    if src["kind"] == "line":
+        raise Fail(403, LINE_NEVER_CHANGES)
     if rel == "attached" or (rel == "contains" and key.startswith("doc:")):
         parent, part = (dst, src) if rel == "attached" else (src, dst)
         if src["id"] == dst["id"]:
@@ -889,6 +904,8 @@ def part_parent_tags(kind, links, ends):
 
 
 def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, submitted_links=None):
+    if body.get("kind") == "line":
+        raise Fail(400, "a line of the memory log is added with POST /v1/log/lines (brain remember)")
     if body.get("kind") == "note" and "sources" in (object_field(body, "props") or {}):
         raise Fail(400, SOURCES_ARE_PROJECTED)
     if body.get("kind") == "note" and names_org_id(body.get("identifiers")):
@@ -1043,6 +1060,8 @@ def update_node(cur, caller, query, body, nid, *, advance_revision=False):
     nid = find_node(cur, nid)
     before = fetch_node(cur, nid)
     was = before["kind"]
+    if "line" in (was, body.get("kind")):
+        raise Fail(403, LINE_NEVER_CHANGES)
     if body.get("kind", was) == "note":
         # Before anything is written, so the answer says nothing of whether the id is taken.
         if names_org_id(body.get("identifiers")):
@@ -1134,6 +1153,9 @@ def create_edge(cur, caller, query, body, *, over_mcp=False):
 
 def retract_edge(cur, caller, query, body, eid):
     eid = node_id(eid, "edge id")
+    cur.execute("SELECT FROM edge e JOIN node s ON s.id = e.src WHERE e.id = %s AND s.kind = 'line'", (eid,))
+    if cur.fetchone() is not None:
+        raise Fail(403, LINE_NEVER_CHANGES)
     cur.execute(
         "UPDATE edge SET retracted_at = now() WHERE id = %s AND retracted_at IS NULL RETURNING id",
         (eid,),
@@ -1141,6 +1163,93 @@ def retract_edge(cur, caller, query, body, eid):
     if cur.fetchone() is None:
         raise Fail(404, f"no live edge {eid} within your clearance")
     return {"id": eid, "retracted": True}
+
+
+# --- the memory log ---------------------------------------------------------
+
+LINE_NEVER_CHANGES = "a line of the memory log never changes: remember a new line that corrects it"
+LINE_FIELDS = ("text", "about", "client_id", "project", "harness")
+
+
+def line_text(body):
+    text = text_field(body, "text", MAX_REQUEST, True)
+    if not text.strip():
+        raise Fail(400, "a line needs text")
+    if text.splitlines() != [text] or any(unicodedata.category(c) == "Cc" for c in text):
+        raise Fail(400, "a line is one line of text, with no line breaks or control characters")
+    if len(text.encode()) > LINE_BYTES:
+        raise Fail(400, f"a line is at most {LINE_BYTES} bytes")
+    reject_secret("text", text)
+    return text
+
+
+def remember(cur, caller, query, body):
+    """POST /v1/log/lines: append one line to the memory log, at the
+    position after the last (the request holds the brain-change lock), with
+    `about` links to at most LINE_ABOUT live records. Every line carries
+    LOG_TAG and no other tag, so whoever sees one sees them all. A retry with
+    the client_id of a line already stored, from its writer with the same
+    text and records, returns that line. Keys are the log's own (line_key)."""
+    if LOG_TAG not in caller.clearance:
+        # Also where LOG_TAG hides nothing: a caller is cleared only for hiding tags.
+        raise Fail(404, "no memory log within your clearance")
+    if any(field in body for field in TAG_CHANGES):
+        raise Fail(400, f"a line carries the log's tag, {LOG_TAG}, and no other")
+    other = sorted(body.keys() - {*LINE_FIELDS})
+    if other:
+        raise Fail(400, f"a line takes {', '.join(LINE_FIELDS)}, not {', '.join(other)}")
+    text = line_text(body)
+    props = {}
+    project = text_field(body, "project", 200)
+    if project is not None:
+        if not project or not project.isprintable():
+            raise Fail(400, "project is a name on one line")
+        reject_secret("project", project)
+        props["project"] = project
+    harness = body.get("harness")
+    if harness is not None:
+        if harness not in LINE_HARNESSES:
+            raise Fail(400, f"harness is one of {', '.join(LINE_HARNESSES)}")
+        props["harness"] = harness
+    client_id = text_field(body, "client_id", CLIENT_ID_LIMIT)
+    if client_id == "":
+        raise Fail(400, "client_id cannot be empty")
+    about = body.get("about", [])
+    if not isinstance(about, list):
+        raise Fail(400, "about is a list of records")
+    if len(about) > LINE_ABOUT:
+        raise Fail(400, f"a line is about at most {LINE_ABOUT} records")
+    refs = [parse_node_ref(ref, "about", batch=True) for ref in about]
+    # Unknown, hidden and deleted records are refused alike (404).
+    targets = {str(row["id"]) for row in live_edge_ends(cur, refs).values()} if refs else set()
+
+    # A retry may skip the write, never the checks on the submitted line.
+    if client_id is not None:
+        cur.execute("SELECT line_id, actor, about FROM line_key WHERE value = %s", (client_id,))
+        row = cur.fetchone()
+        if row is not None:
+            line = fetch_node(cur, row["line_id"])
+            if (str(row["actor"]), line["title"], sorted(map(str, row["about"]))) != (
+                    str(caller.actor), text, sorted(targets)):
+                raise Fail(409, f"client_id {client_id} is another line's")
+            return {**node_details(cur, line), "existing": True}
+
+    cur.execute("SELECT coalesce(max((props->>'pos')::int) + 1, 0) AS pos FROM node WHERE kind = 'line'")
+    props["pos"] = pos = cur.fetchone()["pos"]
+    cur.execute(
+        "INSERT INTO node (kind, title, props, tags, trust, occurred_at)"
+        " VALUES ('line', %s, %s, %s, 'agent', now()) RETURNING id",
+        (text, Jsonb(props), [LOG_TAG]),
+    )
+    nid = cur.fetchone()["id"]
+    insert_identifiers(cur, nid, [("line", str(pos), None)])
+    if client_id is not None:
+        cur.execute("INSERT INTO line_key (value, line_id, actor, about) VALUES (%s, %s, %s, %s::uuid[])",
+                    (client_id, nid, caller.actor, sorted(targets)))
+    for target in sorted(targets):
+        cur.execute("INSERT INTO edge (src, dst, type, method, trust) VALUES (%s, %s, 'about', 'manual', 'agent')",
+                    (nid, target))
+    return node_details(cur, fetch_node(cur, nid))
 
 
 def save_zotero_item(cur, caller, query, body):
@@ -1602,8 +1711,8 @@ def retag(cur, caller, query, body):
     records `GET /v1/search` would list for it had it no limit. A record that
     already reads so is left alone. One the caller may not change is counted
     as refused and left alone too: a record trusted more than the caller that
-    is not a task, and a note projected from its file, whose tags are the
-    file's. With dry_run, nothing is written and the counts say what would be."""
+    is not a task, a note projected from its file, whose tags are the
+    file's, and a line of the memory log, which never changes. With dry_run, nothing is written and the counts say what would be."""
     add, remove = tags_field(body, "add") or [], tags_field(body, "remove") or []
     if not add and not remove:
         raise Fail(400, "give tags to add or to remove")
@@ -1615,7 +1724,8 @@ def retag(cur, caller, query, body):
     clauses, params, _ = matching({}, text_field(body, "query", 4000, True))
     cur.execute(
         "SELECT n.id, n.tags @> %s::text[] AND NOT n.tags && %s::text[] AS reads_so,"
-        " (n.trust > %s::trust AND n.kind <> 'task') OR (n.kind = 'note' AND n.props ? 'sources') AS refused"
+        " (n.trust > %s::trust AND n.kind <> 'task') OR (n.kind = 'note' AND n.props ? 'sources')"
+        " OR n.kind = 'line' AS refused"
         f" FROM node n WHERE {' AND '.join(clauses)} FOR UPDATE",
         (add, remove, caller.trust, *params),
     )
@@ -3069,6 +3179,7 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("PATCH", "/v1/tasks/{ref}", update_task),
     ("GET", "/v1/agenda", agenda),
     ("GET", "/v1/changes", changes),
+    ("POST", "/v1/log/lines", remember),
 )]
 
 # The finder lists and searches titles on the same route.

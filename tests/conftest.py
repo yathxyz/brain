@@ -26,17 +26,20 @@ sys.path.insert(0, str(SRC))
 import brain_server  # noqa: E402
 
 # The tags that hide a record here, as a deployment would configure them.
-# Every other tag in the tests is free: brain's code names none.
-HIDING = {"prv": "the owner and the agents", "own": "the owner", "roam": "the owner and the note reader"}
+# Every other tag in the tests is free: brain's code names only log, the
+# memory log's (brain_server.LOG_TAG).
+HIDING = {"prv": "the owner and the agents", "own": "the owner", "roam": "the owner and the note reader",
+          "log": "the owner and the agents"}
 TOKENS = {
-    "owner": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv", "own", "roam"], "trust": "owner"},
-    "agents": {"actor": {"kind": "agent", "name": "agents@test"}, "clearance": ["prv"], "trust": "agent"},
+    "owner": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv", "own", "roam", "log"],
+              "trust": "owner"},
+    "agents": {"actor": {"kind": "agent", "name": "agents@test"}, "clearance": ["prv", "log"], "trust": "agent"},
     "laptop": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": [], "trust": "owner"},
     "chatbots": {"actor": {"kind": "agent", "name": "chatbots@test"}, "clearance": [], "trust": "agent"},
     "projector": {"actor": {"kind": "agent", "name": "edwind@test"},
-                  "clearance": ["prv", "own", "roam"], "trust": "owner", "projector": True},
+                  "clearance": ["prv", "own", "roam", "log"], "trust": "owner", "projector": True},
     "reader": {"actor": {"kind": "agent", "name": "edwind@test"},
-               "clearance": ["prv", "own", "roam"], "trust": "external", "readOnly": True},
+               "clearance": ["prv", "own", "roam", "log"], "trust": "external", "readOnly": True},
     "notes-reader": {"actor": {"kind": "agent", "name": "edwind@test"},
                      "clearance": ["roam"], "trust": "external", "readOnly": True},
     "tasks": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv"], "trust": "owner", "tasks": True},

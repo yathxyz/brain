@@ -259,6 +259,7 @@ contacting a server or reading a token.
                [--expect-revision N]
     brain edit <id>                    its body, in $VISUAL or $EDITOR
     brain new "<title>" [-t TAG]...    a note, written in $VISUAL or $EDITOR
+    brain remember "<line>" [--about REF]...   a line of the memory log (at most 4 REFs)
     brain link <src> <type> <dst>      brain unlink <edge-id>
     brain agenda [--from DATE] [--days N] [--tag T] [--projections | --no-projections]
     brain tasks [<query>] [--state open|closed|all|S,S] [--tag T]
