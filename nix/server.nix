@@ -89,6 +89,15 @@
             also be for tasks, read-only or the projector's.
           '';
         };
+        reviews = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Whether the token is for a review client: good for listing decks,
+            a deck's cards and all cards, and for reading and adding card
+            reviews, and nothing else (no MCP, no CalDAV).
+          '';
+        };
       };
   };
 
@@ -201,8 +210,8 @@ in {
   config = lib.mkIf cfg.enable {
     assertions =
       lib.mapAttrsToList (label: token: {
-        assertion = !token.notes || !(token.tasks || token.readOnly || token.projector);
-        message = "brain token ${label}: a note token cannot also be for tasks, read-only or the projector's.";
+        assertion = lib.count lib.id [token.projector token.readOnly token.tasks token.notes token.reviews] <= 1;
+        message = "brain token ${label}: a token has at most one of projector, readOnly, tasks, notes and reviews.";
       })
       cfg.tokens;
 

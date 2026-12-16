@@ -109,8 +109,8 @@ def test_membership_takes_flashcards_once(api):
     first, second = card(api, f"Strict card one {tag}"), card(api, f"Strict card two {tag}")
     refused = add(api, deck, first, other)
     assert refused.status == 400 and "not a flashcard" in refused.json()["error"]
-    # All or none: the card before the refusal was not added either.
-    assert first["id"] not in all_cards(api, f"/v1/decks/{deck['id']}")
+    # All or none: the card before the refusal was not added either, so the note is no deck yet.
+    assert api("GET", f"/v1/decks/{deck['id']}").status == 404
     out = api.ok("POST", f"/v1/decks/{deck['id']}/cards", body={"cards": [first["id"], first["id"][-8:]]})
     assert [a["card"] for a in out["added"]] == [first["id"]] and out["deck"] == deck["id"]
     edge = api.ok("GET", f"/v1/nodes/{deck['id']}")["links"]
@@ -149,8 +149,8 @@ def test_removing_a_card_retracts_its_membership(api):
     assert remove(api, deck, owners).status == 200
     assert all_cards(api, "/v1/cards")[owners["id"]]["decks"] == []
     assert deck["id"] not in decks(api, "owner")
-    # The deck is still a record; it shows with no cards.
-    assert api.ok("GET", f"/v1/decks/{deck['id']}")["cards"] == []
+    # With no card left it is no deck: a record that is not one answers 404.
+    assert api("GET", f"/v1/decks/{deck['id']}").status == 404
     # And the card can come back.
     assert add(api, deck, owners).status == 200
 
@@ -217,7 +217,8 @@ def test_grades_and_fields(api):
     assert len(reviews_of(api, one)) == 7
     # A review is of a live flashcard.
     other = note(api, "Not a card to review")
-    assert api("POST", "/v1/reviews", body={"reviews": [review(other)]}).status == 400
+    # A record that is no card is refused as one that does not exist.
+    assert api("POST", "/v1/reviews", body={"reviews": [review(other)]}).status == 404
     gone = card(api, "A card deleted before its review")
     api.ok("PATCH", f"/v1/nodes/{gone['id']}", body={"deleted": True})
     assert api("POST", "/v1/reviews", body={"reviews": [review(gone)]}).status == 404
@@ -482,3 +483,91 @@ def test_migration_014_applies_on_a_database_at_013(cluster, service_config, tmp
         brain_server.set_context(cur, config, agent.actor, agent.clearance, agent.trust, "test")
         assert [r["card"] for r in brain_server.list_reviews(cur, agent, {}, {})["reviews"]] == [uuid.UUID(open_card)]
         assert brain_server.list_decks(cur, agent, {}, {})["decks"][0]["cards"] == 1
+
+
+def test_a_review_token_reads_decks_cards_and_reviews_and_writes_reviews(api):
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    deck = note(api, f"Review deck {tag}")
+    cleared, hidden = card(api, f"Cleared card {tag}", tags=["prv"]), card(api, f"Hidden card {tag}", tags=["own"])
+    assert add(api, deck, cleared, hidden).status == 200
+
+    assert decks(api, "reviews")[deck["id"]]["cards"] == 1
+    assert set(all_cards(api, f"/v1/decks/{deck['id']}", token="reviews")) == {cleared["id"]}
+    assert cleared["id"] in all_cards(api, "/v1/cards", token="reviews")
+    sent = review(cleared, 4, duration_ms=1200, mode="flip")
+    stored = api.ok("POST", "/v1/reviews", token="reviews", body={"reviews": [sent]})["reviews"]
+    assert [(r["id"], r["card"], r["grade"]) for r in stored] == [(sent["id"], cleared["id"], 4)]
+    assert [r["id"] for r in reviews_of(api, cleared, token="reviews")] == [sent["id"]]
+    assert sent["id"] in {r["id"] for r in all_reviews(api, "reviews")}
+    # Clearance holds: a card it does not see is refused as one that does not exist.
+    assert api("POST", "/v1/reviews", token="reviews", body={"reviews": [review(hidden)]}).status == 404
+
+
+def test_a_review_token_is_refused_on_every_other_route(api):
+    """Walk the route table, so a route added later is refused by default."""
+    assert set(brain_server.REVIEW_ROUTES) <= {handler for _, _, _, handler in brain_server.ROUTES}
+    some = card(api, f"Walked card {uuid.uuid4().hex[:8]}")
+    for method, template, _, handler in brain_server.ROUTES:
+        if handler in brain_server.REVIEW_ROUTES:
+            continue
+        path = template.replace("{ref}", some["id"])
+        reply = api(method, path, token="reviews", body={} if method in ("POST", "PATCH") else None)
+        assert reply.status == 403, (method, template, reply.status)
+    # Named for the reader: what a review client must never reach.
+    for method, path in (("POST", "/v1/nodes"), ("PATCH", f"/v1/nodes/{some['id']}"), ("POST", "/v1/edges"),
+                         ("POST", f"/v1/decks/{some['id']}/cards"), ("POST", f"/v1/decks/{some['id']}/cards/remove"),
+                         ("GET", "/v1/tasks"), ("POST", "/v1/tasks"), ("GET", "/v1/titles"),
+                         ("POST", "/v1/log/lines"), ("GET", "/v1/search?q=x"), ("GET", "/v1/whoami"),
+                         ("POST", "/mcp")):
+        assert api(method, path, token="reviews", body={} if method != "GET" else None).status == 403, path
+    # CalDAV too, which answers outside the route table.
+    assert api("PROPFIND", "/dav/tasks/", token="reviews", basic=True, headers={"Depth": "1"}).status == 403
+
+
+def test_a_deck_reference_names_only_a_deck_the_caller_sees(api):
+    """GET /v1/decks/{ref} tells a record that is no deck from no record at
+    all as little as it tells a hidden one: 404 alike."""
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    plain, emptied = note(api, f"Not a deck {tag}"), note(api, f"Emptied deck {tag}")
+    hidden_only = note(api, f"Deck of an owner's card {tag}")
+    one = card(api, f"Card of a deck {tag}")
+    assert add(api, emptied, one).status == 200 and remove(api, emptied, one).status == 200
+    assert add(api, hidden_only, card(api, f"Owner's card of a deck {tag}", tags=["own"])).status == 200
+    unknown = str(uuid.uuid4())
+
+    def refusal(ref, token):
+        reply = api("GET", f"/v1/decks/{ref}", token=token)
+        return reply.status, reply.json()["error"].replace(ref, "REF")
+
+    for token in ("owner", "reviews"):
+        expected = refusal(unknown, token)
+        assert expected[0] == 404
+        for record in (plain, emptied, one):
+            assert refusal(record["id"], token) == expected, (token, record["title"])
+            assert refusal(record["id"][-8:], token) == refusal(unknown[-8:], token), (token, record["title"])
+    # A deck whose only card the caller cannot see is no deck to it.
+    assert api.ok("GET", f"/v1/decks/{hidden_only['id']}")["deck"]["id"] == hidden_only["id"]
+    assert refusal(hidden_only["id"], "reviews") == refusal(unknown, "reviews")
+    # Adding a card still makes a deck of any record.
+    assert add(api, plain, one).status == 200
+    assert set(all_cards(api, f"/v1/decks/{plain['id']}", token="reviews")) == {one["id"]}
+
+
+def test_a_card_reference_names_only_a_card_the_caller_sees(api):
+    """A review, or a card's reviews, of a record that is no flashcard
+    answers as one of no record: 404 alike."""
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    plain = note(api, f"Not a card {tag}")
+    unknown = {"id": str(uuid.uuid4())}
+
+    def posted(record):
+        reply = api("POST", "/v1/reviews", token="reviews", body={"reviews": [review(record)]})
+        return reply.status, reply.json()["error"].replace(record["id"], "REF")
+
+    def listed(ref):
+        reply = api("GET", f"/v1/reviews?card={ref}", token="reviews")
+        return reply.status, reply.json()["error"].replace(ref, "REF")
+
+    assert posted(unknown)[0] == 404 and posted(plain) == posted(unknown)
+    assert listed(unknown["id"])[0] == 404 and listed(plain["id"]) == listed(unknown["id"])
+    assert listed(plain["id"][-8:]) == listed(unknown["id"][-8:])

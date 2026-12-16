@@ -106,6 +106,17 @@ a note kept in a file answers 409, and a record of another kind answers
 history, full-text search, MCP and CalDAV, refuse it (403) as for a task
 token. It cannot also be for tasks, read-only or the projector's.
 
+A token declared with `reviews = true` (0.19.1) is for a review client
+(§14). It is good for `GET /v1/decks`, `GET /v1/decks/{ref}`,
+`GET /v1/cards`, `GET /v1/reviews` and `POST /v1/reviews`, and refused
+(403) on everything else: other reads (`/v1/whoami` included), deck
+membership, nodes, edges, tasks, MCP and CalDAV. Clearance holds as for
+any token: it sees and reviews only the cards its clearance reaches.
+
+A token has at most one of `projector`, `readOnly`, `tasks`, `notes` and
+`reviews`: brain refuses to start with a token that has two, and the
+NixOS module refuses to build one.
+
 ### Provider access tokens (0.16)
 
 A person can also sign in at an OpenID provider and send its **access token**
@@ -1225,7 +1236,11 @@ in a card's decks. `GET /v1/decks/{ref}` of one answers 404.
 - `GET /v1/decks` answers `{"decks": [{id, kind, title, tags, cards}]}`,
   `cards` the number of its cards, by title. It lists every deck at once.
 - `GET /v1/decks/{ref}` answers `{"deck": {id, kind, title, tags}, "cards":
-  […], "next_cursor"}`; a record that contains no card answers with none.
+  […], "next_cursor"}`. Since 0.19.1 `{ref}` names only a deck by the
+  rule above, as the caller sees it: a record that contains no card it
+  sees answers 404, as an unknown id does, so the route tells no more of
+  which records exist than `GET /v1/decks` does. Adding a card
+  (membership, below) still makes a deck of any record.
 - `GET /v1/cards` answers `{"cards": […], "next_cursor"}`: every card,
   what a review client loads.
 
@@ -1264,8 +1279,9 @@ writes many and none ever changes. `POST /v1/reviews` takes `{"reviews":
 | `duration_ms` | how long it took, a whole number of milliseconds |
 | `mode` | how it was made, at most 64 characters on one line |
 
-No other field is taken (400). A card that is hidden, deleted or unknown
-is refused alike (404), one of another kind with 400. brain records who
+No other field is taken (400). A card that is hidden, deleted or unknown,
+or a record that is not a flashcard, is refused alike (404; before 0.19.1
+a record of another kind answered 400). brain records who
 wrote it (`created_by`) and when it came (`received_at`). The answer is
 `{"reviews": […]}` in the order sent, each review as read below.
 
@@ -1283,7 +1299,8 @@ reviews of the cards the caller sees, in the order brain received them
 duration_ms, mode, created_by, created_by_title, received_at}`; at most
 `limit` (default 100, at most 200). `after=0`, the default, starts from the
 first; ask again with `cursor` for what came since. `card=REF` keeps one
-card's reviews. Cursors are safe as the change feed's are (§6): reviews
+card's reviews; a `REF` that names no flashcard the caller sees (a record
+of another kind included, since 0.19.1) answers 404. Cursors are safe as the change feed's are (§6): reviews
 are written under the writers' lock, so none becomes visible behind a
 cursor already given. The cursors have gaps: reviews of cards hidden
 from the caller, and rolled-back writes; so a caller sees that reviews it
@@ -1292,8 +1309,9 @@ reviews with it; one that becomes visible later brings its reviews behind
 the cursor, seen only from `after=0`.
 
 Who may write. Writing a review asks what adding an edge asks (§4): a
-token for the general routes (a read-only, task, note or projector token
-is refused, 403) that sees the card, whatever its trust. A review, like a
+token for the general routes or a review token (a read-only, task, note
+or projector token is refused, 403) that sees the card, whatever its
+trust. A review, like a
 link, says something about the card and changes nothing on it. Nothing
 changes or removes a review but a purge of its card (`schema.md`), which
 removes it with the card; the database refuses the rest, even to its
@@ -1330,8 +1348,9 @@ runs at once can both make the same deck.
 
 There are no MCP tools for decks or reviews: a chatbot adds a card with
 `brain_add` and puts it in a deck with `brain_link` (`contains`). A
-read-only token reads decks, cards and reviews; a task or note token
-does not (403).
+read-only token reads decks, cards and reviews; a review token (0.19.1,
+§2) reads them and writes reviews and nothing else; a task or note token
+does neither (403).
 
 ## Known limits
 
