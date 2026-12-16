@@ -682,7 +682,7 @@ first, each node once with its state now, and the cursor to ask from next:
 - A node event also needs a visible revision at the time of the write.
   Link and unlink events require clearance for **both** endpoints now
   and at the time of the event. For edge events predating
-  `012-change-clearance.sql`, only fully cleared readers can replay them:
+  `011-change-clearance.sql`, only fully cleared readers can replay them:
   no old endpoint tags were saved.
 
 ## 7. MCP

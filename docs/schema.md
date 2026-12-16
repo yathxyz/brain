@@ -102,7 +102,7 @@ These were each tested.
   transaction with `SET LOCAL`), and the times from the clock. A write
   without it fails. Supplied values are overwritten; an import that needs
   the original time sets `occurred_at`.
-- **Feed events have clearance too.** `012-change-clearance.sql` requires
+- **Feed events have clearance too.** `011-change-clearance.sql` requires
   read access both now and at the write: a node event names its revision, and
   new edge events record the tags of both live endpoints. An old edge event
   without that evidence is shown only to callers cleared for every hiding
