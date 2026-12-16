@@ -4,8 +4,9 @@ Status: v1 running on the deployment's server; tasks, the change feed and CalDAV
 0.3, note projection in 0.4, the title finder and read-only tokens in 0.5,
 task tokens in 0.6, alarms on CalDAV tasks in 0.7, tasks anyone cleared works
 on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
-in 0.11, note tokens in 0.14, and UTC creation-time task IDs (with numeric
-aliases) in 0.15 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
+in 0.11, note tokens in 0.14, UTC creation-time task IDs (with numeric
+aliases) in 0.15, the memory log in 0.18, and decks and card reviews in 0.19
+(`API.md`, the contract with clients). The schema is `../src/migrations/`,
 which the service (`../nix/server.nix`, deployed by computer's
 `modules/brain.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
@@ -70,6 +71,22 @@ Decisions taken:
    A line's retry key is in `line_key`, not `identifier`, with its writer
    and the records it was about as sent; no route reads it. The migration
    stops on any `line:` identifier a writer gave a record before it.
+6. **A deck is an edge, a review a row** (migration 014). A deck is any
+   record with a live `contains` edge to a flashcard, so a card is in as
+   many decks as it has such edges, and a membership has an edge's trust,
+   history and rules. A review is a row of `review`, not a node: a review
+   client writes many, and none changes, so none needs a revision, tags or
+   links. It names its card (`card_id`, deleted with it by a purge), the
+   grade as sent (−2 to 4), the client's time and its own UUID, unique
+   per writer (`created_by`, `id`): the key that makes a resend store
+   nothing, which tells no writer of another's ids. `seq` is the primary
+   key. Its writer and arrival time are the database's, as for every
+   write. Row-level security shows a review to whoever sees its card,
+   writes one only for a live flashcard the writer sees, and has no policy
+   to update or delete one; a trigger refuses both to the roles that
+   bypass it, but for the cascade of a card's purge. `seq` orders them for
+   the reviews' cursor, safe because the service writes them under the
+   writers' lock (`docs/API.md` §14).
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,
