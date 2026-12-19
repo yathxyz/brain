@@ -117,6 +117,41 @@ def service(service_config):
         yield url
 
 
+@pytest.fixture(scope="module")
+def module_api(cluster, service_config, request):
+    """As api, on a database and service of the test module's own: for tests
+    that need to know what the memory log holds, which the session's shared
+    database does not tell them."""
+    db = "brain_" + request.module.__name__.rpartition(".")[2]
+    cluster["psql"](f"CREATE DATABASE {db} OWNER brain")
+    cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)
+    config = {**service_config, "database": f"host={cluster['sockets']} dbname={db} user=brain"}
+    brain_server.migrate(config)
+    # make_server points the change feed's listener at this database: point it back after.
+    listening = dict(brain_server.LISTEN_DATABASE)
+    try:
+        with brain_server.make_server(config) as server, serving(server) as url:
+            yield client(url, config)
+    finally:
+        brain_server.LISTEN_DATABASE.clear()
+        brain_server.LISTEN_DATABASE.update(listening)
+
+
+def client(url, config=None):
+    class Api:
+        def __call__(self, method, path, **kwargs):
+            return request(url, method, path, **kwargs)
+
+        def ok(self, method, path, **kwargs):
+            response = request(url, method, path, **kwargs)
+            assert 200 <= response.status < 300, (response.status, response.body)
+            return response.json() if response.body else None
+
+    api = Api()
+    api.url, api.config = url, config
+    return api
+
+
 class Response:
     def __init__(self, status, headers, body):
         self.status, self.headers, self.body = status, headers, body
@@ -148,17 +183,5 @@ def request(url, method, path, *, token="owner", body=None, headers=None, basic=
 @pytest.fixture
 def api(service):
     """api(method, path, ...) -> Response; .ok(...) asserts a 2xx and returns the JSON."""
-
-    class Api:
-        url = service
-
-        def __call__(self, method, path, **kwargs):
-            return request(service, method, path, **kwargs)
-
-        def ok(self, method, path, **kwargs):
-            response = request(service, method, path, **kwargs)
-            assert 200 <= response.status < 300, (response.status, response.body)
-            return response.json() if response.body else None
-
-    return Api()
+    return client(service)
 
