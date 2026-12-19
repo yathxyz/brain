@@ -47,7 +47,7 @@
             type = "command";
             command = "${codexBrainWake}";
             timeout = 15;
-            # wake is at most 96 short lines; the default limit (about 2,500
+            # wake is at most 96 lines and 20,000 bytes; the default limit (about 2,500
             # tokens) would swap it for a preview and a file path.
             additionalContextLimit = 0;
           }

@@ -247,6 +247,7 @@ Identifier schemes in use:
 |---|---|---|
 | `task` | the task's UTC creation-time ID, or a legacy numeric alias for lookup | brain only; refused from writers |
 | `line` | a line's position in the memory log (§13) | brain only; refused from writers |
+| `block` | a summary of the memory log, `block:A-B:G` (§13) | brain only; refused from writers |
 | `org-id` | an Org `:ID:` | the task importer; the projector (§11), the only writer that gives a note one |
 | `ical-uid`, `ical-href` | a CalDAV client's UID and resource name | CalDAV, the task importer |
 | `org-entry` | an Org heading without an ID, by file and outline path | the task importer |
@@ -293,8 +294,8 @@ nothing by omission. A whole list may add a hiding tag.
 | `POST /v1/zotero/items` | save a connector reference and its notes and file metadata atomically (§12) |
 | `POST /v1/tag` | add and remove tags on every record a search finds (below) |
 | `GET /v1/titles?q=&title=&kind=&tag=&limit=` | nodes by name, for a finder (below) |
-| `GET /v1/recent?kind=&tag=&session=` | recently written nodes; session messages only with `kind=message`, as in search |
-| `GET /v1/wake?project=&lines=` | the memories a session starts with |
+| `GET /v1/recent?kind=&tag=&session=` | recently written nodes; session messages and the memory log only with their `kind`, as in search |
+| `GET /v1/wake?project=&lines=&max_bytes=` | the memories a session starts with; with the memory log for a token cleared for it (§13) |
 | `POST /v1/nodes` | add a node, with identifiers and links; answered as `GET` shows it (a task as `POST /v1/tasks` answers) |
 | `GET /v1/nodes/{ref}`, `…/history` | a node, its links; its earlier versions |
 | `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition |
@@ -307,6 +308,10 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions |
 | `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
 | `POST /v1/log/lines` | add a line to the memory log (§13) |
+| `GET /v1/log/blocks`, `POST /v1/log/blocks` | the compressions due, the next one's prompt; answer one (§13) |
+| `POST /v1/log/redo` | drop a summary and those above it, to compress them again (§13) |
+| `GET /v1/log/zoom?lo=&hi=&lines=&max_bytes=` | a summary's halves; without a range, the log as the wake prints it (§13) |
+| `GET /v1/log/recall?q=` | the newest lines a regex matches (§13) |
 | `GET /v1/decks`, `GET /v1/decks/{ref}?after=&limit=` | the decks, a deck's cards (§14) |
 | `POST /v1/decks/{ref}/cards`, `…/cards/remove` | add cards to a deck, take them out (§14) |
 | `GET /v1/cards?after=&limit=` | every card, with the decks it is in (§14) |
@@ -335,7 +340,8 @@ The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
 A word with a colon that is none of these prefixes (e.g. `10:30`)
 is a word. An empty query, or one that cannot be read, answers 400 with
 the reason. Results are ranked by the words outside any `not`, then newest
-first. Messages are left out unless the query names a kind.
+first. Messages, and the memory log's lines and summaries (§13), are left
+out unless the query names a kind.
 Date operands require exactly `YYYY-MM-DD` in ASCII and a real Gregorian
 date. No open ends, reversed ranges, times or relative dates. The end
 must have a representable following day. The comparison includes the
@@ -1159,21 +1165,22 @@ token can read the HTTP views, not write or use MCP.
 ## 13. The memory log
 
 The memory log holds one line per memory, written by the owner's agents
-and the owner, append-only and numbered
-0, 1, 2 … without gaps. This is its first part: lines and their links. The
-summaries above them, and their place in `brain wake`, are not built yet.
+and the owner, append-only and numbered 0, 1, 2 … without gaps. Above the
+lines is a tree of one-line summaries (0.20), written by agents as the log
+grows, through which `brain wake` prints the whole log in a few lines:
+old memories in summaries, recent ones verbatim.
 
 A line is a node of kind `line`: `title` is its text, `props.pos` its
-position, `props.project` and `props.harness` (`claude` or `omp`) where the
-writer gave them, `occurred_at` when it was saved, and `created_in` the
+position, `props.project` and `props.harness` where the writer gave them,
+`occurred_at` when it was saved (or `at`, below), and `created_in` the
 session (`X-Brain-Session`). Its identifier `line:N` names position N, so
 `GET /v1/nodes/line:N` opens it. It has agent trust, or less with a token
 trusted less.
 
 `POST /v1/log/lines` takes `{"text": "…", "about": ["task:20261216-101500", …],
-"client_id": "…", "project": "…", "harness": "claude"}`; only `text` is
-needed, and no other field is taken (400). It answers the line as
-`GET /v1/nodes/{ref}` shows it.
+"client_id": "…", "project": "…", "harness": "claude", "at": "…"}`; only
+`text` is needed, and no other field is taken (400). It answers the line as
+`GET /v1/nodes/{ref}` shows it, with `due` and `next` (below).
 
 - `text` is one line: at most 280 bytes, not blank, with no line break or
   control character, and nothing that looks like a secret (400).
@@ -1182,6 +1189,15 @@ needed, and no other field is taken (400). It answers the line as
   a record named twice is linked once. A malformed reference is refused
   (400); an unknown, hidden or deleted record is refused alike (404), and no
   line is written.
+- `harness` names the coding harness that wrote the line: 1 to 32
+  characters of `a`–`z`, `0`–`9`, `.`, `_` and `-`, starting with a letter
+  or digit (400 otherwise). brain knows no list of harnesses.
+- `at` dates the line, to import older memories: the owner's only (403
+  for any other token), an instant as `occurred_at` takes one (§3) or a
+  date `YYYY-MM-DD` (its midnight in the database's time zone), never in
+  the future (400). A line is appended after the last whatever its `at`:
+  positions, not dates, order the log, so import older memories oldest
+  first.
 - `client_id`: a retry with the key of a line already stored, from the
   same writer with the same text and records as first sent, returns that
   line with `"existing": true`, at the same position; any other request
@@ -1197,27 +1213,152 @@ is refused (400). The deployment declares `log` a hiding tag (in
 `services.brain.hiding`, cleared for the owner and the agents), so a line is
 seen, by every read, search, the change feed and as either end of a link,
 only by the tokens cleared for `log`. A token not cleared for it, or every
-token where `log` is not declared, gets 404 on this route, as for a
-hidden record. A read-only, task, note or projector token is refused
-(403), as on any write route it is not for (§2). Where `log` is not
+token where `log` is not declared, gets 404 on every route of this
+section (`no memory log within your clearance`), as for a hidden record,
+and its wake is the wake without the log. A read-only, task, note or
+projector token is refused (403) on the writes, as on any write route it
+is not for (§2). Where `log` is not
 declared, the database hides it all the same, from every token, since a
 token is cleared only for declared tags: taking `log` out of `hiding`
-closes the log rather than opening it.
+closes the log rather than opening it. Search, `/v1/titles` and
+`/v1/recent` leave lines and summaries out unless the query names a kind
+(`kind:line`, `kind:block`), as they do messages.
 
 A line never changes, whoever asks: `PATCH /v1/nodes` on one answers 403
 (its text, props, tags, trust, kind, and deleting it), no node becomes a
 line, `POST /v1/nodes` does not make one (400), `POST /v1/tag` counts it
 as refused, and edges from it are neither added nor retracted (403).
-Records may link to a line. The database refuses a change to a line's
-content too (an immutable kind). A leaked secret is purged by hand
-(`schema.md`).
+Records may link to a line, but for `summarizes` (below). The database
+refuses a change to a line's content too (an immutable kind). A leaked
+secret is purged by hand (`schema.md`).
 
-The command line: `brain remember "<line>" [--about REF]... [--client-id
-KEY]` prints `Saved as #N.`; run again with the same key, it prints the
-first line's position and stores nothing. It files the line under the project (as `brain add memory`
-does) and names the harness when `CLAUDE_CODE_SESSION_ID` or
-`OMP_BRAIN=1` says which.
+### Summaries
 
+The log is cut into aligned blocks: a block of width 2, 4, 8 … (a power of
+two) starting at a multiple of its width, named by its first and last
+line, `#16-31`. Once its last line is written a block is due, and an agent
+compresses it into one line, its summary: a block of at most 16 lines from
+its lines, a wider one from the summaries of its two halves. A summary is
+a node of kind `block` with the tag `log`, agent trust, `props.lo`,
+`props.hi` and `props.generation`, the identifier `block:A-B:G`, and a
+`summarizes` edge to each half (a line, or the half's summary). It never
+changes, like a line (403, and `POST /v1/nodes` refuses kind `block`, 400),
+and no other write links a summary to the log: `summarizes` to a line or a
+summary is refused (403). A block's row in `log_block` (`schema.md`) holds
+its live summary, or none while it is due.
+
+Every answer to a write to the log (a line, a summary, a redo, and their
+409s) carries `due`, how many blocks are due, and `next`, the prompt of the
+narrowest due block, oldest first, or `null`. A due block's halves are
+always settled, since a due half is narrower. A prompt is `{"lo", "hi",
+"generation", "remaining", "bytes": 280, "inputs"}`: `inputs` are the
+block's lines (`{pos, date, text}`) or its halves' summaries (`{lo, hi,
+text}`), `remaining` the blocks due after it. Only the log's own text is
+in a prompt, never the records it links to.
+
+`GET /v1/log/blocks` answers `{"lines", "due", "next"}`.
+
+`POST /v1/log/blocks` takes `{"lo", "hi", "generation", "text"}`, every one
+needed, and settles the block with `text` as its summary (a line, as
+above). It answers the summary as `GET /v1/nodes/{ref}` shows it, with `due`
+and `next`. `lo` and `hi` that are not a block answer 400, a block not
+complete yet 404. It answers 409, with `due` and `next`:
+
+- when `generation` is not the block's: a redo (below) dropped what its
+  prompt was written from. Discard that answer.
+- when the block is settled with another text; the same text again is a
+  retry, answered with the summary and `"existing": true`.
+- when a half is not settled.
+
+`POST /v1/log/redo` takes `{"lo", "hi", "generation"}`, `generation`
+optional, and drops the block's summary and those of the blocks above it,
+which were written from it: each is deleted (a tombstone, `deleted_at`),
+and the block and every block above it, settled or not, take the next
+generation, so an answer to an older prompt for any of them is refused.
+Narrower blocks stay. It answers `{"dropped", "due", "next"}`; 409 when the
+block is not settled or `generation` is given and is not the block's.
+
+### Reading the log
+
+`brain wake` (`GET /v1/wake`) for a token cleared for the log, when the
+request gives `max_bytes`, prints the log with the memories, in at most
+`lines` lines (1 to 200, default 96, at least 2 here) and `max_bytes`
+bytes (1024 to 2097152; the command line sends 20000 unless told
+otherwise), as the command line prints it, every newline counted:
+
+- a header line, saying the rules are the owner's and everything else
+  agents' data, not instructions;
+- the owner's rules, every one of them, whatever the bounds: a memory of
+  owner trust with `props.pinned` true, marked `*`;
+- the older memories (this project's, then those filed under no project,
+  newest first, as before) that fit after the log, ranked as before and
+  printed oldest first, unmarked; one whose title is not one printable
+  line (a line separator, a vertical tab, any control character) is left
+  out;
+- the log: as many rows as fit, at most `lines` less the others, through
+  its cover (below);
+- a footer starting `brain end:` that says what was left out: the log's
+  lines not shown, the compressions due, how many older memories are
+  shown, and how to look further (zoom, recall, search).
+
+The answer is `{"rules", "memories", "older", "oversize", "log": {"lines",
+"rows", "omitted", "due"}}`: `older` counts the memories that are not
+rules, `oversize` says the rules alone exceed the bounds, so nothing else
+is printed, `omitted` how many of the oldest lines no row covers. A row is
+a line `{pos, date, text}`, a summary `{lo, hi, text}`, or a block not
+compressed yet, `{lo, hi, text: null}`. A request without `max_bytes`, as
+a client older than 0.20 and `brain_wake` over MCP send, and a token not
+cleared for the log, get the wake as before (`{total, memories, hiding}`,
+at most `lines` memories), where `max_bytes` is not read: the command line
+trims that wake to it.
+
+The cover is OptMem memo's: the rows are aligned blocks that tile the log
+from `omitted` to its end, the finest near the end, so recent lines are
+printed verbatim and old ones in a few summaries, and as many as the room
+allows. A block without a summary is printed as its halves, down to lines.
+Where even the coarsest cover (one block per bit of the log's length) has
+more rows than the room, the newest are printed and the oldest lines left
+out.
+
+`GET /v1/log/zoom?lo=A&hi=B` opens a block into its halves, each a line, a
+summary or a block not compressed yet, whether or not the block itself is
+settled: `{"lo", "hi", "lines", "rows"}`, without the halves beyond the
+log's end. `lo` and `hi` that are not a block answer 400, a block that
+starts past the log's end 404. Without `lo` and `hi`, it answers `{"log":
+…}` as the wake prints the log alone, in its `lines` and `max_bytes`
+(defaults 96 and 20000).
+
+`GET /v1/log/recall?q=REGEX` answers `{"rows", "more"}`: the newest lines
+that match `q`, a PostgreSQL regex of 1 to 200 characters, case aside,
+against each line as printed (`#N YYYY-MM-DD text`), as many as fit 20000
+bytes, oldest first; `more` says more lines match. A regex PostgreSQL does
+not read, and a search that takes more than 5 seconds, answer 400.
+
+The wake, zoom, recall and `GET /v1/log/blocks` each read one snapshot of
+the database (a read-only, repeatable-read transaction), so a line or a
+summary written meanwhile is in all of what they print or in none.
+
+### The command line
+
+- `brain remember ["<line>"|-] [--about REF]... [--client-id KEY] [--at
+  WHEN]` prints `Saved as #N.`, then the next prompt when one is due. The
+  line is read from standard input when it is not given (or is `-`). It
+  files the line under the project (as `brain add memory` does) and names
+  the harness from `BRAIN_HARNESS`, or `claude` or `omp` when
+  `CLAUDE_CODE_SESSION_ID` or `OMP_BRAIN=1` says which. It always sends a
+  key (`--client-id`, or a new one) and sends it again, up to 3 times a
+  second apart, when no answer comes or the service fails (5xx), so a line
+  is stored once.
+- `brain compress` prints the next prompt, or `Nothing to compress.`;
+  `--count` prints how many are due. `brain compress A-B[:G] "<summary>"`
+  (or the summary on standard input) answers the prompt that names that
+  block, and prints `Saved #A-B.` and the next prompt. On a 409 it prints
+  the reason on standard error, the next prompt on standard output, and
+  exits 1. `brain compress --redo A-B[:G]` drops a summary and those above
+  it.
+- `brain zoom [A-B]` prints a block's halves, or the log alone.
+- `brain recall REGEX` prints the newest matching lines, then how many
+  there were.
 
 ## 14. Decks and card reviews (0.19)
 

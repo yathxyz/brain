@@ -5,8 +5,8 @@ Status: v1 running on the deployment's server; tasks, the change feed and CalDAV
 task tokens in 0.6, alarms on CalDAV tasks in 0.7, tasks anyone cleared works
 on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
 in 0.11, note tokens in 0.14, UTC creation-time task IDs (with numeric
-aliases) in 0.15, the memory log in 0.18, and decks and card reviews in 0.19
-(`API.md`, the contract with clients). The schema is `../src/migrations/`,
+aliases) in 0.15, the memory log in 0.18, decks and card reviews in 0.19,
+and the memory log's tree in 0.20 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
 which the service (`../nix/server.nix`, deployed by computer's
 `modules/brain.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
@@ -43,7 +43,9 @@ Decisions taken:
    instead of storing every edge as a node. Simpler joins everywhere.
 2. **Versioning now.** `revision` keeps each node's superseded content; the
    node row is always current. Immutable kinds (`message`, `summary`,
-   `line`) refuse changes and so never use it.
+   `line`, `block`) refuse changes and so never use it; only their
+   tombstone may change, which the service does for a `block` alone, when
+   a redo drops it (`block` is not versioned).
 3. **`tags text[]`** on every node (0.9, migration 006; before it a
    `scope ltree` with fixed roots). Tags are free words, and the schema
    knows none of them (migration 007 moved this deployment's records from
@@ -71,6 +73,16 @@ Decisions taken:
    A line's retry key is in `line_key`, not `identifier`, with its writer
    and the records it was about as sent; no route reads it. The migration
    stops on any `line:` identifier a writer gave a record before it.
+   The summaries over the lines (migration 015) are immutable `block`
+   nodes, `summarizes` edges to their halves and the identifier
+   `block:A-B:G`; the table `log_block` holds a row for every complete
+   aligned block, `(width, lo)`, with its `generation` and its live
+   summary (`live_id`), NULL while it is due. The line that completes a
+   block adds its row, the migration added those of the lines before it,
+   and a redo bumps the generation and clears `live_id`. Its rows are
+   under row-level security like the lines they cover: a row is seen only
+   where line `lo` is. The migration stops on any `block:` identifier a
+   writer gave a record before it.
 6. **A deck is an edge, a review a row** (migration 014). A deck is any
    record with a live `contains` edge to a flashcard, so a card is in as
    many decks as it has such edges, and a membership has an edge's trust,
@@ -318,5 +330,6 @@ Chatbots without a shell reach brain through the public gateway
   deleting `embedding`, `revision`, `identifier`, `edge`, then `node` rows,
   after checking every match was a message with no outgoing edges; then the
   sessions were re-imported with broader redaction. Not yet a command.
-- The summary tree (OptChat-style) and embeddings, which are `summary` nodes,
-  `summarizes` edges and `embedding` rows: data, not schema.
+- Summaries of other records than the memory log's (OptChat-style) and
+  embeddings, which are `summary` nodes, `summarizes` edges and `embedding`
+  rows: data, not schema. The memory log's tree is built (5).
