@@ -25,6 +25,7 @@ import unicodedata
 import uuid
 from collections import OrderedDict
 from contextlib import closing
+from itertools import islice
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,7 +80,7 @@ HARNESS = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
 RAW_WIDTH = 16
 # What recall prints at most, and how long its search may take.
 RECALL_BYTES = 20000
-RECALL_TIMEOUT = "5s"
+RECALL_SECONDS = 5
 # Identifier schemes brain mints itself (migrations/012-task-time-ids.sql, 013-memory-log.sql, 015-memory-tree.sql).
 MINTED_SCHEMES = ("task", "line", "block")
 CLIENT_ID_LIMIT = 200
@@ -1219,11 +1220,17 @@ def log_cleared(caller):
         raise Fail(404, "no memory log within your clearance")
 
 
+def one_line(text):
+    """Whether TEXT prints as one line: no line break of any kind (U+2028
+    and vertical tab included) and no control character."""
+    return text.splitlines() == [text] and not any(unicodedata.category(c) == "Cc" for c in text)
+
+
 def line_text(body):
     text = text_field(body, "text", MAX_REQUEST, True)
     if not text.strip():
         raise Fail(400, "a line needs text")
-    if text.splitlines() != [text] or any(unicodedata.category(c) == "Cc" for c in text):
+    if not one_line(text):
         raise Fail(400, "a line is one line of text, with no line breaks or control characters")
     if len(text.encode()) > LINE_BYTES:
         raise Fail(400, f"a line is at most {LINE_BYTES} bytes")
@@ -1327,11 +1334,15 @@ def remember(cur, caller, query, body):
     return {**node_details(cur, fetch_node(cur, nid)), **log_state(cur)}
 
 
+def due_count(cur):
+    cur.execute("SELECT count(*) AS due FROM log_block WHERE live_id IS NULL")
+    return cur.fetchone()["due"]
+
+
 def log_state(cur):
     """How many blocks are due, and the prompt of the next: the narrowest,
     then the oldest. Its halves are settled, since a due half is narrower."""
-    cur.execute("SELECT count(*) AS due FROM log_block WHERE live_id IS NULL")
-    due = cur.fetchone()["due"]
+    due = due_count(cur)
     cur.execute("SELECT width, lo, generation FROM log_block WHERE live_id IS NULL ORDER BY width, lo LIMIT 1")
     row = cur.fetchone()
     return {"due": due, "next": row and compress_prompt(cur, row, due - 1)}
@@ -1464,6 +1475,168 @@ def log_blocks(cur, caller, query, body):
     log_cleared(caller)
     cur.execute(LOG_LENGTH)
     return {"lines": cur.fetchone()["lines"], **log_state(cur)}
+
+
+# --- the memory log's views -------------------------------------------------
+# The wake, zoom and recall read the log through its tree: old lines in a few
+# summaries, recent ones verbatim (cover). Each reads one snapshot (SNAPSHOT_READS).
+
+def tiles(end, split, roots):
+    """The aligned blocks, as [lo, hi) pairs, that tile ROOTS short of END,
+    newest first: one SPLIT says to open is opened into its halves. A
+    generator, so a caller that needs the newest few never walks the rest."""
+    stack = list(roots)
+    while stack:
+        lo, hi = stack.pop()
+        if lo >= end:
+            continue
+        if split(lo, hi):
+            mid = (lo + hi) // 2
+            stack += [(lo, mid), (mid, hi)]
+        else:
+            yield lo, hi
+
+
+def coarse(lines, alpha, live, limit):
+    """At most LIMIT blocks, newest first, of OptMem memo's _cover of LINES
+    lines, which keeps a block whole while its size is at most ALPHA times
+    its age, with one more reason to open one: it is not settled (LIVE)."""
+    root = 1
+    while root < lines:
+        root *= 2
+
+    def split(lo, hi):
+        size = hi - lo
+        return size > 1 and (hi > lines or size > alpha * (lines - lo) or not live(lo, hi))
+    return list(islice(tiles(lines, split, [(0, root)]), limit))
+
+
+def cover(lines, budget, live):
+    """The blocks the log is printed in, at most BUDGET of them, oldest first
+    as [lo, hi) pairs, and how many of the oldest lines they leave out: the
+    finest near the end, so recent memories stay verbatim and old ones
+    collapse. LIVE(lo, hi) says whether a block is settled; one that is not
+    is printed as its halves. With every block settled this is memo's cover,
+    but where even the coarsest cover has more than BUDGET blocks: then the
+    newest BUDGET, and the lines before them are left out."""
+    if lines <= budget:
+        return [(pos, pos + 1) for pos in range(lines)], 0
+    newest = coarse(lines, 1, live, budget + 1)
+    if len(newest) > budget:
+        kept = newest[:budget][::-1]
+        return kept, kept[0][0] if kept else lines
+    lo, hi = 0.0, 1.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if len(coarse(lines, mid, live, budget + 1)) > budget:
+            lo = mid
+        else:
+            hi = mid
+    out = coarse(lines, hi, live, budget + 1)[::-1]
+    # Sizes jump in powers of two, so alpha alone can leave rows unused:
+    # open the newest block while its halves, each opened down to settled
+    # blocks or lines, still fit.
+    while len(out) < budget:
+        i = max((i for i, (a, b) in enumerate(out) if b - a > 1), default=None)
+        if i is None:
+            break
+        a, b = out[i]
+        mid = (a + b) // 2
+        halves = list(islice(tiles(b, lambda x, y: y - x > 1 and not live(x, y), [(a, mid), (mid, b)]),
+                             budget - len(out) + 2))
+        if len(out) - 1 + len(halves) > budget:
+            break
+        out[i:i + 1] = halves[::-1]
+    return out, 0
+
+
+class LogView:
+    """The memory log as one read sees it: its length, and its lines and
+    settled blocks, each looked up by its key, once."""
+
+    def __init__(self, cur):
+        self.cur = cur
+        cur.execute(LOG_LENGTH)
+        self.lines = cur.fetchone()["lines"]
+        self.blocks = {}  # (lo, hi): the block's live summary, or None
+        self.rows = {}  # (lo, hi): its row, as brain_format.log_row prints it
+
+    def live(self, lo, hi):
+        if (lo, hi) not in self.blocks:
+            self.cur.execute("SELECT live_id FROM log_block WHERE width = %s AND lo = %s", (hi - lo, lo))
+            row = self.cur.fetchone()
+            self.blocks[lo, hi] = row and row["live_id"]
+        return self.blocks[lo, hi] is not None
+
+    def render(self, ranges):
+        """The rows of RANGES, [lo, hi) pairs: a line, a settled block, or a
+        block not compressed yet (its text None)."""
+        lines = [lo for lo, hi in ranges if hi - lo == 1 and (lo, hi) not in self.rows]
+        if lines:
+            self.cur.execute(LINE_ROWS + " AND (props->>'pos')::int = ANY(%s::int[])", (lines,))
+            self.rows.update(((row["pos"], row["pos"] + 1), row) for row in self.cur.fetchall())
+        blocks = [r for r in ranges if r[1] - r[0] > 1 and r not in self.rows and self.live(*r)]
+        if blocks:
+            self.cur.execute("SELECT id, title FROM node WHERE id = ANY(%s::uuid[])", ([self.blocks[r] for r in blocks],))
+            titles = {row["id"]: row["title"] for row in self.cur.fetchall()}
+            self.rows.update(((lo, hi), {"lo": lo, "hi": hi - 1, "text": titles[self.blocks[lo, hi]]})
+                             for lo, hi in blocks)
+        return [self.rows.get((lo, hi)) or {"lo": lo, "hi": hi - 1, "text": None} for lo, hi in ranges]
+
+
+def zoom(cur, caller, query, body):
+    """GET /v1/log/zoom?lo=A&hi=B: the two halves of a block, each a line, a
+    summary or not compressed yet, whether or not the block is settled;
+    without a range, the log as the wake prints it, without the rest."""
+    log_cleared(caller)
+    log = LogView(cur)
+    if "lo" not in query and "hi" not in query:
+        lines, max_bytes = wake_size(query)
+        rows, omitted = log_rows(log, lines - 1, max_bytes - WAKE_FOOTER_BYTES)
+        return {"log": {"lines": log.lines, "rows": rows, "omitted": omitted, "due": due_count(cur)}}
+    try:
+        lo, width = block_field({key: int(query.get(key, [""])[0]) for key in ("lo", "hi")})
+    except ValueError:
+        raise Fail(400, "lo and hi are the first and last line of a block") from None
+    if lo >= log.lines:
+        raise Fail(404, f"#{lo}-{lo + width - 1} is beyond the log: it holds {log.lines} lines")
+    mid = lo + width // 2
+    return {"lo": lo, "hi": lo + width - 1, "lines": log.lines,
+            "rows": log.render([(a, b) for a, b in ((lo, mid), (mid, lo + width)) if a < log.lines])}
+
+
+RECALL_PATTERN = 200
+
+
+def recall(cur, caller, query, body):
+    """GET /v1/log/recall?q=REGEX: the newest lines that match REGEX, case
+    aside, as they are printed (#N date text), that fit RECALL_BYTES, oldest
+    first, and whether there are more. It fetches no more lines than can
+    fit, and counts no others."""
+    log_cleared(caller)
+    pattern = query.get("q", [""])[0]
+    if not pattern or len(pattern) > RECALL_PATTERN:
+        raise Fail(400, f"q is a regex of 1 to {RECALL_PATTERN} characters")
+    cur.execute("SELECT set_config('statement_timeout', %s, true)", (f"{RECALL_SECONDS}s",))
+    # The shortest row, #0 YYYY-MM-DD x, is 16 bytes with its newline.
+    limit = RECALL_BYTES // 16 + 1
+    try:
+        # Checked on its own, as a log with no line would not read it.
+        cur.execute("SELECT '' ~* %s", (pattern,))
+        cur.execute(f"SELECT * FROM ({LINE_ROWS}) l WHERE '#' || pos || ' ' || date || ' ' || text ~* %s"
+                    " ORDER BY pos DESC LIMIT %s", (pattern, limit))
+        found = cur.fetchall()
+    except errors.InvalidRegularExpression as error:
+        raise Fail(400, f"q is not a regex brain reads: {error.diag.message_primary}") from None
+    except errors.QueryCanceled:
+        raise Fail(400, f"recall took more than {RECALL_SECONDS} seconds: narrow the regex") from None
+    rows, size = [], 0
+    for row in found:
+        size += len(brain_format.log_row(row).encode()) + 1
+        if size > RECALL_BYTES:
+            break
+        rows.append(row)
+    return {"rows": rows[::-1], "more": size > RECALL_BYTES}
 
 
 # --- decks and reviews --------------------------------------------------------
@@ -2254,34 +2427,118 @@ def recent(cur, caller, query, body):
     return {"results": cur.fetchall()}
 
 
+# A memory the owner pinned is a rule: it heads the wake, and only the
+# owner's supersedes edge hides it.
+PINNED = "coalesce(n.trust = 'owner' AND n.props->'pinned' = 'true'::jsonb, false)"
+WAKE_LIVE = (
+    "n.kind = 'memory' AND n.deleted_at IS NULL AND NOT EXISTS ("
+    " SELECT 1 FROM edge e WHERE e.dst = n.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
+    f"  AND (e.trust = 'owner' OR NOT {PINNED}))"
+)
+WAKE_ROWS = (
+    "SELECT id, title, trust, project, dated, pinned, rank FROM ("
+    " SELECT *, row_number() OVER (ORDER BY pinned DESC, here DESC, updated_at DESC) AS rank FROM ("
+    "  SELECT n.id, n.title, n.trust::text AS trust, n.props->>'project' AS project, n.updated_at,"
+    "   coalesce(n.occurred_at, n.created_at) AS dated,"
+    f"   {PINNED} AS pinned,"
+    "   coalesce(n.props->>'project' = %s, false) AS here"
+    f"  FROM node n WHERE {WAKE_LIVE}) candidates"
+    "  WHERE pinned OR here OR project IS NULL"
+    ") ranked WHERE {which}"
+)
+# The room the wake keeps for its footer, which is shorter.
+WAKE_FOOTER_BYTES = 512
+
+
+def wake_lines(query):
+    """The most lines a wake prints: 1 to MAX_LIMIT."""
+    try:
+        return max(1, min(MAX_LIMIT, int(query.get("lines", [WAKE_LINES])[0])))
+    except ValueError:
+        raise Fail(400, "lines must be a number") from None
+
+
+def wake_size(query):
+    """The most lines and bytes the memory log's wake prints: room for at
+    least a header and a footer."""
+    lines = wake_lines(query)
+    try:
+        max_bytes = int(query.get("max_bytes", [WAKE_BYTES])[0])
+    except ValueError:
+        raise Fail(400, "max_bytes must be a number") from None
+    if not 2 * WAKE_FOOTER_BYTES <= max_bytes <= MAX_REQUEST:
+        raise Fail(400, f"max_bytes is from {2 * WAKE_FOOTER_BYTES} to {MAX_REQUEST}")
+    return lines, max_bytes
+
+
 def wake(cur, caller, query, body):
     """The memories a session starts with: the owner's pinned ones, then this
     project's, then those filed under no project, newest first. Other
-    projects' memories and superseded ones are left to search."""
-    try:
-        lines = max(1, min(MAX_LIMIT, int(query.get("lines", [WAKE_LINES])[0])))
-    except ValueError:
-        raise Fail(400, "lines must be a number") from None
+    projects' memories and superseded ones are left to search. A caller
+    cleared for the memory log that asks for max_bytes gets the log too
+    (log_wake); one that does not, a client older than the log or MCP's
+    brain_wake, gets the wake as before."""
+    with_log = LOG_TAG in caller.clearance and "max_bytes" in query
+    lines, max_bytes = wake_size(query) if with_log else (wake_lines(query), None)
     project = query.get("project", [None])[0]
-    live = (
-        "n.kind = 'memory' AND n.deleted_at IS NULL AND NOT EXISTS ("
-        " SELECT 1 FROM edge e WHERE e.dst = n.id AND e.type = 'supersedes' AND e.retracted_at IS NULL)"
-    )
-    cur.execute(f"SELECT count(*) AS total FROM node n WHERE {live}")
+    cur.execute(f"SELECT count(*) AS total FROM node n WHERE {WAKE_LIVE}")
     total = cur.fetchone()["total"]
-    cur.execute(
-        "SELECT id, title, trust, project, dated, pinned, rank FROM ("
-        " SELECT *, row_number() OVER (ORDER BY pinned DESC, here DESC, updated_at DESC) AS rank FROM ("
-        "  SELECT n.id, n.title, n.trust::text AS trust, n.props->>'project' AS project, n.updated_at,"
-        "   coalesce(n.occurred_at, n.created_at) AS dated,"
-        "   coalesce(n.trust = 'owner' AND n.props->'pinned' = 'true'::jsonb, false) AS pinned,"
-        "   coalesce(n.props->>'project' = %s, false) AS here"
-        f"  FROM node n WHERE {live}) candidates"
-        "  WHERE pinned OR here OR project IS NULL"
-        ") ranked WHERE rank <= %s ORDER BY pinned DESC, dated",
-        (project, lines),
-    )
+    if with_log:
+        return log_wake(cur, lines, max_bytes, project, total)
+    cur.execute(WAKE_ROWS.format(which="rank <= %s ORDER BY pinned DESC, dated"), (project, lines))
     return {"total": total, "memories": cur.fetchall(), "hiding": cleared_hiding(caller)}
+
+
+def text_size(rows):
+    """(physical lines, bytes) of ROWS printed one under the other, each newline counted."""
+    return sum(row.count("\n") + 1 for row in rows), sum(len(row.encode()) + 1 for row in rows)
+
+
+def log_wake(cur, lines, max_bytes, project, total):
+    """The wake of a caller cleared for the memory log, at most LINES lines
+    and MAX_BYTES bytes as brain_format.wake prints it: a header, the owner's
+    rules (all of them), the older memories the log leaves room for, the log
+    through its cover and a footer. Once the log needs the room the older
+    memories go: they are being moved into the log."""
+    if lines < 2:
+        raise Fail(400, "a wake with the memory log has at least 2 lines: its header and its footer")
+    cur.execute(WAKE_ROWS.format(which="pinned ORDER BY dated"), (project,))
+    rules = cur.fetchall()
+    cur.execute(WAKE_ROWS.format(which="NOT pinned AND rank <= %s ORDER BY rank"), (project, lines))
+    older = cur.fetchall()
+    log = LogView(cur)
+    head_lines, head_bytes = text_size([brain_format.WAKE_HEADER, *map(brain_format.rule_row, rules)])
+    room_lines, room_bytes = lines - head_lines - 1, max_bytes - head_bytes - WAKE_FOOTER_BYTES
+    out = {"rules": rules, "memories": [], "older": total - len(rules), "oversize": room_lines < 0 or room_bytes < 0,
+           "log": {"lines": log.lines, "rows": [], "omitted": log.lines, "due": due_count(cur)}}
+    if out["oversize"]:
+        return out
+    rows, omitted = log_rows(log, room_lines, room_bytes)
+    out["log"].update(rows=rows, omitted=omitted)
+    log_lines, log_bytes = text_size([brain_format.log_row(row) for row in rows])
+    room_lines, room_bytes = room_lines - log_lines, room_bytes - log_bytes
+    # A title that is not one printable line could pass for more rows, a rule among them.
+    for memory in filter(lambda m: one_line(m["title"]), older):
+        size_lines, size_bytes = text_size([brain_format.memory_row(memory, " ")])
+        if size_lines > room_lines or size_bytes > room_bytes:
+            break
+        out["memories"].append(memory)
+        room_lines, room_bytes = room_lines - size_lines, room_bytes - size_bytes
+    out["memories"].sort(key=lambda m: m["dated"])
+    return out
+
+
+def log_rows(log, rows, room):
+    """The rows of the log through its cover (cover) for the most rows, at
+    most ROWS, that fit ROOM bytes, and how many of the oldest lines they
+    leave out. Bytes do not shrink with rows in step, so every budget is
+    tried from the most down; none fitting, no row."""
+    for budget in range(rows, 0, -1):
+        ranges, omitted = cover(log.lines, budget, log.live)
+        printed = log.render(ranges)
+        if text_size([brain_format.log_row(row) for row in printed])[1] <= room:
+            return printed, omitted
+    return [], log.lines
 
 
 # --- journal ---------------------------------------------------------------
@@ -3639,6 +3896,8 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("GET", "/v1/log/blocks", log_blocks),
     ("POST", "/v1/log/blocks", compress),
     ("POST", "/v1/log/redo", redo),
+    ("GET", "/v1/log/zoom", zoom),
+    ("GET", "/v1/log/recall", recall),
     ("GET", "/v1/decks", list_decks),
     ("GET", "/v1/decks/{ref}", deck_cards),
     ("POST", "/v1/decks/{ref}/cards", add_to_deck),
@@ -3652,6 +3911,8 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
 NOTE_ROUTES = (titles, show, add_node, edit_node)
 # What a review client reads and writes: decks, cards and their reviews.
 REVIEW_ROUTES = (list_decks, deck_cards, list_cards, list_reviews, add_reviews)
+# The reads of several queries that see one snapshot (connect).
+SNAPSHOT_READS = (wake, zoom, recall, log_blocks)
 
 
 def database_error(error):
@@ -3955,7 +4216,8 @@ class Handler(BaseHTTPRequestHandler):
             if "scope" in body or "scope" in query:
                 raise Fail(400, NO_SCOPE)
             session = (self.headers.get("X-Brain-Session") or "")[:200]
-            with connect(self.server.config) as conn, conn.transaction(), conn.cursor() as cur:
+            with connect(self.server.config, handler in SNAPSHOT_READS) as conn, conn.transaction(), \
+                    conn.cursor() as cur:
                 set_context(cur, self.server.config, caller.actor, caller.clearance, caller.trust, session)
                 if method != "GET" and handler not in (mcp, task_batch):
                     # MCP locks in dispatch; batches check their size first.

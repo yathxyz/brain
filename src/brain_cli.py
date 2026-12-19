@@ -57,6 +57,8 @@ import brain_zotero
 
 GUIDE = Path(__file__).resolve().parents[2] / "share" / "brain" / "guide.md"
 VERSION = "unpackaged"  # set by package.nix at install
+# The most bytes `brain wake` prints with the memory log, unless --max-bytes says otherwise.
+WAKE_BYTES = 20000
 
 
 class BrainError(Exception):
@@ -642,9 +644,16 @@ def command():
     p.add_argument("-n", "--limit", type=int, default=20)
 
     p = commands.add_parser("wake", help="the memories to start a session with")
-    p.add_argument("--lines", type=int, help="how many memories (default 96)")
-    p.add_argument("--max-bytes", type=int, help="drop the lowest-ranked lines to fit")
+    p.add_argument("--lines", type=int, help="at most this many lines (default 96)")
+    p.add_argument("--max-bytes", type=int, help=f"at most this many bytes (with the memory log: default"
+                   f" {WAKE_BYTES}; without it, the lowest-ranked lines are dropped to fit)")
     p.add_argument("--project", help="rank this project's memories first (default: the git repository)")
+
+    p = commands.add_parser("zoom", help="open a summary of the memory log into its halves; without one, the log")
+    p.add_argument("block", nargs="?", metavar="A-B", help="a summary's range, as the wake prints it")
+
+    p = commands.add_parser("recall", help="the newest lines of the memory log that match a regex, case aside")
+    p.add_argument("regex", help="a PostgreSQL regex, matched against each line as printed: #N YYYY-MM-DD text")
 
     remember = p = commands.add_parser("remember", help="add a line to the memory log: one line, at most 280 bytes")
     p.add_argument("line", nargs="?", help="the line; omitted or -, it is read from standard input")
@@ -929,9 +938,22 @@ def command():
             print(f"{'would retag' if out['dry_run'] else 'retagged'} {out['changed']} of {out['matched']} records"
                   + (f" ({', '.join(left)})" if left else ""))
     elif args.command == "wake":
-        out = client.call("GET", "/v1/wake", {"lines": args.lines, "project": args.project or project_name()})
+        out = client.call("GET", "/v1/wake", {"lines": args.lines, "project": args.project or project_name(),
+                                              "max_bytes": WAKE_BYTES if args.max_bytes is None else args.max_bytes})
         if not args.json:
             print(brain_format.wake(out, args.max_bytes))
+    elif args.command == "zoom":
+        query = {}
+        if args.block is not None:
+            lo, hi, _ = block_argument(args.block)
+            query = {"lo": lo, "hi": hi}
+        out = client.call("GET", "/v1/log/zoom", query)
+        if not args.json:
+            print(brain_format.zoom(out))
+    elif args.command == "recall":
+        out = client.call("GET", "/v1/log/recall", {"q": args.regex})
+        if not args.json:
+            print(brain_format.recall(out))
     elif args.command == "remember":
         body = {"text": stdin_text(remember, args.line), "about": args.about or [], "project": project_name(),
                 "harness": harness(), "client_id": str(uuid.uuid4()) if args.client_id is None else args.client_id, "at": args.at}
