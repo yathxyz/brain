@@ -2,15 +2,19 @@
 280 bytes at gap-free positions, never changed, seen only by the tokens
 cleared for the tag log, and `brain remember`."""
 
+import io
+import json
 import os
 import subprocess
 import sys
+import urllib.error
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 import pytest
 
+import brain_cli
 import brain_server
 from conftest import HIDING, SRC
 from test_cli import CLI
@@ -54,9 +58,11 @@ def test_a_request_names_no_tags_and_no_other_fields(api):
         assert (refused.status, refused.json()["error"]) == (400, "a line carries the log's tag, log, and no other")
     for field, value in (("kind", "note"), ("props", {"pos": 0}), ("trust", "owner"), ("identifiers", [])):
         assert remember(api, "a line with another field", **{field: value}).status == 400, field
-    assert remember(api, "a line from an unknown harness", harness="codex").status == 400
+    for harness in ("Claude", "-omp", "a b", "x" * 33, "", 7):
+        assert remember(api, "a line from a harness by another name", harness=harness).status == 400, harness
     saved = line(api, "a line with its project and harness", project="example", harness="omp")
     assert {k: saved["props"][k] for k in ("project", "harness")} == {"project": "example", "harness": "omp"}
+    assert line(api, "a line from codex", harness="codex-1.2_x")["props"]["harness"] == "codex-1.2_x"
 
 
 def test_positions_are_gap_free_under_concurrent_writers(api):
@@ -84,7 +90,10 @@ def test_a_retried_save_with_the_same_key_stores_once(api):
     # The same key for another line or other links is a conflict.
     for text, about in (("another line", [note["id"]]), ("saved once though sent twice", [])):
         refused = remember(api, text, client_id=key, about=about)
-        assert refused.json() == {"error": f"client_id {key} is another line's"} and refused.status == 409
+        state = api.ok("GET", "/v1/log/blocks")
+        assert refused.status == 409 and refused.json() == {
+            "error": f"client_id {key} is another line's", "due": state["due"], "next": state["next"]}
+
     # The checks still run on a retry.
     assert remember(api, "x" * 281, client_id=key).status == 400
     assert remember(api, "a line", client_id="").status == 400
@@ -101,8 +110,11 @@ def test_a_line_never_changes(api, service_config):
                        {"identifiers": [{"scheme": "doi", "value": f"10.1000/{uuid.uuid4()}"}]}):
             refused = api("PATCH", ref, token=token, body=change)
             assert refused.status == 403 and "never changes" in refused.json()["error"], (token, change)
-    # Nor by retagging what a search finds.
+    # Nor by retagging what a search finds (a search finds lines only when asked for them).
     out = api.ok("POST", "/v1/tag", body={"query": '"a line nobody may change"', "remove": ["log"], "add": ["x"]})
+    assert out["matched"] == 0, out
+    out = api.ok("POST", "/v1/tag", body={"query": 'kind:line and "a line nobody may change"',
+                                          "remove": ["log"], "add": ["x"]})
     assert (out["matched"], out["changed"], out["refused"]) == (1, 0, 1), out
     # Nor its links: none added from it, none retracted.
     [about] = saved["links"]
@@ -163,7 +175,8 @@ def test_a_token_not_cleared_for_log_sees_no_line(api):
     assert api.ok("GET", f"/v1/nodes/line:{pos}", token="agents")["id"] == nid
     assert [(link["rel"], link["id"]) for link in api.ok("GET", f"/v1/nodes/{note['id']}", token="agents")["links"]] \
         == [("subject of", nid)]
-    assert nid in str(api.ok("GET", "/v1/search?q=zebra+crossings", token="agents"))
+    assert nid in str(api.ok("GET", "/v1/search?q=zebra+crossings+kind:line", token="agents"))
+    assert nid not in str(api.ok("GET", "/v1/search?q=zebra+crossings", token="agents"))
     feed = api.ok("GET", f"/v1/changes?after={cursor}&limit=200", token="agents")["changes"]
     assert {"created", "linked"} <= {change["op"] for change in feed if nid in str(change)}
 
@@ -213,13 +226,20 @@ def test_a_line_is_about_at_most_four_records(api):
 
 @pytest.fixture
 def remember_cli(service, cluster, tmp_path):
-    def run(*args, token="owner", **env):
+    return cli(service, cluster, tmp_path)
+
+
+def cli(service, cluster, cwd):
+    """run(*args, token=, input=, **env): the brain command against SERVICE, its stdin INPUT or empty."""
+    def run(*args, token="owner", input=None, **env):
         environment = {key: value for key, value in os.environ.items()
-                       if key not in ("CLAUDE_CODE_SESSION_ID", "OMP_BRAIN", "BRAIN_SESSION", "WB_SESSION")}
+                       if key not in ("CLAUDE_CODE_SESSION_ID", "OMP_BRAIN", "BRAIN_SESSION", "WB_SESSION",
+                                      "BRAIN_HARNESS")}
         environment.update(BRAIN_URL=service, BRAIN_TOKEN_FILE=str(cluster["root"] / f"{token}.token"),
                            PYTHONPATH=str(SRC), BRAIN_PROJECT="example", **env)
         return subprocess.run([sys.executable, "-I", "-c", CLI, *args], capture_output=True, text=True,
-                              env=environment, cwd=tmp_path)
+                              env=environment, cwd=cwd, input=input,
+                              stdin=subprocess.DEVNULL if input is None else None)
     return run
 
 
@@ -228,13 +248,19 @@ def test_brain_remember(api, remember_cli):
     start = next_position(api)
     done = remember_cli("remember", "the CLI saves a line", "--about", f"task:{task['number']}",
                         token="agents", CLAUDE_CODE_SESSION_ID="s-1")
-    assert (done.returncode, done.stdout, done.stderr) == (0, f"Saved as #{start}.\n", "")
+    # Then the next compression's prompt, when one is due.
+    assert (done.returncode, done.stdout.split("\n")[0], done.stderr) == (0, f"Saved as #{start}.", "")
     shown = api.ok("GET", f"/v1/nodes/line:{start}")
     assert shown["props"] == {"pos": start, "project": "example", "harness": "claude"}
     assert shown["created_in"] == "claude-code:s-1" and shown["created_by_title"] == "agents@test"
     assert [(link["rel"], link["id"]) for link in shown["links"]] == [("about", task["id"])]
     done = remember_cli("remember", "a line from omp", OMP_BRAIN="1")
     assert done.returncode == 0 and api.ok("GET", f"/v1/nodes/line:{start + 1}")["props"]["harness"] == "omp"
+    done = remember_cli("remember", "-", input="a line from codex, on stdin\n", OMP_BRAIN="1", BRAIN_HARNESS="codex")
+    assert done.returncode == 0, done.stderr
+    shown = api.ok("GET", f"/v1/nodes/line:{start + 2}")
+    assert (shown["title"], shown["props"]["harness"]) == ("a line from codex, on stdin", "codex")
+    start += 1
     done = remember_cli("remember", "too many", *(f"--about=task:{task['number']}" for _ in range(5)))
     assert done.returncode == 1 and "at most 4 records (HTTP 400)" in done.stderr
     # A key makes a retried save return the first line, not a second one.
@@ -242,8 +268,11 @@ def test_brain_remember(api, remember_cli):
     key = once.args[once.args.index("--client-id") + 1]
     twice = remember_cli("remember", "saved once though run twice", "--client-id", key)
     assert (once.returncode, twice.returncode, twice.stdout) == (0, 0, once.stdout), (once, twice)
-    assert once.stdout == f"Saved as #{start + 2}.\n"
+    assert once.stdout.split("\n")[0] == f"Saved as #{start + 2}."
     assert next_position(api) == start + 4
+    done = remember_cli("remember", "an empty key is not a fresh one", "--client-id", "")
+    assert done.returncode == 1 and "client_id cannot be empty (HTTP 400)" in done.stderr
+    assert next_position(api) == start + 5
     done = remember_cli("remember", "from outside", token="chatbots")
     assert done.returncode == 1 and "no memory log within your clearance (HTTP 404)" in done.stderr
 
@@ -290,7 +319,8 @@ def test_a_replay_is_the_writers_own_and_as_first_sent(api):
     note = api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "title": "Hidden later"})
     key = f"about-{uuid.uuid4()}"
     line(api, "a line about a note hidden later", token="agents", client_id=key, about=[note["id"]])
-    api.ok("PATCH", f"/v1/nodes/{note['id']}", body={"add_tags": ["prv"]})
+    api.ok("PATCH", f"/v1/nodes/{note['id']}", body={"add_tags": ["own"]})
+    assert api("GET", f"/v1/nodes/{note['id']}", token="agents").status == 404
     refused = remember(api, "a line about a note hidden later", token="agents", client_id=key)
     assert refused.status == 409, refused.body
 
@@ -312,3 +342,40 @@ def test_the_migration_refuses_line_identifiers_held_already(service_config):
             cur.execute("INSERT INTO identifier (scheme, value, node_id)"
                         " SELECT 'line', '9999999', id FROM node WHERE kind = 'note' LIMIT 1")
             cur.execute(sql)
+
+
+def test_brain_remember_sends_again_after_a_failure_whatever_its_body(monkeypatch):
+    """A 5xx whose body is not a JSON object (null) is a failure like any
+    other: sent again, once, with the same key."""
+    sent = []
+
+    class Answer(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def open_(request, timeout):
+        sent.append(json.loads(request.data))
+        if len(sent) == 1:
+            raise urllib.error.HTTPError(request.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"null"))
+        return Answer(b'{"props": {"pos": 7}}')
+
+    client = brain_cli.Client.__new__(brain_cli.Client)
+    client.url, client.token, client.login_config, client.open = "http://brain.test", "t", None, open_
+    monkeypatch.setattr(brain_cli.time, "sleep", lambda seconds: None)
+    body = {"text": "a line", "client_id": "k-1"}
+    assert brain_cli.call_again(client, "POST", "/v1/log/lines", body) == {"props": {"pos": 7}}
+    assert sent == [body, body]
+    # A refusal (4xx) is not sent again, whatever its body.
+    sent.clear()
+
+    def refuse(request, timeout):
+        sent.append(json.loads(request.data))
+        raise urllib.error.HTTPError(request.full_url, 409, "Conflict", {}, io.BytesIO(b"[]"))
+
+    client.open = refuse
+    with pytest.raises(brain_cli.BrainError) as error:
+        brain_cli.call_again(client, "POST", "/v1/log/lines", body)
+    assert (error.value.status, error.value.payload, len(sent)) == (409, {}, 1)

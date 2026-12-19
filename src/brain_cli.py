@@ -20,11 +20,14 @@ Configuration (environment):
   VISUAL, EDITOR          the editor `brain new` and `brain edit` run
   BRAIN_NOTE_TAGS         the tags `brain new` gives a note when -t names
                           none, separated by spaces or commas
+  BRAIN_HARNESS           the harness `brain remember` names; otherwise
+                          claude or omp when their environment says so
 """
 
 import argparse
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
+import http.client
 import json
 import os
 import re
@@ -33,6 +36,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
@@ -55,12 +60,13 @@ VERSION = "unpackaged"  # set by package.nix at install
 
 
 class BrainError(Exception):
-    """A request the service refused (STATUS, its HTTP status) or could not
-    be sent (STATUS None)."""
+    """A request the service refused (STATUS, its HTTP status, and PAYLOAD,
+    its answer) or that had no answer (STATUS None)."""
 
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, payload=None):
         super().__init__(message)
         self.status = status
+        self.payload = payload or {}
 
 
 def session_id():
@@ -85,6 +91,8 @@ def project_name():
 
 def harness():
     """The coding harness this runs under, for a line of the memory log; None when unknown."""
+    if os.environ.get("BRAIN_HARNESS"):
+        return os.environ["BRAIN_HARNESS"]
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         return "claude"
     if os.environ.get("OMP_BRAIN") == "1":
@@ -152,14 +160,19 @@ class Client:
         except urllib.error.HTTPError as error:
             try:
                 payload = json.load(error)
-            except ValueError:
+            except (ValueError, OSError, http.client.HTTPException):
+                payload = {}
+            if not isinstance(payload, dict):
                 payload = {}
             message = payload.get("error", error.reason)
             if payload.get("similar"):
                 message += "\n" + brain_format.similar(payload["similar"])
-            raise BrainError(f"{message} (HTTP {error.code})", error.code) from None
+            raise BrainError(f"{message} (HTTP {error.code})", error.code, payload) from None
         except urllib.error.URLError as error:
             raise BrainError(f"cannot reach {self.url}: {error.reason}") from None
+        except (OSError, http.client.HTTPException) as error:
+            # Sent, but the answer was lost on the way (a timeout, a dropped connection).
+            raise BrainError(f"no answer from {self.url}: {error or type(error).__name__}") from None
 
     def resolve(self, ref):
         """A node id, or an identifier written scheme:value (doi:10.1000/x)."""
@@ -167,6 +180,50 @@ class Client:
             scheme, value = ref.split(":", 1)
             return self.call("GET", "/v1/resolve", {"scheme": scheme, "value": value})["id"]
         return ref
+
+
+def call_again(client, method, path, body):
+    """A write whose client_id makes a resend store nothing new: sent again,
+    up to 3 times a second apart, when no answer came or the service failed (5xx)."""
+    for attempt in range(4):
+        try:
+            return client.call(method, path, body=body)
+        except BrainError as error:
+            if attempt == 3 or error.status is not None and error.status < 500:
+                raise
+        time.sleep(1)
+
+
+def stdin_text(parser, text):
+    """TEXT as given, or when it is omitted or -, standard input with one
+    trailing newline removed. Omitted with a terminal there, the usage."""
+    if text is None and sys.stdin.isatty():
+        parser.error("give the text, or pipe it in")
+    if text is None or text == "-":
+        text = sys.stdin.read()
+        return text[:-1] if text.endswith("\n") else text
+    return text
+
+
+BLOCK = "a block: copy its id from the prompt or the wake, like 16-31"
+
+
+def block_argument(text, generation=False):
+    """(lo, hi, generation) of a block as the prompts and the wake print it,
+    A-B, and with GENERATION A-B:G (generation None without :G)."""
+    match = re.fullmatch(r"([0-9]+)-([0-9]+)" + (r"(?::([0-9]+))?" if generation else ""), text)
+    if not match:
+        sys.exit(f"brain: {text!r} is not {BLOCK}")
+    lo, hi = int(match[1]), int(match[2])
+    width = hi - lo + 1
+    if width < 2 or width & (width - 1) or lo % width:
+        sys.exit(f"brain: {text} is not {BLOCK}")
+    return lo, hi, int(match[3]) if generation and match[3] is not None else None
+
+
+def then_next(out):
+    """The next compression's prompt, after a blank line, when one is due."""
+    return "\n\n" + brain_format.compress_prompt(out["next"]) if out.get("next") else ""
 
 
 def read_body(args):
@@ -503,6 +560,47 @@ def decks_from_props_text(out):
     return "\n".join(lines) or "nothing to do: every card with a props.deck is in a deck"
 
 
+def compress_command(client, args, parser):
+    """brain compress: the next prompt, an answer to one, a redo or the count.
+    A refusal (409) says what is due instead, as the service's answer does."""
+    block, redo = args.block is not None, args.redo is not None
+    if (redo or args.count) and block or redo and args.count:
+        parser.error("give a block to answer, --redo or --count, one of them")
+    if args.count:
+        out = client.call("GET", "/v1/log/blocks")
+        if not args.json:
+            print(out["due"])
+        return out
+    if not redo and not block:
+        out = client.call("GET", "/v1/log/blocks")
+        if not args.json:
+            print(brain_format.compress_prompt(out["next"]) if out["next"] else "Nothing to compress.")
+        return out
+    lo, hi, generation = block_argument(args.redo if redo else args.block, generation=True)
+    try:
+        if redo:
+            body = {"lo": lo, "hi": hi, **({} if generation is None else {"generation": generation})}
+            out = client.call("POST", "/v1/log/redo", body=body)
+            done = f"Dropped {out['dropped']} summar{'y' if out['dropped'] == 1 else 'ies'} from #{lo}-{hi} up."
+        else:
+            out = client.call("POST", "/v1/log/blocks", body={"lo": lo, "hi": hi, "generation": generation or 0,
+                                                              "text": stdin_text(parser, args.text)})
+            done = f"Saved #{lo}-{hi}."
+    except BrainError as error:
+        if error.status != 409:
+            raise
+        print(f"brain: {error}", file=sys.stderr, flush=True)
+        if args.json:
+            json.dump(error.payload, sys.stdout, indent=2, ensure_ascii=False)
+            print()
+        elif error.payload.get("next"):
+            print(brain_format.compress_prompt(error.payload["next"]))
+        sys.exit(1)
+    if not args.json:
+        print(done + then_next(out))
+    return out
+
+
 def main():
     try:
         command()
@@ -548,11 +646,21 @@ def command():
     p.add_argument("--max-bytes", type=int, help="drop the lowest-ranked lines to fit")
     p.add_argument("--project", help="rank this project's memories first (default: the git repository)")
 
-    p = commands.add_parser("remember", help="add a line to the memory log: one line, at most 280 bytes")
-    p.add_argument("line")
+    remember = p = commands.add_parser("remember", help="add a line to the memory log: one line, at most 280 bytes")
+    p.add_argument("line", nargs="?", help="the line; omitted or -, it is read from standard input")
     p.add_argument("--about", action="append", metavar="REF",
                    help="a record the line is about (repeatable, at most 4): an id or scheme:value")
-    p.add_argument("--client-id", help="makes a retried remember return the first one's line")
+    p.add_argument("--client-id", help="makes a remember run again return the first one's line "
+                   "(default: a new key, which a retry after a lost answer keeps)")
+    p.add_argument("--at", metavar="WHEN", help="owner only, to import older memories, oldest first (positions keep"
+                   " the order they are sent in): when it happened, YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS with Z or"
+                   " ±HH:MM")
+
+    compressing = p = commands.add_parser("compress", help="the memory log's next compression, or answer one")
+    p.add_argument("block", nargs="?", metavar="A-B[:G]", help="the block the prompt names, to answer it")
+    p.add_argument("text", nargs="?", help="its summary, one line; omitted or -, it is read from standard input")
+    p.add_argument("--redo", metavar="A-B[:G]", help="drop this summary and those above it, to compress them again")
+    p.add_argument("--count", action="store_true", help="print how many compressions are due")
 
     commands.add_parser("decks", help="the decks: records that contain flashcards, with how many")
     p = commands.add_parser("deck", help="a deck's cards; deck add or deck remove changes them")
@@ -825,11 +933,13 @@ def command():
         if not args.json:
             print(brain_format.wake(out, args.max_bytes))
     elif args.command == "remember":
-        body = {"text": args.line, "about": args.about or [], "project": project_name(), "harness": harness(),
-                "client_id": args.client_id}
-        out = client.call("POST", "/v1/log/lines", body={k: v for k, v in body.items() if v is not None})
+        body = {"text": stdin_text(remember, args.line), "about": args.about or [], "project": project_name(),
+                "harness": harness(), "client_id": str(uuid.uuid4()) if args.client_id is None else args.client_id, "at": args.at}
+        out = call_again(client, "POST", "/v1/log/lines", {k: v for k, v in body.items() if v is not None})
         if not args.json:
-            print(f"Saved as #{out['props']['pos']}.")
+            print(f"Saved as #{out['props']['pos']}." + then_next(out))
+    elif args.command == "compress":
+        out = compress_command(client, args, compressing)
     elif args.command == "decks":
         out = client.call("GET", "/v1/decks")
         if not args.json:
