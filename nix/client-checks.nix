@@ -21,7 +21,7 @@ in {
     cp -r ${brain}/share/brain/claude-code claude-code
     chmod -R u+w claude-code
     # validate reports a type error as a warning and still exits 0.
-    claude plugin validate claude-code | tee validate.out
+    claude plugin validate claude-code 2>&1 | tee validate.out
     if grep -q 'error TS' validate.out; then exit 1; fi
     claude plugin test claude-code
     touch $out

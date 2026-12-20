@@ -63,7 +63,10 @@ test("the wake is put before the messages once, and asked again after a compacti
   const first = await omp.emit("context", { messages: [{ role: "user", content: "hi" }] });
   assert.equal(first.messages.length, 2);
   assert.equal(first.messages[0].content[0].text, WAKE);
-  await omp.emit("context", { messages: [] });
+  assert.deepEqual(first.messages[1], { role: "user", content: "hi" });
+  const second = await omp.emit("context", { messages: [{ role: "user", content: "again" }] });
+  assert.deepEqual(second.messages.map((m: any) => m.content[0]?.text ?? m.content), [WAKE, "again"]);
+  assert.equal(second.messages[0].timestamp, first.messages[0].timestamp);
   assert.equal(omp.calls.length, 1);
   assert.deepEqual(omp.calls[0], { command: "brain", args: ["wake"], cwd: "/work/repo" });
 
@@ -84,6 +87,9 @@ test("a failed wake is said, not left as silence", async () => {
 test("the main agent gets the instructions; a subagent gets no wake and is told not to wake", async () => {
   const omp = fakeOmp();
   brain(omp.pi as any);
+  await omp.emit("session_start", {}, sub);
+  await omp.emit("session_switch", {}, sub);
+  assert.equal(omp.calls.length, 0);
   const mainPrompt = await omp.emit("before_agent_start", { systemPrompt: ["base"] });
   assert.deepEqual(mainPrompt.systemPrompt, ["base", "the launcher's instructions"]);
 
