@@ -26,15 +26,40 @@ offline and needs no token.
 | `src/brain_cli.py` | the `brain` command (standard library only) |
 | `src/brain_import.py`, `brain_task_import.py` | the session importer, the one-time task importer |
 | `src/migrations/` | the schema, applied by the service at startup |
+| `clients/claude-code/` | the Claude Code mod, in the package at `share/brain/claude-code` |
+| `clients/omp/brain.ts` | the omp extension, in the package at `share/brain/omp/brain.ts` |
+| `clients/anki/` | `brain-anki-publish`, flashcards into Anki |
 | `package.nix` | the package |
+| `nix/anki-publish.nix` | the package `brain-anki-publish` |
 | `nix/server.nix` | NixOS module `services.brain` |
 | `nix/client.nix` | NixOS module `programs.brain` |
 | `nix/tests.nix`, `tests/` | tests against a throwaway PostgreSQL |
+| `nix/client-checks.nix` | the clients' tests |
 | `flake.nix` | all of the above, for use outside computer |
 
 computer deploys brain on its server with `modules/brain.nix` and sets up the
 command line on its hosts with `modules/brain-client.nix`; both import this
 folder's modules and add only computer's wiring.
+
+## Clients
+
+The two harness clients put the output of `brain wake` in a session's
+context at its start and after a compaction; a failed wake is said there, not
+left as silence.
+
+- The Claude Code mod (`plugin.json` name `brain`): name its folder in
+  `CLAUDE_CODE_PLUGIN_DIRS`. The wake is a section of the system prompt;
+  `/brain` opens the agenda or a search in a pane, and a toast says when a
+  `brain add` or `brain task add` saved something. Where `brain` is not
+  installed it does nothing.
+- The omp extension: link it into omp's `extensions` folder. It does nothing
+  unless `OMP_BRAIN=1`; then `BRAIN_INSTRUCTIONS` must name a file of
+  instructions for the main agent. A subagent is told not to wake.
+- `brain-anki-publish` reads the flashcards from the change feed with a
+  token that sees them, and syncs them into its own replica collection
+  against an Anki sync server; it never uploads a whole collection and writes
+  nothing back to brain. `brain-anki-publish --help` lists its options;
+  `--dry-run` counts what it would change in an existing collection.
 
 ## Working with tasks
 
@@ -86,8 +111,12 @@ Over MCP, deleting a task or removing a hiding tag needs the current
 
 ## Tests
 
-`nix build .#checks.x86_64-linux.brain-tests` in computer, or
-`nix flake check` here. By hand, from the dev shell (`nix develop`) and as
-a user other than root, since initdb refuses root:
+`nix flake check` runs them all: `tests` (the service and the command
+line), `claude-code-mod`, `omp-extension` and `anki-publish`. By hand, from
+the dev shell (`nix develop`) and as a user other than root, since initdb
+refuses root:
 
     python -m pytest tests
+
+The clients' checks run without a brain service: `nix build
+.#checks.x86_64-linux.omp-extension`, and so on.
