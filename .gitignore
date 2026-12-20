@@ -1,1 +1,3 @@
 __pycache__/
+# Written by Claude Code when it loads or validates the mod.
+clients/claude-code/tsconfig.json

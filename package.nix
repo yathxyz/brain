@@ -2,7 +2,9 @@
 # face), its command line (brain, standard library only, for any host, with
 # the session and task importers), the modules both share (text rendering,
 # secret patterns, the search language, task rules, iCalendar, Org), the guide the command line
-# prints, and the database migrations the service applies.
+# prints, the database migrations the service applies, and two harness clients
+# as files to load: the Claude Code mod (share/brain/claude-code) and the omp
+# extension (share/brain/omp/brain.ts).
 {
   lib,
   stdenvNoCC,
@@ -18,10 +20,14 @@
     import ${module}
     ${module}.main()
   '';
+  clients = lib.fileset.toSource {
+    root = ./clients;
+    fileset = lib.fileset.unions [./clients/claude-code ./clients/omp/brain.ts];
+  };
 in
   stdenvNoCC.mkDerivation {
     pname = "brain";
-    version = "0.20.0";
+    version = "0.21.0";
 
     src = lib.fileset.toSource {
       root = ./src;
@@ -67,6 +73,8 @@ in
       chmod 0755 $out/bin/brain $out/bin/brain-server
       cp guide.md $out/share/brain/guide.md
       cp -r migrations $out/share/brain/migrations
+      cp -r ${clients}/claude-code $out/share/brain/claude-code
+      install -Dm644 ${clients}/omp/brain.ts $out/share/brain/omp/brain.ts
       runHook postInstall
     '';
 

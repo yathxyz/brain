@@ -1,0 +1,6 @@
+{
+  "name": "brain",
+  "version": "0.1.0",
+  "description": "brain in Claude Code: /brain opens the agenda or a search in a pane, a toast says when a memory or task is saved, and the wake memory is part of the system prompt.",
+  "types": "./types/index.d.ts"
+}
