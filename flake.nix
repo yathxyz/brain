@@ -1,25 +1,45 @@
-# brain: the package, the NixOS modules for the service and the command
-# line, the tests, and a shell to run them in.
+# brain: the package, the Anki publisher, the NixOS modules for the service
+# and the command line, the tests, and a shell to run them in.
 {
   description = "brain: one graph for notes, tasks, references and agent memory";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-  outputs = {nixpkgs, ...}: let
+  outputs = {
+    self,
+    nixpkgs,
+    ...
+  }: let
     systems = ["x86_64-linux" "aarch64-linux"];
     each = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
   in {
-    packages = each (pkgs: {default = pkgs.callPackage ./package.nix {};});
+    packages = each (pkgs: rec {
+      default = pkgs.callPackage ./package.nix {};
+      brain-anki-publish = pkgs.callPackage ./nix/anki-publish.nix {inherit (default) version;};
+    });
 
     nixosModules = {
       server = ./nix/server.nix;
       client = ./nix/client.nix;
     };
 
-    checks = each (pkgs: {tests = pkgs.callPackage ./nix/tests.nix {};});
+    checks = each (pkgs: let
+      inherit (pkgs.stdenv.hostPlatform) system;
+      # Claude Code is unfree: allowed for the mod's check and nothing else.
+      unfree = import nixpkgs {
+        inherit system;
+        config.allowUnfreePredicate = p: nixpkgs.lib.getName p == "claude-code";
+      };
+    in
+      {tests = pkgs.callPackage ./nix/tests.nix {};}
+      // pkgs.callPackages ./nix/client-checks.nix {
+        inherit (unfree) claude-code;
+        brain = self.packages.${system}.default;
+        inherit (self.packages.${system}) brain-anki-publish;
+      });
 
     # Run the tests as a user other than root (initdb refuses root):
-    # python -m pytest tests
+    # python -m pytest tests. The clients' tests: README.md.
     devShells = each (pkgs: {
       default = pkgs.mkShell {
         packages = [
