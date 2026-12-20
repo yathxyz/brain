@@ -110,8 +110,13 @@ def parse_args() -> argparse.Namespace:
 
 def brain_get(args: argparse.Namespace, path: str, query: dict[str, Any]) -> dict[str, Any]:
     token = Path(args.brain_token_file).read_text(encoding="utf-8").strip()
+    # An error naming the header would print the token: say only what is wrong.
+    if not token or "\n" in token or "\r" in token:
+        raise RuntimeError("the brain token file must hold one non-empty line")
     url = args.brain_url.rstrip("/") + path + "?" + urllib.parse.urlencode(query)
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    request = urllib.request.Request(url)
+    # Unredirected: a redirect, to another host or from https to http, does not carry it.
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(request, timeout=60) as answer:
         return json.loads(answer.read())
 
@@ -292,8 +297,6 @@ def note_matches(note, card: Flashcard, digest: str) -> bool:
 
 
 def sync_login(col: Collection, args: argparse.Namespace):
-    if not args.sync_username or not args.sync_password_file:
-        raise RuntimeError("--sync-username and --sync-password-file are required unless --dry-run is used")
     password = Path(args.sync_password_file).expanduser().read_text(encoding="utf-8").strip()
     endpoint = args.sync_endpoint.rstrip("/") + "/"
     return col.sync_login(args.sync_username, password, endpoint)
@@ -335,6 +338,8 @@ def push_to_server(col: Collection, auth) -> None:
 
 
 def publish(args: argparse.Namespace) -> dict[str, Any]:
+    if not args.dry_run and (not args.sync_username or not args.sync_password_file):
+        raise RuntimeError("--sync-username and --sync-password-file are required unless --dry-run is used")
     statuses = args.status or ["active"]
     collection_path = Path(args.collection)
     cards = load_flashcards(args, statuses)

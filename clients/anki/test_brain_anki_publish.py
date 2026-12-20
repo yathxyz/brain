@@ -41,7 +41,7 @@ def card(**changes) -> publisher.Flashcard:
     return publisher.Flashcard(**{**fields, **changes})
 
 
-def test_a_note_keeps_its_guid_hash_and_tags():
+def test_the_guid_hash_and_tags_are_computed_as_before():
     # A change to any of these makes every published note new or changed.
     assert publisher.deterministic_guid(ID_A) == "Inl>9=hH;<"
     assert publisher.content_hash(card()) == "45bee4bdd1ad3f3d8cec306dc544ed6b6f0898d28a8085d3b75fe1dfe34bc0de"
@@ -67,35 +67,44 @@ NODES = [
 ]
 
 
-@pytest.fixture
-def feed(tmp_path):
-    """A brain that answers /v1/changes with NODES, two to a page, for one token."""
-    asked = []
+def serve(answer):
+    """A local HTTP server whose GETs `answer(handler)` handles; its base URL."""
 
-    class Feed(BaseHTTPRequestHandler):
+    class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            url = urllib.parse.urlsplit(self.path)
-            query = dict(urllib.parse.parse_qsl(url.query))
-            asked.append((url.path, query, self.headers["Authorization"]))
-            start = int(query["after"])
-            page = NODES[start : start + 2]
-            body = json.dumps(
-                {"changes": [{"node": n} for n in page], "cursor": str(start + len(page))}
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(body)
+            answer(self)
 
         def log_message(self, *_):
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Feed)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+@pytest.fixture
+def feed(tmp_path):
+    """A brain that answers /v1/changes with feed.nodes (NODES at first), two to a page."""
+    asked = []
+    nodes = list(NODES)
+
+    def answer(handler):
+        url = urllib.parse.urlsplit(handler.path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        asked.append((url.path, query, handler.headers["Authorization"]))
+        start = int(query["after"])
+        page = nodes[start : start + 2]
+        body = json.dumps({"changes": [{"node": n} for n in page], "cursor": str(start + len(page))}).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    server, url = serve(answer)
     token = tmp_path / "token"
     token.write_text("test-token\n")
     try:
-        yield f"http://127.0.0.1:{server.server_port}", token, asked
+        yield url, token, asked, nodes
     finally:
         server.shutdown()
 
@@ -118,7 +127,7 @@ def args(url, token, collection, **changes):
 
 
 def test_the_live_active_complete_cards_are_read_and_a_card_without_a_deck_takes_the_default(feed, tmp_path):
-    url, token, asked = feed
+    url, token, asked, _ = feed
     cards = publisher.load_flashcards(args(url, token, tmp_path / "c.anki2"), ["active"])
 
     assert [(c.node_id[-4:], c.deck) for c in cards] == [("aaaa", "Reading"), ("bbbb", "Ferns")]
@@ -127,7 +136,7 @@ def test_the_live_active_complete_cards_are_read_and_a_card_without_a_deck_takes
 
 
 def test_a_dry_run_counts_what_it_would_create_and_changes_nothing(feed, tmp_path):
-    url, token, _ = feed
+    url, token, _, _ = feed
     collection = tmp_path / "collection.anki2"
     made = Collection(str(collection))
     publisher.ensure_notetype(made, publisher.DEFAULT_NOTETYPE)
@@ -144,7 +153,105 @@ def test_a_dry_run_counts_what_it_would_create_and_changes_nothing(feed, tmp_pat
         reopened.close()
 
 
-def test_a_publish_that_syncs_needs_a_user_name_and_a_password_file(feed, tmp_path):
-    url, token, _ = feed
+# A note as the publisher made it before it moved here, for the card ID_A in
+# NODES (no deck, no tags), published with a note type and default deck passed
+# as a deployment passes them. The guid, hash and tags are what that publisher
+# computed for it, as literals.
+OLD_NOTETYPE = "Old KB Basic"
+OLD_DECK = "Old Deck"
+OLD_GUID = "Inl>9=hH;<"
+OLD_HASH = "58c7580a70377fc3a9c1896598399443f283978e40f3b22c1ef08f978f9d989e"
+OLD_TAGS = ["nodes", "nodes::deck::Old_Deck", "nodes::flashcard", "nodes::status::active"]
+
+
+def test_a_publish_keeps_a_note_made_before_and_makes_no_duplicate(feed, tmp_path, monkeypatch):
+    url, token, _, nodes = feed
+    nodes[:] = [NODES[0]]
+    collection = tmp_path / "collection.anki2"
+    col = Collection(str(collection))
+    notetype = publisher.ensure_notetype(col, OLD_NOTETYPE)
+    note = col.new_note(notetype)
+    note.guid = OLD_GUID
+    note["Front"], note["Back"], note["Extra"] = "Where do ferns grow?", "In shade.", ""
+    note["SourceNodeId"], note["ContentHash"] = ID_A, OLD_HASH
+    note.tags = list(OLD_TAGS)
+    col.add_note(note, col.decks.add_normal_deck_with_name(OLD_DECK).id)
+    note_id = note.id
+    col.close()
+    # The sync server is not part of this test.
+    monkeypatch.setattr(publisher, "sync_login", lambda col, args: None)
+    monkeypatch.setattr(publisher, "pull_from_server", lambda col, auth: (auth, "normal"))
+    monkeypatch.setattr(publisher, "push_to_server", lambda col, auth: None)
+    password = tmp_path / "password"
+    password.write_text("x")
+    run = args(
+        url, token, collection, dry_run=False, notetype=OLD_NOTETYPE, default_deck=OLD_DECK,
+        sync_username="someone", sync_password_file=str(password),
+    )
+
+    summary = publisher.publish(run)
+
+    assert (summary["created"], summary["updated"], summary["skipped"]) == (0, 0, 1)
+    col = Collection(str(collection))
+    try:
+        assert list(col.find_notes("")) == [note_id]
+        kept = col.get_note(note_id)
+        assert kept.guid == OLD_GUID
+        assert kept["ContentHash"] == OLD_HASH
+        assert sorted(kept.tags) == OLD_TAGS
+        assert [col.decks.name(c.did) for c in kept.cards()] == [OLD_DECK]
+    finally:
+        col.close()
+
+
+@pytest.mark.parametrize("missing", ["sync_username", "sync_password_file"])
+def test_a_publish_that_syncs_needs_both_credentials_before_it_reads_or_opens_anything(feed, tmp_path, missing):
+    url, token, asked, _ = feed
+    password = tmp_path / "password"
+    password.write_text("x")
+    collection = tmp_path / "collection.anki2"
+    given = {"sync_username": "someone", "sync_password_file": str(password), missing: ""}
+
     with pytest.raises(RuntimeError, match="--sync-username and --sync-password-file"):
-        publisher.publish(args(url, token, tmp_path / "collection.anki2", dry_run=False))
+        publisher.publish(args(url, token, collection, dry_run=False, **given))
+    assert asked == []
+    assert not collection.exists()
+
+
+def test_the_token_is_not_sent_on_to_where_a_redirect_points(feed, tmp_path):
+    url, token, _, _ = feed
+    elsewhere = []
+
+    def other(handler):
+        elsewhere.append(handler.headers["Authorization"])
+        body = json.dumps({"changes": [], "cursor": "0"}).encode()
+        handler.send_response(200)
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    other_server, other_url = serve(other)
+
+    def redirect(handler):
+        handler.send_response(302)
+        handler.send_header("Location", other_url + handler.path)
+        handler.end_headers()
+
+    redirecting, redirect_url = serve(redirect)
+    try:
+        assert publisher.load_flashcards(args(redirect_url, token, tmp_path / "c.anki2"), ["active"]) == []
+    finally:
+        redirecting.shutdown()
+        other_server.shutdown()
+    assert elsewhere == [None]
+
+
+@pytest.mark.parametrize("content", ["", "\n", "test-token\nsecret-part\n", "test-token\rsecret-part"])
+def test_a_token_file_that_is_not_one_line_is_refused_without_its_content(feed, tmp_path, content):
+    url, token, asked, _ = feed
+    token.write_text(content)
+
+    with pytest.raises(RuntimeError) as refused:
+        publisher.load_flashcards(args(url, token, tmp_path / "c.anki2"), ["active"])
+    assert str(refused.value) == "the brain token file must hold one non-empty line"
+    assert "secret" not in repr(refused.value.__cause__) + repr(refused.value.__context__)
+    assert asked == []
