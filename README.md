@@ -23,6 +23,7 @@ offline and needs no token.
 | `src/brain_server.py` | the service: HTTP API, MCP, the only writer of the database |
 | `src/brain_caldav.py` | its CalDAV face |
 | `src/brain_tasks.py`, `brain_ical.py`, `brain_org.py` | task rules, VTODOs, Org (shared) |
+| `src/brain_schedule.py` | when a flashcard is due: FSRS-6 over its reviews |
 | `src/brain_cli.py` | the `brain` command (standard library only) |
 | `src/brain_import.py`, `brain_task_import.py` | the session importer, the one-time task importer |
 | `src/migrations/` | the schema, applied by the service at startup |

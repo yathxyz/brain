@@ -144,7 +144,7 @@ class Client:
     def call(self, method, path, query=None, body=None):
         url = self.url + path
         if query:
-            url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+            url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None}, doseq=True)
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(url, data=data, method=method)
         try:
@@ -675,6 +675,11 @@ def command():
     p = commands.add_parser("deck", help="a deck's cards; deck add or deck remove changes them")
     p.add_argument("words", nargs="+", metavar="DECK | add DECK CARD... | remove DECK CARD...",
                    help="a deck (id or scheme:value) to list its cards, or add or remove, a deck and cards")
+    p = commands.add_parser("due", help="the flashcards to review now, in order")
+    p.add_argument("--deck", action="append", metavar="REF", help="only this deck's cards (repeatable)")
+    p.add_argument("-n", "--limit", type=int, help="how many cards to list (1-100, default 20)")
+    p.add_argument("--new", type=int, metavar="N", help="how many new cards may be started in a day (default 10)")
+    p.add_argument("--tz", help="the IANA time zone whose midnight begins a day (default UTC)")
     p = commands.add_parser("decks-from-props", help="once: put each card whose props.deck names a deck, and"
                             " which is in none, into the note of that title tagged deck, made if need be")
     p.add_argument("--dry-run", action="store_true", help="say what would be done, and do nothing")
@@ -984,6 +989,10 @@ def command():
             out = card_pages(client, f"/v1/decks/{urllib.parse.quote(action, safe='')}")
             if not args.json:
                 print(brain_format.deck(out))
+    elif args.command == "due":
+        out = client.call("GET", "/v1/due", {"deck": args.deck, "limit": args.limit, "new": args.new, "tz": args.tz})
+        if not args.json:
+            print(brain_format.due(out))
     elif args.command == "decks-from-props":
         out = decks_from_props(client, args.dry_run)
         if not args.json:

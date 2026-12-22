@@ -94,8 +94,8 @@
           default = false;
           description = ''
             Whether the token is for a review client: good for listing decks,
-            a deck's cards and all cards, and for reading and adding card
-            reviews, and nothing else (no MCP, no CalDAV).
+            a deck's cards, all cards and those due, and for reading and
+            adding card reviews, and nothing else (no MCP, no CalDAV).
           '';
         };
       };

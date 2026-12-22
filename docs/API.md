@@ -1,4 +1,4 @@
-# brain API (0.19)
+# brain API (0.22)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -22,7 +22,8 @@ One writer per fact, not per file.
 | Note structure in brain (notes kept in files, their links, org ids) | the server's edwind, the one projector (§11) | reads brain |
 | Notes that hold their own text | brain (§11) | write through `/v1/nodes`, `brain new`, `brain edit` |
 | Tasks | brain | write through §5: CLI, MCP, CalDAV, Edwin, Workbench |
-| Flashcard reviews | brain, appended by a review client through `POST /v1/reviews` (§14) | read `GET /v1/reviews` |
+| Flashcard reviews | brain, appended by a review client through `POST /v1/reviews` or MCP (§14) | read `GET /v1/reviews` |
+| When a flashcard is due in brain | nobody: worked out from the reviews when asked (§14) | read `GET /v1/due` |
 | Agent memory, decisions, references | brain | |
 | Coding sessions | `brain import`, hourly where a host sets `programs.brain.importSessions.user` (no host does) | |
 
@@ -108,7 +109,7 @@ token. It cannot also be for tasks, read-only or the projector's.
 
 A token declared with `reviews = true` (0.19.1) is for a review client
 (§14). It is good for `GET /v1/decks`, `GET /v1/decks/{ref}`,
-`GET /v1/cards`, `GET /v1/reviews` and `POST /v1/reviews`, and refused
+`GET /v1/cards`, `GET /v1/due`, `GET /v1/reviews` and `POST /v1/reviews`, and refused
 (403) on everything else: other reads (`/v1/whoami` included), deck
 membership, nodes, edges, tasks, MCP and CalDAV. Clearance holds as for
 any token: it sees and reviews only the cards its clearance reaches.
@@ -316,6 +317,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `POST /v1/decks/{ref}/cards`, `…/cards/remove` | add cards to a deck, take them out (§14) |
 | `GET /v1/cards?after=&limit=` | every card, with the decks it is in (§14) |
 | `POST /v1/reviews`, `GET /v1/reviews?after=&card=&limit=` | append card reviews, read them (§14) |
+| `GET /v1/due?deck=&limit=&new=&tz=` | the cards to review now, in order (§14) |
 | `POST /v1/projection` | one note file's structure, from the projector (§11) |
 | `POST /mcp` | the MCP tools (§7) |
 | `/dav/…`, `/.well-known/caldav` | CalDAV (§9) |
@@ -716,7 +718,8 @@ first, each node once with its state now, and the cursor to ask from next:
 `brain_wake`, `brain_search`, `brain_show`, `brain_add`, `brain_edit`,
 `brain_link`, `brain_tasks` (agenda or list), `brain_task` (add or change
 one), `brain_task_batch` (the structured list of §5, not command lines),
-`brain_item`, `brain_journal_add`, `brain_journal_list` (§12) and `brain_read_field`.
+`brain_item`, `brain_journal_add`, `brain_journal_list` (§12), `brain_read_field`,
+and `brain_decks`, `brain_due` and `brain_review` (§14), which answer in JSON.
 The single task tool declares `body`, `state`, `priority`, `due`, `scheduled`,
 `recur` and `waiting_on` as strings. Only the batch tool also accepts `null`
 in its schema for those fields.
@@ -1415,7 +1418,7 @@ writes many and none ever changes. `POST /v1/reviews` takes `{"reviews":
 |---|---|
 | `id` | the client's UUID for the review, unique among its writer's reviews (required) |
 | `card` | a reference (§3) to a live flashcard the caller sees (required) |
-| `grade` | an integer from −2 to 4 (required): 1 to 4 again, hard, good, easy; 0 undoes the card's previous review; −1 suspends the card, −2 buries it. brain stores it as given and schedules nothing |
+| `grade` | an integer from −2 to 4 (required): 1 to 4 again, hard, good, easy; 0 undoes the card's previous review; −1 suspends the card, −2 buries it. brain stores it as given; what each does to the schedule is below |
 | `reviewed_at` | when the client made it: `YYYY-MM-DDTHH:MM:SS`, optional fraction, `Z` or `±HH:MM` (required) |
 | `duration_ms` | how long it took, a whole number of milliseconds |
 | `mode` | how it was made, at most 64 characters on one line |
@@ -1458,8 +1461,57 @@ changes or removes a review but a purge of its card (`schema.md`), which
 removes it with the card; the database refuses the rest, even to its
 superuser.
 
+**What is due** (0.22). `GET /v1/due` answers with the cards to review now,
+for every client alike. The schedule is worked out from the review log
+each time; nothing of it is stored.
+
+| Parameter | Value |
+|---|---|
+| `deck` | a deck (a reference, §3), repeatable: only the cards in any of them. Every card without it; 404 for one that is no deck the caller sees |
+| `limit` | how many cards to answer with, 1 to 100, default 20 |
+| `new` | how many new cards may be started in a day, default 10 |
+| `tz` | the IANA time zone whose midnight begins a day, default `UTC` |
+
+```json
+{"now": "…Z",
+ "counts": {"due": 12, "new": 8, "learning": 1, "reviewed_today": 5, "total": 924},
+ "cards": [{"id": "…", "front": "…", "back": "…", "extra": null,
+            "decks": [{"id": "…", "title": "learn::go"}],
+            "state": "review", "due_at": "…Z", "last_reviewed_at": "…Z", "reps": 3, "lapses": 0,
+            "next": {"1": 600, "2": 86400, "3": 259200, "4": 691200}}]}
+```
+
+- `cards` come in the order to review them: learning cards due, the
+  longest due first; then reviews due, the most overdue for their interval
+  first; then new cards, in id order (oldest first).
+- `counts` are of cards, whatever the `limit`: `due` the reviews due now
+  and `learning` the learning cards due now (not in `due`), `new` the new
+  cards that can still be started today, `reviewed_today` those last graded
+  today, `total` all the cards asked for. A card first graded today takes
+  one of the day's `new`, if it is among the cards asked for.
+- `state` is `new` (never graded), `learning` (graded again last) or
+  `review`. `due_at` and `last_reviewed_at` are `null` for a new card.
+  `reps` counts its graded reviews, `lapses` the agains it got in `review`.
+- `next` is the seconds until the card returns, for each grade given now.
+- `front` is the title where a card has no `props.front`.
+
+The schedule is FSRS-6 with its default parameters at 90% desired
+retention (`src/brain_schedule.py` names the source). It takes a card's
+reviews in the order brain received them, whoever wrote them, each made at
+`reviewed_at`, or at `received_at` if that is earlier. Grade 1 brings the
+card back in ten minutes, any other in a whole number of days, at least 1.
+Grade 0 takes back the last review that still stands, a suspension or a
+burial too; several in a row take back several. A suspended card is not
+due until it is graded 1 to 4; a buried one not before the next day in
+`tz`.
+
+**Anki keeps its own schedule** for the cards published to it. The two do
+not exchange reviews: a card graded in Anki is as due in brain as before,
+and the other way round.
+
 The command line:
 
+    brain due [--deck REF]... [-n N] [--new N] [--tz ZONE]   the cards to review now, and when each grade returns them
     brain decks                          the decks, with their card counts
     brain deck DECK                      its cards (all pages)
     brain deck add DECK CARD...          brain deck remove DECK CARD...
@@ -1487,9 +1539,21 @@ card in a deck hidden from it as in no deck, and would make it a second
 deck; cards hidden from the caller wait for a token that sees them; two
 runs at once can both make the same deck.
 
-There are no MCP tools for decks or reviews: a chatbot adds a card with
-`brain_add` and puts it in a deck with `brain_link` (`contains`). A
-read-only token reads decks, cards and reviews; a review token (0.19.1,
+Over MCP (0.22) three tools answer with JSON text:
+
+- `brain_decks`: as `GET /v1/decks`.
+- `brain_due`: as `GET /v1/due`, with `decks`, a list, for `deck`.
+- `brain_review` stores one review: `card` and `grade`, and optionally `id`,
+  `reviewed_at` (now without it), `duration_ms` and `mode`. It answers
+  `{"review", "card"}`: the review as `POST /v1/reviews` answers it, and the
+  card's new entry as in `GET /v1/due`. There `due_at` is `null` for a
+  suspended card, and for a buried one no earlier than the next midnight in
+  UTC. Send an `id` to make a retry safe: the same review sent again with it
+  stores nothing.
+
+A chatbot adds a card with `brain_add` and puts it in a deck with
+`brain_link` (`contains`). A
+read-only token reads decks, cards, reviews and what is due; a review token (0.19.1,
 §2) reads them and writes reviews and nothing else; a task or note token
 does neither (403).
 

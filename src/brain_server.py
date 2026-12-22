@@ -23,9 +23,9 @@ import sys
 import time
 import unicodedata
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from contextlib import closing
-from itertools import islice
+from itertools import chain, islice
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo, available_timezones
 import brain_format
 import brain_location
 import brain_query
+import brain_schedule
 import brain_signin
 import brain_tasks
 import psycopg
@@ -615,15 +616,15 @@ def limit_param(query, default=20):
         raise Fail(400, "limit must be a number") from None
 
 
-def page_limit(query, *, default, maximum):
-    values = query.get("limit", [default])
+def page_limit(query, *, default, maximum, name="limit", minimum=1):
+    values = query.get(name, [default])
     if len(values) == 1:
         value = values[0]
         if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
             value = int(value)
-        if type(value) is int and 1 <= value <= maximum:
+        if type(value) is int and minimum <= value <= maximum:
             return value
-    raise Fail(400, f"limit must be one integer between 1 and {maximum}")
+    raise Fail(400, f"{name} must be one integer between {minimum} and {maximum}")
 
 
 # A cursor carries only positions already visible to its caller. Authenticate
@@ -1870,6 +1871,104 @@ def list_reviews(cur, caller, query, body):
                 (*params, limit_param(query, 100)))
     reviews = [review_row(row) for row in cur.fetchall()]
     return {"reviews": reviews, "cursor": reviews[-1]["cursor"] if reviews else str(after)}
+
+
+def scheduled_cards(cur, condition="true", params=()):
+    """The live flashcards that meet CONDITION (on c), in id order, each with
+    its schedule (brain_schedule). A review counts as made when its client
+    says, or when it came if that is earlier: none is made in the future."""
+    cur.execute(
+        "SELECT c.id, coalesce(c.props->>'front', c.title) AS front, c.props->>'back' AS back,"
+        " c.props->>'extra' AS extra,"
+        " (SELECT coalesce(jsonb_agg(jsonb_build_object('id', d.id, 'title', d.title) ORDER BY d.title, d.id), '[]')"
+        "  FROM node d WHERE d.deleted_at IS NULL AND d.id IN (SELECT e.src FROM edge e WHERE e.dst = c.id"
+        "  AND e.type = 'contains' AND e.retracted_at IS NULL)) AS decks"
+        f" FROM node c WHERE c.kind = 'flashcard' AND c.deleted_at IS NULL AND {condition} ORDER BY c.id", params)
+    cards = cur.fetchall()
+    cur.execute("SELECT card_id, grade, least(reviewed_at, received_at) AS at FROM review"
+                " WHERE card_id = ANY(%s) ORDER BY seq", ([card["id"] for card in cards],))
+    reviews = defaultdict(list)
+    for row in cur.fetchall():
+        reviews[row["card_id"]].append((row["grade"], row["at"].astimezone(timezone.utc)))
+    return [(card, brain_schedule.schedule(reviews[card["id"]])) for card in cards]
+
+
+def utc_now(cur):
+    """The transaction's time, which a review it stores has as received_at."""
+    cur.execute("SELECT now() AS now")
+    return cur.fetchone()["now"].astimezone(timezone.utc)
+
+
+def card_due(schedule, zone, now):
+    """When the card comes back: None for a suspended card, and for a new one
+    that is not buried. A buried card waits for the next day in ZONE."""
+    if schedule.suspended:
+        return None
+    today = now.astimezone(zone).date()
+    if schedule.buried and schedule.buried.astimezone(zone).date() == today:
+        tomorrow = journal_midnight(today + timedelta(days=1), zone)
+        return max(schedule.due or tomorrow, tomorrow)
+    return schedule.due
+
+
+def card_entry(card, schedule, zone, now):
+    def written(at):
+        return at and at.isoformat().replace("+00:00", "Z")
+
+    return {**card, "state": schedule.state, "due_at": written(card_due(schedule, zone, now)),
+            "last_reviewed_at": written(schedule.last), "reps": schedule.reps, "lapses": schedule.lapses,
+            "next": {str(grade): int(schedule.graded(grade, now).interval.total_seconds()) for grade in range(1, 5)}}
+
+
+def due(cur, caller, query, body):
+    """GET /v1/due: the cards to review now, learning cards first, then
+    reviews, then the new cards left of the day's allowance."""
+    limit = page_limit(query, default=20, maximum=100)
+    allowance = page_limit(query, name="new", default=10, minimum=0, maximum=9999)
+    zone = journal_zone(query.get("tz", ["UTC"])[0])
+    condition, params = "true", ()
+    if query.get("deck"):
+        condition = ("EXISTS (SELECT FROM edge e WHERE e.src = ANY(%s::uuid[]) AND e.dst = c.id"
+                     " AND e.type = 'contains' AND e.retracted_at IS NULL)")
+        params = ([find_among(cur, parse_node_ref(ref, "deck", batch=True), "deck", LIVE_DECK)
+                   for ref in query["deck"]],)
+    now = utc_now(cur)
+    cards = scheduled_cards(cur, condition, params)
+
+    def today(at):
+        return at is not None and at.astimezone(zone).date() == now.astimezone(zone).date()
+
+    ready = {"learning": [], "review": [], "new": []}
+    for card, schedule in cards:
+        if not schedule.suspended and (card_due(schedule, zone, now) or now) <= now:
+            ready[schedule.state].append((card, schedule))
+    ready["learning"].sort(key=lambda entry: entry[1].due)
+    ready["review"].sort(key=lambda entry: (now - entry[1].due) / entry[1].interval, reverse=True)
+    started = sum(today(schedule.first) for _, schedule in cards)
+    ready["new"] = ready["new"][:max(0, allowance - started)]
+    return {
+        "now": now.isoformat().replace("+00:00", "Z"),
+        "counts": {"due": len(ready["review"]), "new": len(ready["new"]), "learning": len(ready["learning"]),
+                   "reviewed_today": sum(today(schedule.last) for _, schedule in cards), "total": len(cards)},
+        "cards": [card_entry(card, schedule, zone, now)
+                  for card, schedule in islice(chain(*ready.values()), limit)],
+    }
+
+
+def review_card(cur, caller, args):
+    """Store one review (MCP's brain_review) and answer it with the card's new
+    entry. Without an id it gets one; without a time it is made now, or, sent
+    again by its id, when it was stored as made."""
+    review = {key: args[key] for key in REVIEW_FIELDS if args.get(key) is not None}
+    review["id"] = node_id(review.get("id", uuid.uuid4()))
+    now = utc_now(cur)
+    if "reviewed_at" not in review:
+        cur.execute("SELECT reviewed_at FROM review WHERE created_by = %s AND id = %s", (caller.actor, review["id"]))
+        review["reviewed_at"] = (cur.fetchone() or {"reviewed_at": now})["reviewed_at"].astimezone(
+            timezone.utc).isoformat()
+    stored = add_review(cur, caller, review)
+    (card, schedule), = scheduled_cards(cur, "c.id = %s", (stored["card"],))
+    return {"review": stored, "card": card_entry(card, schedule, timezone.utc, now)}
 
 
 def save_zotero_item(cur, caller, query, body):
@@ -3556,6 +3655,47 @@ def mcp_tools(caller):
             }},
             "annotations": {"title": "Apply a batch of brain task operations", **write, "destructiveHint": True},
         },
+        {
+            "name": "brain_decks",
+            "description": "The owner's flashcard decks, as JSON: each deck's id, title, tags and number of cards. "
+            "Use this to choose the decks for brain_due.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"title": "Brain decks", **read_only},
+        },
+        {
+            "name": "brain_due",
+            "description": "The flashcards to review now, as JSON: counts, and the cards in the order to review them, "
+            "each with front, back, state and next, the seconds until it returns for each grade. Use this when the "
+            "owner wants to review flashcards; show the front, and the back only once they have answered.",
+            "inputSchema": {"type": "object", "properties": {
+                "decks": {"type": "array", "items": ref, "description": "Only the cards of these decks; every card "
+                          "without it."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "new": {"type": "integer", "minimum": 0, "maximum": 9999, "default": 10,
+                        "description": "How many new cards may be started in a day, those started today included."},
+                "tz": {"type": "string", "default": "UTC", "description": "The owner's IANA time zone, e.g. "
+                       "Europe/Dublin: when their day begins."},
+            }},
+            "annotations": {"title": "Flashcards due", **read_only},
+        },
+        {
+            "name": "brain_review",
+            "description": "Store the owner's review of one flashcard and answer, as JSON, with the review and the "
+            "card's new entry as brain_due shows it. The grade is the owner's to give.",
+            "inputSchema": {"type": "object", "required": ["card", "grade"], "properties": {
+                "card": ref,
+                "grade": {"type": "integer", "minimum": -2, "maximum": 4, "description": "1 again, 2 hard, 3 good, "
+                          "4 easy; 0 takes back the card's previous review, -1 suspends the card until it is next "
+                          "graded, -2 buries it until tomorrow."},
+                "id": {"type": "string", "description": "A new UUID for this review: sent again with the same id, it "
+                       "is stored once."},
+                "reviewed_at": {"type": "string", "description": "When it was made, YYYY-MM-DDTHH:MM:SS with Z or "
+                                "±HH:MM; now without it."},
+                "duration_ms": {"type": "integer", "minimum": 0, "description": "How long the answer took."},
+                "mode": {"type": "string", "maxLength": 64, "description": "How it was made, a short name."},
+            }},
+            "annotations": {"title": "Review a flashcard", **write},
+        },
     ]
     for tool in tools:
         if tool["name"] in MCP_READS:
@@ -3747,6 +3887,12 @@ def shown_whole(cur, ref):
                    "edit its body with the brain command")
 
 
+def json_text(answer):
+    """An answer for a program (a review page) rather than a reader: the JSON
+    the HTTP API gives."""
+    return json.dumps(answer, default=str, ensure_ascii=False)
+
+
 def mcp_call(cur, caller, name, args):
     """Run one tool and return its text; a Fail becomes the tool's error."""
     if "scope" in args:
@@ -3759,6 +3905,14 @@ def mcp_call(cur, caller, name, args):
         return mcp_read_page(cur, caller, name, args)
     if name == "brain_task_batch":
         return brain_format.task_batch(task_batch(cur, caller, {}, args, over_mcp=True))
+    if name == "brain_decks":
+        return json_text(list_decks(cur, caller, {}, {}))
+    if name == "brain_due":
+        decks = args.get("decks") or []
+        if not isinstance(decks, list):
+            raise Fail(400, "decks is a list of decks")
+        return json_text(due(cur, caller, {"deck": decks, **{key: [args[key]] for key in ("limit", "new", "tz")
+                                                             if args.get(key) is not None}}, {}))
     cur.execute("SELECT brain_change_lock()")
 
     def node_text(nid):
@@ -3790,6 +3944,8 @@ def mcp_call(cur, caller, name, args):
             shown_whole(cur, args.get("id"))
         edited = edit_node(cur, caller, {}, body, args.get("id"))
         return "changed:\n" + node_text(edited["id"]) + brain_format.warning(edited)
+    if name == "brain_review":
+        return json_text(review_card(cur, caller, args))
     if name == "brain_link":
         return create_edge(cur, caller, {}, {"src": args.get("src"), "type": args.get("type"),
                                              "dst": args.get("dst"), "key": args.get("key"),
@@ -3905,14 +4061,15 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("GET", "/v1/cards", list_cards),
     ("POST", "/v1/reviews", add_reviews),
     ("GET", "/v1/reviews", list_reviews),
+    ("GET", "/v1/due", due),
 )]
 
 # The finder lists and searches titles on the same route.
 NOTE_ROUTES = (titles, show, add_node, edit_node)
-# What a review client reads and writes: decks, cards and their reviews.
-REVIEW_ROUTES = (list_decks, deck_cards, list_cards, list_reviews, add_reviews)
+# What a review client reads and writes: decks, cards, what is due and the reviews.
+REVIEW_ROUTES = (list_decks, deck_cards, list_cards, list_reviews, add_reviews, due)
 # The reads of several queries that see one snapshot (connect).
-SNAPSHOT_READS = (wake, zoom, recall, log_blocks)
+SNAPSHOT_READS = (wake, zoom, recall, log_blocks, due)
 
 
 def database_error(error):

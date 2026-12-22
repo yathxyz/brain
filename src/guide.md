@@ -277,6 +277,8 @@ contacting a server or reading a token.
     brain link <src> <type> <dst>      brain unlink <edge-id>
     brain decks                        brain deck <deck>      the decks, a deck's cards
     brain deck add|remove <deck> <card>...                   put cards in a deck, take them out
+    brain due [--deck REF]... [-n N] [--new N] [--tz ZONE]   the flashcards to review now, in order
+                                       (Anki's schedule of published cards is apart from it)
     brain reviews [--card REF] [--after CURSOR]              card reviews, oldest first
     brain decks-from-props [--dry-run]                       once: decks from the cards' props.deck
     brain agenda [--from DATE] [--days N] [--tag T] [--projections | --no-projections]
