@@ -6,7 +6,7 @@ task tokens in 0.6, alarms on CalDAV tasks in 0.7, tasks anyone cleared works
 on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
 in 0.11, note tokens in 0.14, UTC creation-time task IDs (with numeric
 aliases) in 0.15, the memory log in 0.18, decks and card reviews in 0.19,
-and the memory log's tree in 0.20 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
+the memory log's tree in 0.20, and the flashcards' schedule in 0.22 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
 which the service (`../nix/server.nix`, deployed by computer's
 `modules/brain.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
@@ -98,7 +98,9 @@ Decisions taken:
    to update or delete one; a trigger refuses both to the roles that
    bypass it, but for the cascade of a card's purge. `seq` orders them for
    the reviews' cursor, safe because the service writes them under the
-   writers' lock (`docs/API.md` §14).
+   writers' lock (`docs/API.md` §14). When a card is due is in no column:
+   the service works it out from the card's reviews when asked
+   (`src/brain_schedule.py`).
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,

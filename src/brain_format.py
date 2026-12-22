@@ -312,6 +312,24 @@ def reviews(rows):
     return "\n".join(lines) or "no reviews"
 
 
+def span(seconds):
+    return f"{seconds // 86400}d" if seconds >= 86400 else f"{seconds // 60}m"
+
+
+def due(out):
+    """The counts, then two lines a card: short id, state, front, decks; and when each grade brings it back."""
+    n = out["counts"]
+    lines = [f"{count(n['due'], 'review')} due, {n['learning']} learning, {n['new']} new;"
+             f" {n['reviewed_today']} of {count(n['total'], 'card')} reviewed today"]
+    for card in out["cards"]:
+        decks = ", ".join(deck["title"] or "(untitled)" for deck in card["decks"])
+        lines.append(f"{short_id(card['id'])}  {card['state']:<8}  {' '.join((card['front'] or '(untitled)').split())}"
+                     + (f"  [{decks}]" if decks else ""))
+        lines.append("    " + "  ".join(f"{GRADES[int(grade)]} {span(after)}" for grade, after in card["next"].items())
+                     + (f"  (due {card['due_at']})" if card["due_at"] else ""))
+    return "\n".join(lines)
+
+
 def task_line(task):
     """task:20261201-151207 [A] next   Title  due 2026-10-20  waiting on X  :tag:tag:  by Claude"""
     if task.get("projected"):
