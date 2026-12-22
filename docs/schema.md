@@ -100,8 +100,7 @@ Decisions taken:
    the reviews' cursor, safe because the service writes them under the
    writers' lock (`docs/API.md` §14). When a card is due is in no column:
    the service works it out from the card's reviews when asked
-   (`src/brain_schedule.py`). Anki's schedule of a published card is
-   Anki's, and neither has the other's reviews.
+   (`src/brain_schedule.py`).
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,

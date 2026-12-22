@@ -679,7 +679,7 @@ def command():
     p.add_argument("--deck", action="append", metavar="REF", help="only this deck's cards (repeatable)")
     p.add_argument("-n", "--limit", type=int, help="how many cards to list (1-100, default 20)")
     p.add_argument("--new", type=int, metavar="N", help="how many new cards may be started in a day (default 10)")
-    p.add_argument("--tz", help="the IANA time zone whose midnight begins a day (default UTC)")
+    p.add_argument("--tz", help="the IANA time zone in which a day begins, at 04:00 (default UTC)")
     p = commands.add_parser("decks-from-props", help="once: put each card whose props.deck names a deck, and"
                             " which is in none, into the note of that title tagged deck, made if need be")
     p.add_argument("--dry-run", action="store_true", help="say what would be done, and do nothing")

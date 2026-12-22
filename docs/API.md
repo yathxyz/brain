@@ -1467,10 +1467,10 @@ each time; nothing of it is stored.
 
 | Parameter | Value |
 |---|---|
-| `deck` | a deck (a reference, §3), repeatable: only the cards in any of them. Every card without it; 404 for one that is no deck the caller sees |
+| `deck` | a deck (a reference, §3), repeatable: only the cards in any of them. Every card without it; 404 for one that is no deck the caller sees, 400 for a blank one |
 | `limit` | how many cards to answer with, 1 to 100, default 20 |
 | `new` | how many new cards may be started in a day, default 10 |
-| `tz` | the IANA time zone whose midnight begins a day, default `UTC` |
+| `tz` | the IANA time zone in which a day begins, at 04:00, default `UTC` |
 
 ```json
 {"now": "…Z",
@@ -1482,32 +1482,45 @@ each time; nothing of it is stored.
 ```
 
 - `cards` come in the order to review them: learning cards due, the
-  longest due first; then reviews due, the most overdue for their interval
-  first; then new cards, in id order (oldest first).
+  longest due first; then reviews due, the most days late for their
+  interval first and, of those due today, the shortest interval first; then
+  new cards, in id order (oldest first).
 - `counts` are of cards, whatever the `limit`: `due` the reviews due now
   and `learning` the learning cards due now (not in `due`), `new` the new
   cards that can still be started today, `reviewed_today` those last graded
-  today, `total` all the cards asked for. A card first graded today takes
+  today, `total` all the active cards asked for. A card first graded today takes
   one of the day's `new`, if it is among the cards asked for.
 - `state` is `new` (never graded), `learning` (graded again last) or
   `review`. `due_at` and `last_reviewed_at` are `null` for a new card.
   `reps` counts its graded reviews, `lapses` the agains it got in `review`.
-- `next` is the seconds until the card returns, for each grade given now.
+- `next` is the interval each grade given now would set, in seconds: 600
+  for again, else days of 86400, though the card is ready when the day begins.
 - `front` is the title where a card has no `props.front`.
 
 The schedule is FSRS-6 with its default parameters at 90% desired
 retention (`src/brain_schedule.py` names the source). It takes a card's
-reviews in the order brain received them, whoever wrote them, each made at
-`reviewed_at`, or at `received_at` if that is earlier. Grade 1 brings the
-card back in ten minutes, any other in a whole number of days, at least 1.
-Grade 0 takes back the last review that still stands, a suspension or a
-burial too; several in a row take back several. A suspended card is not
-due until it is graded 1 to 4; a buried one not before the next day in
-`tz`.
+reviews, whoever wrote them, in the order they were made: each at
+`reviewed_at`, or at `received_at` if that is earlier (and one from before
+1970 in 1970), those of one time in the order brain received them. So a
+review made offline and sent late counts where it belongs. Grade 1 brings
+the card back in ten minutes, any other in a whole number of days, at
+least 1. Grade 0 takes back the last review brain received that still
+stands, a suspension or a burial too, whenever it was made; several in a
+row take back several. A suspended card is not
+due until it is graded 1 to 4; a buried one not before the next day
+begins.
 
-**Anki keeps its own schedule** for the cards published to it. The two do
-not exchange reviews: a card graded in Anki is as due in brain as before,
-and the other way round.
+A **day** begins at 04:00 in `tz`: a review at 00:30 belongs to the evening
+before. It is the one notion of a day here: a card in review is due when
+the day of its last review plus the interval begins, so `due_at` is that
+04:00 (in UTC), whatever the hour of the review; the days between two
+reviews are the days between theirs; and today, for `reviewed_today`, `new`
+and a burial, is such a day. Again is ten minutes to the second. Ask with
+the same `tz` everywhere, for the days follow it.
+
+A card whose `props.status` is there and not `active` (a draft) is not
+scheduled: it is in neither `cards` nor `counts`. Its reviews are stored
+all the same, and count once it is active.
 
 The command line:
 
@@ -1542,13 +1555,14 @@ runs at once can both make the same deck.
 Over MCP (0.22) three tools answer with JSON text:
 
 - `brain_decks`: as `GET /v1/decks`.
-- `brain_due`: as `GET /v1/due`, with `decks`, a list, for `deck`.
+- `brain_due`: as `GET /v1/due`, with `decks`, a list (empty: every card), for `deck`.
 - `brain_review` stores one review: `card` and `grade`, and optionally `id`,
-  `reviewed_at` (now without it), `duration_ms` and `mode`. It answers
+  `reviewed_at` (now without it), `duration_ms`, `mode` and `tz`, as for
+  `brain_due`. It answers
   `{"review", "card"}`: the review as `POST /v1/reviews` answers it, and the
-  card's new entry as in `GET /v1/due`. There `due_at` is `null` for a
-  suspended card, and for a buried one no earlier than the next midnight in
-  UTC. Send an `id` to make a retry safe: the same review sent again with it
+  card's new entry as in `GET /v1/due`, `null` for a card that is not
+  active. There `due_at` is `null` for a suspended card, and for a buried
+  one no earlier than the next day's beginning. Send an `id` to make a retry safe: the same review sent again with it
   stores nothing.
 
 A chatbot adds a card with `brain_add` and puts it in a deck with
