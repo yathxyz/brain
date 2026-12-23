@@ -67,18 +67,47 @@ def test_what_will_never_be_done_keeps_blocking(api, task, wait, gone):
     wait(game, engine)
     change(api, engine, **gone)
     assert look(api, game)["may"] == "wait"
+    answer = api.ok("POST", "/mcp", token="agents", body={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "brain_show", "arguments": {"id": game["id"]}}})
+    assert "waits for Engine (" in answer["result"]["content"][0]["text"]
 
 
 def test_a_repeating_task_counts_from_when_the_wait_was_set(api, cluster, task, wait):
     backup, move = task("Backup", due="2026-12-01", recur="+1w"), task("Move house")
     change(api, backup, state="done")
-    # The stamp of a completion has whole seconds: make that one clearly older.
+    # Stamps have whole seconds: make the first clearly older than the second.
     untriggered(cluster, "UPDATE node SET props = props || '{\"last_done\": \"2026-12-01T10:00:00Z\"}'"
                 f" WHERE id = '{backup['id']}'")
     wait(move, backup)
     assert look(api, move)["may"] == "wait"
     assert [t["title"] for t in change(api, backup, state="done")["freed"]] == ["Move house"]
     assert look(api, move)["may"] == "go"
+
+
+def test_a_completion_before_the_wait_does_not_count(api, task):
+    """Not even in the same transaction."""
+    backup = task("Backup first", due="2026-12-01", recur="+1w", client_id="backup-first")
+    move = task("Move after")
+    change(api, backup, state="done")
+    edge = {"src": move["id"], "type": "waits_for", "dst": backup["id"]}
+    api.ok("POST", "/v1/edges", token="agents", body=edge)
+    assert look(api, move)["may"] == "wait"
+    # The end of a series that was cancelled frees nobody.
+    last = task("Last lesson", scheduled="2026-12-01", recur="dates:2026-12-01")
+    api.ok("POST", "/v1/edges", token="agents", body={**edge, "dst": last["id"]})
+    change(api, last, state="cancelled")
+    assert [w["finished"] for w in look(api, move)["waits_for"]] == [False, False]
+
+
+def test_many_ways_to_the_same_task_are_checked_quickly(api, task, wait):
+    layers = [[task(f"L{i}{side}") for side in "ab"] for i in range(16)]
+    for upper, lower in zip(layers, layers[1:]):
+        for src in upper:
+            for dst in lower:
+                wait(src, dst)
+    wait(task("Above all"), layers[0][0])
+    assert ask(api, "POST", "/v1/edges", token="agents", body={
+        "src": layers[-1][0]["id"], "type": "waits_for", "dst": layers[0][0]["id"]})[0] == 409
 
 
 def test_a_circle_is_refused_and_named(api, task, wait):
@@ -93,7 +122,7 @@ def test_a_circle_is_refused_and_named(api, task, wait):
 
 
 @pytest.mark.parametrize("body, said", [
-    ({"props": {"until": "x"}}, "unknown waits_for props"), ({"props": {"prepare": "yes"}}, "true or false"),
+    ({"props": {"until": "x"}}, "unknown waits_for props"), ({"props": {"last_done": "x"}}, "unknown waits_for props"), ({"props": {"prepare": "yes"}}, "true or false"),
     ({"key": "k"}, "takes no key"), ({"props": {"why": "a\nb"}}, "one line")])
 def test_a_wait_is_well_formed(api, task, body, said):
     a, b = task("A"), task("B")
@@ -130,6 +159,9 @@ def test_the_agenda_keeps_what_waits_apart(api, task, wait):
     agenda = api.ok("GET", "/v1/agenda", token="agents")
     assert game["id"] in [t["id"] for t in agenda["waiting"]]
     assert game["id"] not in [t["id"] for t in agenda["next"]]
+    change(api, game, due="2999-01-01")  # a date that far off does not show it either
+    assert game["id"] in [t["id"] for t in api.ok("GET", "/v1/agenda", token="agents")["waiting"]]
+    change(api, game, due=None)
     change(api, engine, state="done")
     assert game["id"] in [t["id"] for t in api.ok("GET", "/v1/agenda", token="agents")["next"]]
 
@@ -285,7 +317,8 @@ PREPARING = {**HELD, "may": "prepare", "waits_for": [{**HELD["waits_for"][0], "p
     (PREPARING, "Agent", {"prompt": "x"}, True),
     (PREPARING, "Write", {"file_path": "/x/design.md"}, True),
     (PREPARING, "Write", {"file_path": "/x/docs/drawing.html"}, True),
-    (PREPARING, "Write", {"file_path": "/x/docs/../a.py"}, False),
+    (PREPARING, "Write", {"file_path": "/x/docs/../a.html"}, False),
+    (PREPARING, "Write", {"file_path": "/x/docs/a.py"}, False),
     (PREPARING, "NotebookEdit", {"notebook_path": "/x/a.ipynb"}, False),
     ({**HELD, "may": "go"}, "Write", {"file_path": "/x/a.py"}, True),
 ])

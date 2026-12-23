@@ -121,6 +121,8 @@ def node(record, history=(), body_limit=None):
     ]
     if record["revision"] > 1:
         lines.append(f"  updated   {record['updated_at']} by {record['updated_by_title']}")
+    if held := waits(record):
+        lines.append(f"  {held}")
     if record.get("occurred_at"):
         lines.append(f"  occurred  {record['occurred_at']}")
     if record.get("deleted_at"):

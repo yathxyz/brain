@@ -62,7 +62,9 @@ BEGIN
 END $$;
 
 -- The same rule when a task at either end of a wait changes its tags. A task
--- the writer cannot see is passed over, or the refusal would tell of it.
+-- the writer cannot see is passed over, or the refusal would tell of it. That
+-- leaves the rule open to writers each cleared for a tag the other is not,
+-- which takes two hiding tags in use on tasks.
 CREATE FUNCTION task_wait_tags() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

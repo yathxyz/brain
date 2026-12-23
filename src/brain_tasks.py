@@ -720,19 +720,15 @@ def projections(props, start, end):
         yield key, when, "due+scheduled" if next(group, None) is not None else field
 
 
-def finished(blocker, since):
+def finished(blocker, last_done):
     """Whether what a task waits for has happened: BLOCKER (state, last_done,
     deleted_at) is done, or, as a repeating task never stays done, was
-    completed since the wait was set. Cancelled or deleted, it will not
-    happen, and its waiters stay blocked until the owner says what then."""
-    if blocker["deleted_at"] is not None:
+    completed since the wait was set, when its stamp was LAST_DONE. Cancelled
+    or deleted, it will not happen, and its waiters stay blocked until the
+    owner says what then."""
+    if blocker["deleted_at"] is not None or blocker["state"] == "cancelled":
         return False
-    if blocker["state"] == "done":
-        return True
-    try:
-        return datetime.fromisoformat(blocker["last_done"]) >= since.replace(microsecond=0)
-    except (TypeError, ValueError):
-        return False
+    return blocker["state"] == "done" or blocker["last_done"] != last_done
 
 
 def may(waits):

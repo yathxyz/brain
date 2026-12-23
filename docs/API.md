@@ -673,7 +673,8 @@ Every full task in an answer carries `waits_for`, a list of `{edge_id, since, id
 number, title, state, deleted_at, part_of, prepare, why, finished, ahead}`,
 and `may`, computed as it is read: `go`, `prepare` or `wait`. `finished` is true
 when the other task is `done` or, repeating, was completed since the wait was
-set; cancelled or deleted it is not. `part_of` is the title of the task that
+set; cancelled or deleted it is not. Skipping one occurrence of a
+repeating task counts as completing it, as it does for its dates. `part_of` is the title of the task that
 contains it. `GET /v1/tasks/waits` returns `tasks`: every open task that waits
 for another, with these fields.
 
@@ -685,7 +686,8 @@ Any writer sets a wait. Retracting one needs owner trust, except for the session
 (`X-Brain-Session`) that set it, for ten minutes. An edge `goes_ahead_of`
 beside it, which takes owner trust and a `why`, lets the task start while the
 wait stays; `ahead` is then that reason. It counts for the wait it was given
-for, not for one set later.
+for, not for one set later. A wait for a deleted task is ended, not passed.
+`last_done` and `wait` in the `props` of these edges are brain's.
 
 Whoever sees a task sees what it waits for. So a wait for a task with a
 hiding tag that the waiting task lacks is refused, and so is a change of tags
@@ -694,7 +696,8 @@ that would lead there: hide the waiting task first, or show it last.
 `brain task gate` is a PreToolUse hook for Claude Code. While the task in
 `BRAIN_TASK` waits, it refuses edits, helpers and shell commands other than
 `brain` and saving with git; while it may be prepared, edits to anything but
-documents. Without an answer from brain it lets the call through and says so;
+documents (`.md`, `.org`, `.txt`, and `.html` and `.svg` in a `docs` folder or
+the temporary one). Without an answer from brain it lets the call through and says so;
 where `BRAIN_TASK` names no task, it lets it through in silence.
 
 ### Task ownership and listing

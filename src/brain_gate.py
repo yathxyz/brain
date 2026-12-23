@@ -15,12 +15,14 @@ import brain_format
 EDITS = ("Edit", "Write", "NotebookEdit")
 HELPERS = ("Agent", "Task", "Workflow")
 DOCUMENTS = (".md", ".org", ".txt")
+DRAWINGS = (".html", ".svg")
 GIT_READS_AND_SAVES = ("status", "log", "diff", "show", "add", "commit")
 
 
 def is_document(path):
     path = Path(os.path.normpath(path))
-    return path.suffix in DOCUMENTS or "docs" in path.parts or path.is_relative_to(tempfile.gettempdir())
+    return path.suffix in DOCUMENTS or path.suffix in DRAWINGS and (
+        "docs" in path.parts or path.is_relative_to(tempfile.gettempdir()))
 
 
 def only_records(command):
