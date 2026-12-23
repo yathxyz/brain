@@ -325,5 +325,6 @@ def test_a_page_is_opened_in_a_frame_it_cannot_leave():
     shown = brain_page.sandboxed('"></iframe><script>parent.x = 1</script>&quot;', "<b>T</b>")
     assert shown.count("<script") == shown.count("</iframe><script") == 0 and shown.count("<iframe") == 1
     assert "<title>&lt;b&gt;T&lt;/b&gt;</title>" in shown
+    assert "a[href^=" in shown  # links to a place in the page (PLACES)
     assert "allow-same-origin" not in shown and "allow-top" not in shown and "allow-popups" not in shown
     assert shown.index("Content-Security-Policy") < shown.index("<iframe")
