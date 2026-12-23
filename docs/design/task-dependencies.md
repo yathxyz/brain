@@ -32,7 +32,7 @@ None of them stops a worker that is already running. That part is ours.
 - **Finished** means the blocker is `done`. A repeating task never stays
   done, so for one it means completed since the wait was set.
 - **A milestone is a task.** A project is seldom done, so one waits for a
-  part of it: `--until "first page judged"` makes that a task of its own,
+  part of it: `--until "first scene runs"` makes that a task of its own,
   contained in the project's, and waits for it. No second notion of done.
 - **Several blockers**: all of them must be finished.
 - **Cycles** are refused, naming the tasks on the way round.
@@ -61,16 +61,16 @@ session that set a wait may take it back for ten minutes, for slips.
 
 ## How it is said
 
-    brain task wait project:football --for project:looklab
-    brain task wait project:tell --for project:looklab --until "first page judged" --may-prepare
-    brain task unwait project:football --for project:looklab
-    brain --owner task go-ahead project:football --why "the look can come later"
+    brain task wait project:game --for project:engine
+    brain task wait project:level --for project:engine --until "first scene runs" --may-prepare
+    brain task unwait project:game --for project:engine
+    brain --owner task go-ahead project:game --why "the engine can come later"
     brain task tree [REF]
     brain task ready REF [--prepare]     exit 0 free, 3 blocked
 
 `project:NAME` is an identifier on the project's task, so it resolves like
 `doi:` and `task:` do. A session number is Workbench's: whoever hears
-"152" looks up the session's name first.
+a number looks up the session's name first.
 
 ## What makes it binding
 

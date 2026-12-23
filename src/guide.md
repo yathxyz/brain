@@ -178,7 +178,7 @@ work is about. Deleting a task the owner made is the owner's.
 in `--json` the returned task includes `"deleted": true`.
 
 **A task can wait for another.** `brain task wait A --for B` says that A may
-not start before B is done. `--until "first page judged"` waits only for
+not start before B is done. `--until "first scene runs"` waits only for
 that part of B, which becomes a task of its own; `--may-prepare` lets A be
 researched and designed meanwhile, not built. A blocked task cannot become
 `next`, and the agenda lists it under what it waits for. Before you start
