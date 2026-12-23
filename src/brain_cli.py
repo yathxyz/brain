@@ -282,6 +282,18 @@ def task_fields(args):
     return body
 
 
+def join_cursors(words):
+    """The arguments with each `--after CURSOR` as one word: a page cursor may
+    start with -, and argparse would take it for an option."""
+    words, joined = iter(words), []
+    for word in words:
+        if word == "--":
+            return [*joined, word, *words]
+        value = next(words, None) if word == "--after" else None
+        joined.append(word if value is None else f"{word}={value}")
+    return joined
+
+
 def retag_words(words):
     """`brain tag`'s arguments, as notmuch reads them: +a adds a tag, -b
     removes one, and the query starts at -- or at the first word that is
@@ -888,7 +900,7 @@ def command():
     retag = None
     if at is not None and argv[at] == "tag" and not {"-h", "--help"} & {*argv[at + 1:]}:
         retag, argv = retag_words(argv[at + 1:]), argv[:at + 1]
-    args = parser.parse_args(argv)
+    args = parser.parse_args(join_cursors(argv))
 
     if args.command == "guide":
         print(GUIDE.read_text())

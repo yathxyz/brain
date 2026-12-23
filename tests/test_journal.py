@@ -287,6 +287,24 @@ def test_journal_cli_and_mcp_accept_returned_cursor_and_real_instant(api, brain)
     assert not failed and "Late" in text and "Noon" not in text
 
 
+def test_the_command_line_takes_a_cursor_that_starts_with_a_dash(api, brain, monkeypatch):
+    day = "2157-07-08"
+    entries = [add(api, day, f"Entry {n}")["id"] for n in range(2)]
+    parent = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Parent of two"})["id"]
+    parts = [api.ok("POST", "/v1/nodes", body={"kind": "file", "title": f"Part {n}",
+                                               "links": [{"type": "attached", "to": parent}]})["id"] for n in range(2)]
+    for args, listed, ids in ((("journal", "list", day), "entries", entries), (("item", parent), "parts", parts)):
+        path = f"/v1/journal?date={day}&limit=1" if listed == "entries" else f"/v1/items/{parent}?limit=1"
+        # A cursor's first character depends on the service's key: one in 64 gives a dash.
+        for n in range(10_000):
+            monkeypatch.setattr(brain_server, "PAGE_KEY", n.to_bytes(16))
+            cursor = api.ok("GET", path)["next_cursor"]
+            if cursor.startswith("-"):
+                break
+        page = json.loads(brain("--json", *args, "-n", "1", "--after", cursor).stdout)
+        assert [r["id"] for r in page[listed]] == ids[1:]
+
+
 def test_legacy_journal_like_props_do_not_poison_a_page_or_prevent_hiding(api, service_config):
     day, instant = "2157-09-10", "2157-09-10T01:00:00Z"
     bad = []
