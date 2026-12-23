@@ -371,7 +371,11 @@ host does this, and no text leaves it (`schema.md`). `by=words` or
 - Only loose words are looked for by meaning. Tags, kinds, tasks, dates,
   `"phrases"` and everything under a `not` or `-` hold exactly in both ways.
   A query of nothing else is not looked for by meaning (400 with
-  `by=meaning`), nor are messages and the memory log.
+  `by=meaning`), nor are messages and the memory log. Phrases and
+  exclusions read the title and body, as the search by words does, and not
+  the props that are also read for meaning (a card's `front` and `back`, a
+  reference's `abstract`). The loose words of all branches of an `or` are
+  looked for together, among the records that any branch admits.
 - Every hit by words that `by=words` would give is there. Hits by meaning
   alone take the room that `limit` leaves. The order is by both rankings
   together (reciprocal rank fusion).

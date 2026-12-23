@@ -26,8 +26,10 @@ MODEL = "embeddinggemma-2-q8:1"
 DIMENSIONS = 256
 QUERY = "task: search result | query: {}"
 DOCUMENT = "title: {} | text: {}"
-# Records below this similarity to a query are taken as unrelated.
-FLOOR = 0.3
+# Records below this similarity to a query are taken as unrelated. It goes
+# with the model: this one finds half of all records above 0.59 to any query
+# (docs/schema.md has the numbers). Measure it again for another model.
+FLOOR = 0.62
 
 # Raw logs are not embedded, as search leaves them out unless asked.
 NOT_EMBEDDED = ("message", "line", "block")
@@ -108,7 +110,7 @@ class Unavailable(Exception):
 
 
 class Broken(Unavailable):
-    """The model was there and broke off or took too long: perhaps over this text."""
+    """The model was there and broke off, took too long or said nothing that can be read: perhaps over this text."""
 
 
 class Refused(Exception):
@@ -151,10 +153,10 @@ class Model:
         try:
             rows = sorted(json.loads(answer)["data"], key=lambda row: row["index"])
             vectors = [literal(row["embedding"]) for row in rows]
-        except (ValueError, TypeError, KeyError):
-            raise Unavailable("an answer that cannot be read") from None
+        except (ValueError, TypeError, KeyError, OverflowError):
+            raise Broken("an answer that cannot be read") from None
         if len(vectors) != len(texts):
-            raise Unavailable("an answer of the wrong length")
+            raise Broken("an answer of the wrong length")
         return vectors
 
     def query(self, words):

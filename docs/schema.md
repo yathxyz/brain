@@ -113,9 +113,12 @@ Decisions taken:
    Row-level security shows a vector to whoever sees its record. There is no
    vector index: one picks its candidates before the policies are asked, so
    a hidden record would take a visible one's place. Every search measures
-   all that the caller sees. How long that takes grows with the number of
-   all records, as it does for the search by words; nothing else about a
-   hidden record shows. `searchable_text` is the one place that says what
+   all that the caller sees: 0.2 s for 10,000 records in 20,000 parts, beside
+   50,000 logged messages, on a busy host. How long that takes grows with the number of
+   all records, as it does for the search by words, and how soon a record is
+   read for its meaning, or whether the model answers a search in time, on how
+   much there is to read, hidden records too. Nothing else about a hidden
+   record shows. `searchable_text` is the one place that says what
    text a record has. Messages and the memory log are not embedded.
 
 What stays relational, and what goes into `props`: anything unique or looked
@@ -293,6 +296,28 @@ cluster-wide, and each item below needs handling.
   as ever and searches go by words. After each request the worker rests as
   long as the request took, so filling the table uses half of the model's
   threads' time at most.
+- **The model was chosen by measuring** (2026-12-23, `tests/meaning/set.json`:
+  71 invented records in English, German and Greek, and 62 queries that share
+  no word with the record they are after). All at 8 bits, two threads, on a
+  busy 20-core host:
+
+  | model | numbers | first | in the first 10 | a query | memory |
+  | --- | --- | --- | --- | --- | --- |
+  | EmbeddingGemma 2 | 768 | 84 % | 95 % | 0.3 s | 495 MB |
+  | the same, cut | **256** | 82 % | 95 % | | |
+  | the same, cut | 128 | 63 % | 95 % | | |
+  | Qwen3 Embedding 0.6B | 1024 | 84 % | 97 % | 1.7 s | 1140 MB |
+  | Granite Embedding 97M | 384 | 74 % | 100 % | 0.1 s | 241 MB |
+  | Harrier 270M | 640 | 74 % | 94 % | 0.4 s | 425 MB |
+
+  E5 small found next to nothing as it was run here. One query is 1.6 %, so
+  the first two rows and Qwen3 are equal. How long a part of a text is, from
+  400 to 1600 characters, made no difference; at 3000 it was slightly worse.
+- **Unrelated has to be cut off.** To this model any two texts are somewhat
+  alike: half of all records are above 0.59 to any query. Without a limit
+  every search would fill up with them. At 0.62 (`FLOOR`) the same queries
+  find what they found, and 14 queries that nothing answers get 2.4 records
+  in place of 20. At 0.64 the first right record is lost.
 - **A record is opened on purpose.** The service keeps a hiding tag that a
   whole list of tags leaves out, so a client that sends a record back
   without its tags opens nothing; the tag goes when a write names it to be

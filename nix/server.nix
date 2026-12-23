@@ -205,8 +205,8 @@ in {
         while it is down, search goes by words'';
       threads = lib.mkOption {
         type = lib.types.ints.positive;
-        default = 4;
-        description = "How many processor threads the model may use.";
+        default = 2;
+        description = "How many processor threads the model may use. More make a search hardly faster.";
       };
     };
     backupRole = lib.mkOption {
@@ -288,6 +288,9 @@ in {
     systemd.services.brain-embed = lib.mkIf cfg.meaning.enable {
       description = "The language model of brain's search by meaning";
       wantedBy = ["multi-user.target"];
+      # Threads that wait for each other sleep: spinning, on a busy host, took
+      # nearly twice the processor time.
+      environment.OMP_WAIT_POLICY = "passive";
       serviceConfig = {
         ExecStart = model.command cfg.meaning.threads modelSocket;
         User = "brain-embed";

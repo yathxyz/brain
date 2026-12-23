@@ -33,8 +33,12 @@ def test_search_by_meaning_finds_what_words_do_not(cluster, service_config):
     config = {**service_config, "meaning": {"socket": os.environ["BRAIN_MODEL_SOCKET"]}}
     with brain_server.make_server(config) as server, serving(server) as url:
         api = client(url)
-        ids = {key: api.ok("POST", "/v1/nodes", body=record)["id"] for key, record in SET["records"].items()}
-        names = {nid: key for key, nid in ids.items()}
+        ids = {}
+        for key, record in SET["records"].items():
+            if record["kind"] == "flashcard":
+                record = {**record, "props": {"front": record["title"], "back": record["body"]}}
+            ids[key] = api.ok("POST", "/v1/nodes", body=record)["id"]
+        names = {nid: key for key, nid in ids.items()}  # brain's own records of who writes have none
         worker = brain_server.meaning_worker(config)
         until = time.monotonic() + 120
         while True:
@@ -51,7 +55,7 @@ def test_search_by_meaning_finds_what_words_do_not(cluster, service_config):
         def found(query, by):
             answer = api.ok("GET", "/v1/search?" + urlencode({"q": query, "by": by, "limit": 10}))
             assert by == "words" or answer["meaning"] == "used"
-            return [names[row["id"]] for row in answer["results"]]
+            return [names.get(row["id"]) for row in answer["results"]]
 
         measured = {}
         print(f"{'queries':<16} {'search by':<10} first  in 3  in 10  mean reciprocal rank")
@@ -62,9 +66,9 @@ def test_search_by_meaning_finds_what_words_do_not(cluster, service_config):
                 print(f"{kind:<16} {by:<10} " + "  ".join(f"{x:5.2f}" for x in result))
         nothing = [len(found(query, "meaning")) for query in SET["nothing"]]
         print(f"queries nothing answers: {sum(nothing) / len(nothing):.1f} hits of 10 on average")
-        like = [place([names[row["id"]] for row in api.ok("GET", f"/v1/nodes/{ids[a]}/like?limit=5")["results"]], b)
+        like = [place([names.get(row["id"]) for row in api.ok("GET", f"/v1/nodes/{ids[a]}/like")["results"]], b)
                 for a, b in SET["like"]]
-        print(f"like: {sum(map(bool, like))} of {len(like)} related records within 5")
+        print(f"like: {sum(map(bool, like))} of {len(like)} related records among the 10 it lists")
 
         assert measured["meaning", "both"][2] >= 0.9 and measured["meaning", "words"][2] <= 0.1
         # The words' own hits stay where they were, or better.

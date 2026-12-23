@@ -59,8 +59,10 @@ class Handler(BaseHTTPRequestHandler):
         texts = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
         self.server.asked += texts
         status = self.server.before(texts) or 200
+        said, status = (status, 200) if isinstance(status, bytes) else (None, status)
         data = [{"index": i, "embedding": fake_vector(text)} for i, text in enumerate(texts)]
         answer = json.dumps({"data": data[::-1]} if status == 200 else {"error": {}}).encode()
+        answer = said or answer
         self.send_response(status)
         self.send_header("Content-Length", str(len(answer)))
         self.end_headers()
@@ -76,10 +78,13 @@ def home(cluster, service_config):
               "meaning": {"socket": str(cluster["root"] / "model.sock")}}
     brain_server.migrate(config)
     listening = dict(brain_server.LISTEN_DATABASE)
+    floor = brain_meaning.FLOOR
+    brain_meaning.FLOOR = 0.3  # The fake model's: less than one word in three means the same.
     try:
         with brain_server.make_server(config) as server, serving(server) as url:
             yield client(url, config)
     finally:
+        brain_meaning.FLOOR = floor
         brain_server.MEANING.clear()
         brain_server.LISTEN_DATABASE.clear()
         brain_server.LISTEN_DATABASE.update(listening)
@@ -87,6 +92,11 @@ def home(cluster, service_config):
 
 @pytest.fixture
 def model(home):
+    # What earlier tests wrote is near to nothing any more.
+    with brain_server.connect(home.config) as conn, conn.cursor() as cur:
+        brain_server.set_context(cur, home.config, brain_server.SYSTEM_ACTOR, list(home.config["hiding"]), "owner", "t")
+        cur.execute("SELECT brain_change_lock()")
+        cur.execute("UPDATE node SET deleted_at = now() WHERE deleted_at IS NULL AND kind IN ('note', 'task')")
     path = home.config["meaning"]["socket"]
     if os.path.exists(path):
         os.unlink(path)
@@ -165,7 +175,7 @@ def test_tags_kinds_dates_ids_phrases_and_exclusions_stay_exact(home, worker):
     assert ids(search(home, "fahrrad repair", tag=tag, kind="note")) == [note]
     assert ids(search(home, f"fahrrad repair not tag:{tag}")) == [other]
     assert ids(search(home, f"bike repair tag:{tag} -chain")) == []
-    assert ids(search(home, f'bike tag:{tag} "repair chain"')) == [] == ids(search(home, "bike date:2031-01-01"))
+    assert ids(search(home, f'bike tag:{tag} "chain repair"')) == [] == ids(search(home, "bike date:2031-01-01"))
     number = home.ok("GET", f"/v1/nodes/{task}")["number"]
     assert ids(search(home, f"bike task:{number}")) == [task]
     # A query of exact terms alone does not ask the model.
@@ -198,7 +208,7 @@ def test_nothing_tells_of_a_hidden_record(home, worker):
     assert ids(before) == [seen]
     hidden = [add(home, "Physician appointment", "doctor appointment " * 3, tags=["prv"]) for _ in range(60)]
     waiting = add(home, "Doctor appointment", "not yet read", tags=["prv"])
-    home.ok("POST", "/v1/edges", body={"src": seen, "dst": hidden[0], "rel": "relates"})
+    home.ok("POST", "/v1/edges", body={"src": seen, "dst": hidden[0], "type": "links_to"})
     catch_up(worker)
     # More hidden ones than are ranked, all nearer: neither hits, order, scores nor room change.
     assert search(home, "doctor appointment", token="chatbots", limit=3) == before
@@ -212,7 +222,8 @@ def test_nothing_tells_of_a_hidden_record(home, worker):
     home.ok("PATCH", f"/v1/nodes/{seen}", body={"add_tags": ["own"]})
     assert ids(search(home, "doctor appointment", token="chatbots")) == []
     assert seen not in ids(search(home, "doctor appointment", token="agents", by="meaning", limit=200))
-    home.ok("PATCH", f"/v1/nodes/{seen}", body={"remove_tags": ["own"]})
+    shown = home.ok("PATCH", f"/v1/nodes/{seen}", body={"remove_tags": ["own"]})
+    before["results"][0]["updated_at"] = shown["updated_at"]
     assert search(home, "doctor appointment", token="chatbots", limit=3) == before
     with brain_server.connect(home.config) as conn, conn.cursor() as cur:
         brain_server.set_context(cur, home.config, brain_server.SYSTEM_ACTOR, [], "agent", "t")
@@ -291,11 +302,13 @@ def test_a_model_that_hangs_slows_one_search_and_not_the_next(home, model, monke
         release.set()
 
 
-def test_a_record_the_model_breaks_off_on_holds_up_no_other(home, model, worker):
+@pytest.mark.parametrize("answer", [
+    None, b"{}", b'{"data": []}', b"not JSON", b'{"data": [{"index": 0, "embedding": [1%s]}]}' % (b"0" * 400)])
+def test_a_record_the_model_fails_on_holds_up_no_other(home, model, worker, answer):
     catch_up(worker)
     good = add(home, "Fine")
     bad = add(home, "Poison")
-    model.before = lambda texts: 1 / 0 if any("Poison" in text for text in texts) else None
+    model.before = lambda texts: (answer or 1 / 0) if any("Poison" in text for text in texts) else None
     model.handle_error = lambda *args: None
     with pytest.raises(brain_meaning.Broken):
         worker.step()
@@ -331,19 +344,20 @@ def test_like_lists_the_nearest_and_marks_the_linked(home, worker):
     one = add(home, "Bicycle wheel spoke", "bicycle wheel spoke", tags=["a"])
     twin = add(home, "Bike wheel spoke", "bike wheel spoke", tags=["b"])
     linked = add(home, "Fahrrad wheel", "fahrrad wheel brake", kind="task")
-    home.ok("POST", "/v1/edges", body={"src": linked, "dst": one, "rel": "about"})
+    home.ok("POST", "/v1/edges", body={"src": linked, "dst": one, "type": "about"})
     catch_up(worker)
     out = home.ok("GET", f"/v1/nodes/{one}/like")
     assert out["embedded"] and [row["id"] for row in out["results"]][:2] == [twin, linked]
-    assert [row["linked"] for row in out["results"]][:2] == [[], ["about"]]
+    assert [row["linked"] for row in out["results"]][:2] == [[], ["subject of"]]
     assert out["results"][0]["similarity"] == 1 and one not in [row["id"] for row in out["results"]]
     assert [row["id"] for row in home.ok("GET", f"/v1/nodes/{one}/like?kind=task")["results"]] == [linked]
     assert [row["id"] for row in home.ok("GET", f"/v1/nodes/{one}/like?tag=b")["results"]] == [twin]
     failed, text = mcp(home, "brain_like", id=one, limit=2)
     lines = [line for line in text.split("\n") if not line.startswith("    ")]
-    assert not failed and lines[0].startswith(f"1.00  {twin[-8:]}") and lines[1].endswith("[linked: about]")
+    assert not failed and lines[0].startswith(f"1.00  {twin[-8:]}") and lines[1].endswith("[linked: subject of]")
     failed, text = mcp(home, "brain_search", query="fahrrad spoke")
-    assert not failed and text.count("[by meaning]") == 2 == text.count("spoke\n    ")
+    assert not failed and text.count("[by meaning]") == 3
+    assert "[by meaning]\n    bicycle wheel spoke\n" in text and "[by meaning]\n    bike wheel spoke\n" in text
     failed, text = mcp(home, "brain_search", query="fahrrad spoke", by="words")
     assert not failed and text == "nothing found"
     fresh = add(home, "Not read yet")
@@ -361,9 +375,9 @@ def test_the_command_line(home, worker, cluster, tmp_path):
     one, two = add(home, "Vessel list", tags=[tag]), add(home, "Ship list", tags=[tag])
     catch_up(worker)
     out = brain("search", "ship", "list", f"tag:{tag}").splitlines()
-    assert out == [f"{two[-8:]}  note      Ship list  #{tag}", f"{one[-8:]}  note      Vessel list  #{tag}  [by meaning]"]
+    assert out == [f"{two[-8:]}  note      *Ship list  :{tag}:", f"{one[-8:]}  note      *Vessel list  :{tag}:  [by meaning]"]
     assert brain("search", "--by", "words", "ship", f"tag:{tag}").count("\n") == 1
-    assert brain("like", one[-8:], "--tag", tag) == f"1.00  {two[-8:]}  note      Ship list  #{tag}\n"
+    assert brain("like", one[-8:], "--tag", tag) == f"1.00  {two[-8:]}  note      *Ship list  :{tag}:\n"
 
 
 def test_the_worker_fills_the_backlog_and_goes_on_after_a_restart(home, model, monkeypatch, capfd):
@@ -404,7 +418,8 @@ def test_logs_are_not_embedded(home, worker):
         assert cur.fetchone()["n"] == 0
 
 
-def test_a_service_without_a_model_searches_by_words(api):
+def test_a_service_without_a_model_searches_by_words(api, monkeypatch):
+    monkeypatch.setattr(brain_server, "MEANING", {})
     word = f"w{uuid.uuid4().hex[:10]}"
     nid = add(api, f"Words only {word}")
     found = search(api, word)

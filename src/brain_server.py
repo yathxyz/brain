@@ -4217,7 +4217,7 @@ NOTE_ROUTES = (titles, show, add_node, edit_node)
 # What a review client reads and writes: decks, cards, what is due and the reviews.
 REVIEW_ROUTES = (list_decks, deck_cards, list_cards, list_reviews, add_reviews, due)
 # The reads of several queries that see one snapshot (connect).
-SNAPSHOT_READS = (wake, zoom, recall, log_blocks, due)
+SNAPSHOT_READS = (search, like, wake, zoom, recall, log_blocks, due)
 
 
 def database_error(error):

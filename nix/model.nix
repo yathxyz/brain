@@ -13,9 +13,13 @@
     url = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/embeddinggemma-2-Q8_0.gguf";
     hash = "sha256-IYisHeykt33/79YDwndqnXbZ107AGEE5KYLruECwkTU=";
   };
+  # Without BLAS: it takes over every multiplication of 32 tokens or more, and
+  # for a model of 8-bit weights unpacks them to floats each time, on threads
+  # of its own that --threads does not bound (ggml/src/ggml-blas in its source).
+  server = llama-cpp.override {blasSupport = false;};
   command = threads: socket:
     lib.escapeShellArgs [
-      "${llama-cpp}/bin/llama-server"
+      "${server}/bin/llama-server"
       "--model" "${file}"
       "--embedding"
       "--pooling" "mean"
