@@ -1091,6 +1091,9 @@ def read_page(body):
     except brain_page.NotAPage as error:
         raise Fail(400, str(error)) from None
     reject_secret("page", source)
+    page.names = {link_identifier(target) for target in page.links} - {None}
+    if len(page.names) > BODY_LINK_LIMIT:
+        raise Fail(400, f"a page may link to at most {BODY_LINK_LIMIT} records")
     body["html"] = page
 
 
@@ -1115,13 +1118,21 @@ def page_source(body):
 
 def page_fields(body, page, source, held=None):
     """The props.page and the fields of a note that a write of PAGE, its
-    SOURCE or both leaves, for a note that is the page HELD or is none yet."""
+    SOURCE or both leaves, for a note that is the page HELD or is none yet.
+    A page written without a source is `edited`: it is no longer what its
+    source has. That is a mark and not the source's hash, which would tell
+    of a version that may be hidden from who sees this one."""
     now = {**(held or {}), "format": "html"}
+    before = now.get("source")
     if page:
         now.update(sha256=page.sha256, size=page.size)
         body = {**body, "body": page.text}
-    if source:
-        now["source"] = {**source, "sha256": now["sha256"]}
+        if source:
+            now["source"] = source
+        elif before and page.sha256 != held["sha256"]:
+            now["source"] = {**before, "edited": True}
+    elif source:
+        now["source"] = {**source, "edited": True} if before and before.get("edited") else source
     return {k: v for k, v in body.items() if k not in ("html", "source")}, now
 
 
@@ -1134,8 +1145,9 @@ def add_page(cur, caller, query, body):
     """A note that is an HTML page. With a `source`, the page of that address
     is one note: sent again, it is written over the note's page, and the
     other fields of the request, which are for a new note, are left out. A
-    page changed here since it was last imported is not overwritten without
-    `force`. The answer's `imported` says new, updated or unchanged."""
+    page changed here since it was last imported, or that came from another
+    address, is not overwritten without `force`. The answer's `imported` says
+    new, updated or unchanged."""
     if body.get("kind") != "note":
         raise Fail(400, "html and source are for a note: give kind note")
     if "page" in (object_field(body, "props") or {}):
@@ -1156,7 +1168,7 @@ def add_page(cur, caller, query, body):
                 body = {**body, "identifiers": [*named, own]}
         fields, held = page_fields(body, page, source)
         fields["props"] = {**(object_field(body, "props") or {}), "page": held}
-        node = create_node(cur, caller, query, fields, named=page_links(page))
+        node = create_node(cur, caller, query, fields, named=page.names)
         keep_page(cur, node["id"], page)
         return {**node_details(cur, node), "warnings": page.warnings, **({"imported": "new"} if source else {})}
 
@@ -1166,23 +1178,17 @@ def add_page(cur, caller, query, body):
         raise Fail(409, f"url:{source['url']} already names {current['kind']} {nid}, which is not an HTML page")
     if current["deleted_at"]:
         raise Fail(409, f"note {nid}, which holds this page, was deleted: restore it to import the page again")
-    last = (held.get("source") or {}).get("sha256")
-    changed_here = held["sha256"] not in (last, page.sha256)
-    if page.sha256 == last and not (changed_here and body.get("force")):
-        # Nothing new there, whatever was done here since.
-        update_node(cur, caller, query, {"set_props": {"page": {**held, "source": {**source, "sha256": last}}}}, nid)
-    elif changed_here and not body.get("force"):
-        raise Fail(409, f"note {nid} was changed here since this page was last imported: "
-                   "send it with force to write over that (its versions are kept)")
+    last = held.get("source") or {}
+    if page.sha256 == held["sha256"]:
+        update_node(cur, caller, query, {"set_props": {"page": {**held, "source": source}}}, nid)
+    elif (last.get("url") != source["url"] or last.get("edited")) and body.get("force") is not True:
+        raise Fail(409, f"note {nid} was changed here since this page was last imported, or came from another "
+                   "address: send it with force to write over that (its versions are kept)")
     else:
         edit_node(cur, caller, query, {"html": page, "source": body["source"]}, nid)
     node = show(cur, caller, query, {}, nid)
     return {**node, "warnings": page.warnings,
             "imported": "unchanged" if node["revision"] == current["revision"] else "updated"}
-
-
-def page_links(page):
-    return {link_identifier(target) for target in page.links} - {None}
 
 
 def edit_node(cur, caller, query, body, ref):
@@ -1211,7 +1217,7 @@ def edit_node(cur, caller, query, body, ref):
         if page:
             keep_page(cur, nid, page)
         if "body" in body and node["body"] != current["body"] or page:
-            link_body(cur, caller, node, named=page_links(page) if page else None)
+            link_body(cur, caller, node, named=page.names if page else None)
         out = show(cur, caller, query, {}, nid)
         return {**out, "warnings": page.warnings} if page else out
     own = {*brain_tasks.FIELDS, *brain_tasks.STAMPS}

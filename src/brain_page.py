@@ -22,6 +22,8 @@ PIECES_LIMIT = 1_000_000
 # Less text than this in a page with scripts: the scripts write what it shows.
 LITTLE_TEXT = 200
 
+# What a page says of itself for a search: claude.ai's pages carry their own.
+DESCRIPTIONS = {"description", "claude:search"}
 UNREAD = {"script", "style", "template", "noscript", "iframe", "noembed", "noframes"}
 PARAGRAPHS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "dl", "table", "pre", "blockquote", "section",
               "article", "header", "footer", "main", "nav", "aside", "figure", "form", "fieldset", "details", "hr", "svg"}
@@ -32,6 +34,7 @@ RESOURCES = {"script": "src", "img": "src", "iframe": "src", "video": "src", "au
 # A web address in a style sheet, or one a script imports.
 CSS_ADDRESS = re.compile(r"(?:url\(|@import)\s*[\"']?(https?://[^\s\"')]+)", re.IGNORECASE)
 JS_ADDRESS = re.compile(r"\b(?:from|import)[ \t\n]{0,20}\(?[ \t\n]{0,20}[\"'](https?://[^\s\"']+)")
+MAP_ADDRESS = re.compile(r"\"(https?://[^\s\"]+)\"")
 WEB = re.compile(r"(?:https?:)?//", re.IGNORECASE)
 SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 
@@ -79,7 +82,7 @@ class NotAPage(ValueError):
 
 class Page(HTMLParser):
     """A page as brain reads it: `html` as it was given, its `sha256` and
-    `size` in bytes, its `title`, the readable `text` (title, description,
+    `size` in bytes, its `title`, the readable `text` (title, descriptions,
     then what the page says, headings, lists and links as Markdown writes
     them), the targets of its `links`, and `warnings` for whoever writes it."""
 
@@ -89,10 +92,11 @@ class Page(HTMLParser):
         if len(data) > LIMIT:
             raise NotAPage(f"a page is at most {LIMIT} bytes, and this one is {len(data)}")
         self.html, self.size, self.sha256 = html, len(data), hashlib.sha256(data).hexdigest()
-        self.links, self.title, self.description = set(), "", ""
+        self.links, self.title, self._described = set(), "", {}
         self._out, self._end, self._anchors = [], "\n", []
         self._unread, self._pre, self._svg, self._title = [], 0, 0, None
         self._code, self._scripted, self._hosts, self._files, self._elements = [], False, set(), set(), False
+        self._map = False
         self._pieces = 0
         self.feed(html)
         self.close()
@@ -101,7 +105,7 @@ class Page(HTMLParser):
         self._finish_title()
         said = "\n".join(line.rstrip() for line in "".join(self._out).split("\n"))
         said = re.sub(r"\n{3,}", "\n\n", said).strip("\n")
-        text = "\n\n".join(part for part in (self.title, self.description, said) if part)
+        text = "\n\n".join(part for part in (self.title, *dict.fromkeys(self._described.values()), said) if part)
         self.text = text[:TEXT_LIMIT]
         self.warnings = self._warn(len(said), len(text) > TEXT_LIMIT)
         del self._out, self._code
@@ -138,6 +142,7 @@ class Page(HTMLParser):
         self._address(tag, attrs)
         if tag in UNREAD:
             self._unread.append(tag)
+            self._map = tag == "script" and attrs.get("type", "").strip().lower() == "importmap"
         if self._unread:
             return
         if tag == "svg":
@@ -148,8 +153,9 @@ class Page(HTMLParser):
                 self._title = []
             return
         elif tag == "meta":
-            if attrs.get("name", "").lower() == "description" and not self.description:
-                self.description = " ".join(attrs.get("content", "").split())
+            name, said = attrs.get("name", "").lower(), " ".join(attrs.get("content", "").split())
+            if name in DESCRIPTIONS and said:
+                self._described.setdefault(name, said)
             return
         if tag in ("a", "area", "link"):
             self._link(tag, attrs)
@@ -164,6 +170,16 @@ class Page(HTMLParser):
             self._say(" | ")
         elif tag == "img" and attrs.get("alt"):
             self._say(" ".join(attrs["alt"].split()))
+
+    def handle_startendtag(self, tag, attrs):
+        """`<x/>` ends itself in a drawing only: elsewhere a browser takes it
+        for `<x>`, and what follows `<script/>` for the script."""
+        drawn = self._svg or tag == "svg"
+        self.handle_starttag(tag, attrs)
+        if drawn:
+            self.handle_endtag(tag)
+        elif tag in self.CDATA_CONTENT_ELEMENTS or tag in self.RCDATA_CONTENT_ELEMENTS:
+            self.set_cdata_mode(tag, escapable=tag in self.RCDATA_CONTENT_ELEMENTS)
 
     def handle_endtag(self, tag):
         if tag in UNREAD:
@@ -191,7 +207,7 @@ class Page(HTMLParser):
         self._count()
         if self._unread:
             if self._unread[-1] in ("script", "style"):
-                self._code.append((self._unread[-1], data))
+                self._code.append(("map" if self._map else self._unread[-1], data))
         elif self._title is not None:
             self._title.append(data)
         else:
@@ -241,7 +257,8 @@ class Page(HTMLParser):
     def _warn(self, said, cut):
         script = "".join(text for tag, text in self._code if tag == "script")
         style = "".join(text for tag, text in self._code if tag == "style")
-        for address in [*CSS_ADDRESS.findall(style), *JS_ADDRESS.findall(script)]:
+        named = "".join(text for tag, text in self._code if tag == "map")
+        for address in [*CSS_ADDRESS.findall(style), *JS_ADDRESS.findall(script), *MAP_ADDRESS.findall(named)]:
             self._host(address)
         warnings = [message for pattern, message in NEEDS if pattern.search(script)]
         if self._hosts:

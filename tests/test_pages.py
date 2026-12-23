@@ -124,13 +124,24 @@ def test_a_page_from_elsewhere_is_one_note(api):
     api.ok("PATCH", ref, body={"title": "Our board"})
     third = add(api, "<title>Shared board 3</title><p>three", source=source)
     assert third["title"] == "Our board"
-    api.ok("PATCH", ref, body={"html": "<title>Shared board 3</title><p>three, edited here"})
-    same = add(api, "<title>Shared board 3</title><p>three", source=source)
-    assert same["imported"] == "unchanged" and "edited here" in same["body"]
-    refused = api("POST", "/v1/nodes", body={"kind": "note", "html": "<p>four", "source": source})
-    assert refused.status == 409 and "changed here" in refused.json()["error"]
+    edited = api.ok("PATCH", ref, body={"html": "<title>Shared board 3</title><p>three, edited here"})
+    assert edited["props"]["page"]["source"]["edited"] is True
+    # Telling its source anew does not make the edited page the source's.
+    api.ok("PATCH", ref, body={"source": {**source, "version": "v4"}})
+    # What was last imported and what is new get one answer, which says nothing of old versions.
+    for html in ("<title>Shared board 3</title><p>three", "<p>four"):
+        for force in ({}, {"force": False}, {"force": "false"}):
+            refused = api("POST", "/v1/nodes", body={"kind": "note", "html": html, "source": source, **force})
+            assert refused.status == 409 and "changed here" in refused.json()["error"]
+    assert third["props"]["page"]["sha256"] not in json.dumps(api.ok("GET", ref)["props"])
     forced = add(api, "<p>four", source=source, force=True)
     assert forced["imported"] == "updated" and forced["body"] == "four"
+    assert "edited" not in forced["props"]["page"]["source"]
+
+    # Another address the note was given is not the one its page came from.
+    other = {"url": "https://example.org/other-board"}
+    api.ok("PATCH", ref, body={"title": "Our board", "identifiers": [{"scheme": "url", "value": other["url"]}]})
+    assert api("POST", "/v1/nodes", body={"kind": "note", "html": "<p>other", "source": other}).status == 409
 
     # An agent does not write over the owner's note, and a deleted one is not brought back.
     assert api("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": "<p>five", "source": source}).status == 403
@@ -143,7 +154,7 @@ def test_a_source_can_be_told_later(api):
     source = {"url": "https://example.org/loose", "provider": "own"}
     ref = f"/v1/nodes/{held['id']}"
     told = api.ok("PATCH", ref, body={"source": source})
-    assert told["props"]["page"]["source"] == {**source, "sha256": held["props"]["page"]["sha256"]}
+    assert told["props"]["page"]["source"] == source
     api.ok("PATCH", ref, body={"source": {**source, "version": "2"}})
     assert add(api, "<title>Loose page</title>y", source=source)["id"] == held["id"]
     taken = api.ok("POST", "/v1/nodes", body={"kind": "reference", "title": "Taken",
@@ -151,6 +162,12 @@ def test_a_source_can_be_told_later(api):
     refused = api("POST", "/v1/nodes", body={"kind": "note", "html": "<p>x", "title": "x",
                                              "source": {"url": "https://example.org/taken"}})
     assert refused.status == 409 and taken["id"] in refused.json()["error"]
+
+
+def test_a_page_with_too_many_links_is_refused(api):
+    html = "<title>Many</title>" + "".join(f'<a href="doi:10.1/{i}">x</a>' for i in range(1001))
+    refused = api("POST", "/v1/nodes", body={"kind": "note", "html": html})
+    assert refused.status == 400 and "at most 1000" in refused.json()["error"]
 
 
 @pytest.mark.parametrize("fields, error", [
@@ -227,8 +244,12 @@ def test_an_assistant_reads_text_and_asks_for_the_source(api):
     assert json.loads(mcp(api, "brain_read_field", id=ref, field="html", revision=1)[1])["text"] == PAGE
     assert mcp(api, "brain_edit", id=ref, expect_revision=2, body="text")[0]
     assert mcp(api, "brain_read_field", id=ref, field="html", token="chatbots")[0] is False
-    failed, text = mcp(api, "brain_add", kind="note", title="Assistant page", html=PAGE,
-                       source={"url": "https://claude.ai/artifact/mcp"})
+    again = {"kind": "note", "title": "Assistant page", "html": PAGE, "source": {"url": "https://claude.ai/artifact/mcp"}}
+    failed, text = mcp(api, "brain_add", **again)
+    assert failed and "changed here" in text, text
+    failed, text = mcp(api, "brain_add", **again, force=True)
+    assert not failed and text.startswith("updated:"), text
+    failed, text = mcp(api, "brain_add", **again)
     assert not failed and text.startswith("unchanged:"), text
 
 
@@ -270,6 +291,11 @@ def test_a_page_is_edited_as_its_source(editing, api):  # noqa: F811
     ("<div>one</div></template></script></svg>two", "one\n\ntwo"),
     ("<p>a<a href='#x'>b</a><a>c</a><a href='https://e.org'>d</a>", "abc[d](https://e.org)"),
     ("<title>never closed <p>x", "never closed <p>x"),
+    ("<script/>const hidden = 1;</script><p>shown", "shown"),
+    ("<title>T</title><meta name='claude:search' content='A  tide table.'><meta name=description content='Tides'>"
+     "<meta name=description content='second'><p>x", "T\n\nA tide table.\n\nTides\n\nx"),
+    ("<title>T</title><meta name=description content='Same'><meta name='claude:search' content='Same'>", "T\n\nSame"),
+    ("<title/>T</title><svg><path/><text>a</text><style/><text>b</text></svg><svg/><br/>c", "T\n\na\n\nb\n\nc"),
 ])
 def test_the_readable_text(html, text):
     assert brain_page.Page(html).text == text
@@ -286,6 +312,9 @@ def test_what_a_page_will_miss_is_said():
     assert "cdn.example, fonts.example" in warnings(
         "<script src='https://cdn.example/a.js'></script><link rel=stylesheet href='//fonts.example/css'>")
     assert "esm.sh" in warnings("<script type=module>import React from 'https://esm.sh/react'</script>")
+    named = """<script type="importmap">{"imports": {"three": "https://cdn.example/three.js"}}</script>"""
+    assert "cdn.example" in warnings(named) and "elsewhere" not in warnings(
+        named + """<script>const at = {"docs": "https://elsewhere.example/"}</script>""")
     assert "app.js" in warnings("<script src='app.js'></script>")
     assert "little text" in warnings("<script>draw()</script>")
     # Words about it are not use of it.

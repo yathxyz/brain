@@ -388,7 +388,7 @@ Errors are JSON `{"error": "…"}` with the status that fits: 400 a bad
 request, 401 no or unknown token, 403 trust, or a route the token is not
 for, 404 not found or hidden from the token, 409 a conflict (stale revision, duplicate), 411 a
 body without a `Content-Length`, 413 one over 2 MiB (these two close the
-connection). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB, for an
+connection). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
 HTML page (§11), once the token is known to be good for them.
 A duplicate live edge returns 409 naming the submitted endpoints, type and
 key (empty if omitted). Retracting the edge frees that combination.
@@ -966,14 +966,15 @@ them, instead of Markdown. A write gives `html` in place of `body`:
   then. Read the note first and pass its `revision`, so that the page and
   what you know of it belong together.
 - `body` is what brain reads of the page: its `<title>`, meta description
-  and text, with headings, lists, links and table cells as Markdown writes
+  (and claude.ai's own, `claude:search`) and text, with headings, lists, links and table cells as Markdown writes
   them, at most 500,000 characters. Scripts, styles, comments, `<template>` and
   `<noscript>` are left out; text that a style hides is in. Everything that
   reads a body (search, snippets, history, MCP, Edwin) so reads this text
   and needs to know nothing of HTML. Text that only the page's scripts write is
   not in it.
 - `props.page` says that the note is a page and which: `{"format": "html",
-  "sha256", "size", "source"}`. It is brain's: a write that changes it answers 400, one
+  "sha256", "size", "source"}`, with `edited: true` in `source` once the
+  page was changed in brain after its import. It is brain's: a write that changes it answers 400, one
   that replaces the other props leaves it. The change feed carries it, so a
   client sees from `sha256` that the page changed. A page stays a page: `body` cannot be
   written on it (400), and it cannot become another kind.
@@ -988,9 +989,10 @@ them, instead of Markdown. A write gives `html` in place of `body`:
   `version`. The note gets `url:<url>` as an identifier. `POST` with a
   `source` whose URL already names a page writes that note instead of a
   second one, and answers `imported`: `new`, `updated` or `unchanged` (the
-  same bytes as last time). On an existing note only the page and its
+  bytes the note has). On an existing note only the page and its
   source are written; `tags`, `title`, `links` and the rest of the request
-  are for a new one. A page that was changed in brain since its last import
+  are for a new one. A page that was changed in brain since its last import,
+  or that was last imported from another URL,
   is not written over (409) without `force: true`, nor is a deleted note
   brought back (409). `PATCH` with `source` tells it later.
 - Every write of a page answers with `warnings`: what of the page will not
@@ -1018,7 +1020,7 @@ with `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`,
 and brain sets no cookie. `brain page ID` writes a document that holds the page in an
 `<iframe sandbox="allow-scripts allow-forms allow-modals allow-pointer-lock"
 srcdoc="…">` under a policy with no network at all: the page has an opaque
-origin, no storage, no access to other files, and cannot leave its frame or
+origin, no storage, no access to files but those the reader picks for it, and cannot leave its frame or
 open a window. Its web links therefore do nothing there. A page saved with `-o` and opened by
 hand has none of this protection. Another client that shows pages must:
 

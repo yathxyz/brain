@@ -147,7 +147,8 @@ class Client:
         url = self.url + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None}, doseq=True)
-        data = None if body is None else json.dumps(body).encode()
+        # Not as \u escapes, which make a page in another script twice as large or more.
+        data = None if body is None else json.dumps(body, ensure_ascii=False).encode(errors="surrogatepass")
         request = urllib.request.Request(url, data=data, method=method)
         try:
             # Also refresh in long-lived commands (changes --follow, zotero-connector).
