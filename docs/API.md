@@ -303,7 +303,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `POST /v1/journal`, `GET /v1/journal?date=&to=&tz=&limit=&after=` | create a held entry or list entries by authored dates (§12) |
 | `POST /v1/zotero/items` | save a connector reference and its notes and file metadata atomically (§12) |
 | `POST /v1/tag` | add and remove tags on every record a search finds (below) |
-| `GET /v1/titles?q=&title=&kind=&tag=&limit=` | nodes by name, for a finder (below) |
+| `GET /v1/titles?q=&title=&kind=&tag=&after=&limit=` | nodes by name, for a finder, or all of them (below) |
 | `GET /v1/recent?kind=&tag=&session=` | recently written nodes; session messages and the memory log only with their `kind`, as in search |
 | `GET /v1/wake?project=&lines=&max_bytes=` | the memories a session starts with; with the memory log for a token cleared for it (§13) |
 | `POST /v1/nodes` | add a node, with identifiers and links; answered as `GET` shows it (a task as `POST /v1/tasks` answers) |
@@ -415,6 +415,10 @@ in its title, or every word is in one of its `props.aliases`; words match
 in any order, in any case, and as parts of words. Names that start with
 `q` come first, then shorter names; without `q` the nodes changed last.
 `title=` keeps the nodes titled exactly so (case and all).
+To list them all, give `after=` empty, and then the last `id` of each page
+until a page is empty: they come in the order of their ids, so a node that
+changes meanwhile is neither missed nor given twice. `after` with `q` is a
+400. Nodes without a title are not listed.
 Each result has `id`, `kind`, `title`, `tags`, `updated_at`, `alias` (the
 alias that matched, when the title did not), `org_id` (its Org id, if it
 has one), `path` (for a projected note, the file that holds it, §11), and
