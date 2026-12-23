@@ -164,6 +164,21 @@ def test_a_search_finds_what_says_it_in_other_words_and_says_so(home, worker):
     assert far not in ids(search(home, "outage", by="meaning", limit=200))
 
 
+def test_an_html_page_is_found_by_what_it_says_not_by_its_code(home, model, worker):
+    held = home.ok("POST", "/v1/nodes", body={"kind": "note", "html": (
+        "<!doctype html><title>Plan</title><style>.wombat { color: red }</style>"
+        "<h1>Blackout</h1><p>diesel</p><script>const quokka = 1</script>")})["id"]
+    catch_up(worker)
+    hit, = search(home, "outage generator", by="meaning")["results"]
+    assert hit["id"] == held and "diesel" in hit["snippet"] and "<" not in hit["snippet"]
+    assert not any(word in text for text in model.asked for word in ("wombat", "quokka", "<p>"))
+    home.ok("PATCH", f"/v1/nodes/{held}", body={"html": "<!doctype html><title>Plan</title><p>vessel</p>"})
+    assert rows(home, held) == []
+    catch_up(worker)
+    assert ids(search(home, "outage generator", by="meaning")) == []
+    assert ids(search(home, "ship plan", by="meaning")) == [held]
+
+
 def test_tags_kinds_dates_ids_phrases_and_exclusions_stay_exact(home, worker):
     tag = f"t{uuid.uuid4().hex[:8]}"
     note = add(home, "Bicycle repair", "chain", tags=[tag])

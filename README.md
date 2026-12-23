@@ -25,6 +25,7 @@ offline and needs no token.
 | `src/brain_tasks.py`, `brain_ical.py`, `brain_org.py` | task rules, VTODOs, Org (shared) |
 | `src/brain_schedule.py` | when a flashcard is due: FSRS-6 over its reviews |
 | `src/brain_meaning.py` | search by meaning: what is embedded, the model's client, the worker |
+| `src/brain_page.py` | an HTML page kept as a note: its text, links and warnings, and the sandbox it is shown in (shared) |
 | `src/brain_cli.py` | the `brain` command (standard library only) |
 | `src/brain_import.py`, `brain_task_import.py` | the session importer, the one-time task importer |
 | `src/migrations/` | the schema, applied by the service at startup |

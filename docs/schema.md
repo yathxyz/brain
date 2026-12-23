@@ -318,6 +318,10 @@ cluster-wide, and each item below needs handling.
   every search would fill up with them. At 0.62 (`FLOOR`) the same queries
   find what they found, and 14 queries that nothing answers get 2.4 records
   in place of 20. At 0.64 the first right record is lost.
+- **Through brain itself** (`nix build .#meaning-check`) the same queries find
+  their record first in 79 % and among ten in 94 %; by words alone, in none.
+  Queries by the record's own words keep it first in all. Of 15 pairs of
+  records judged related, `like` lists 12 among its ten.
 - **A record is opened on purpose.** The service keeps a hiding tag that a
   whole list of tags leaves out, so a client that sends a record back
   without its tags opens nothing; the tag goes when a write names it to be
@@ -356,6 +360,36 @@ Chatbots without a shell reach brain through the public gateway
 - **Projects are opt-in.** Chatbots have no repository, so their wake is the
   pinned and general memories unless they name a project; other projects'
   memories come up through search.
+
+## HTML pages as notes
+
+A note may be an HTML page (migration 018, `API.md` §11). It is a property
+of the note, not a kind: tags, links, history, trust and search are the same.
+
+The note's `body` holds the page's readable text and `props.page` its hash,
+size and source; the page itself is in `page(node_id, sha256, html)`.
+Everything that reads a body (the `search` column, snippets, embeddings,
+MCP) works on text and needed no change, and what a record says to search stays
+title and body. A page is seen by whoever sees a version of
+its note that names its hash.
+
+Why a table beside the row: `node_write` copies the whole row into
+`revision` at every change, a new tag included, and a deployment keeps many
+dumps of the database. In the row, a page of 10 MB would be stored again for
+each tag. Here each distinct page is stored once, and a version of the note
+costs its text. Measured, in bytes added to a compressed dump:
+
+| page | new | five tag changes | each new version |
+| --- | --- | --- | --- |
+| 216 KB, 44 KB of it text | 75 KB | 87 KB | 75 KB |
+| 2 MB, mostly pictures | 1.5 MB | 0.3 KB | 1.5 MB |
+| 9.6 MB, mostly pictures | 7.3 MB | 0.2 KB | 7.3 MB |
+
+A Markdown note of 2.5 KB adds 1.2 KB.
+
+Files outside the database, or pictures taken out of the page, would make
+the dumps smaller; neither is worth a second store and a second backup
+until pages of that size are many.
 
 ## Not designed yet
 
