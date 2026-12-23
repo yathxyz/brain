@@ -122,6 +122,8 @@ class Brain:
         """Every record of a KIND, by name."""
         rows, after = [], ""
         while found := self.get("/v1/titles", kind=kind, limit=BRAIN_PAGE, after=after, **query)["results"]:
+            if found[-1]["id"] <= after:
+                raise RuntimeError("brain gave the same titles again")  # one from before `after`
             rows += found
             after = found[-1]["id"]
         return rows
@@ -155,11 +157,13 @@ def html_page(node):
 
 
 def slug(text, taken):
-    base = re.sub(r"[^\w]+", "-", text.lower()).strip("-") or "part"
-    number, found = 1, base
+    """A name for the heading TEXT that is not yet TAKEN, a dict from each
+    name to the last number put behind it."""
+    found = base = re.sub(r"[^\w]+", "-", text.lower()).strip("-") or "part"
     while found in taken:
-        number, found = number + 1, f"{base}-{number}"
-    taken.add(found)
+        taken[base] += 1
+        found = f"{base}-{taken[base]}"
+    taken[found] = 0
     return found
 
 
@@ -183,7 +187,7 @@ class Text:
 
     def __init__(self, source, look_up, title=None):
         self.look_up, self.headings = look_up, []
-        tokens, taken = MARKDOWN.parse(source or ""), {"page", "top"}
+        tokens, taken = MARKDOWN.parse(source or ""), {"page": 0, "top": 0}
         if title and len(tokens) > 2 and tokens[0].tag == "h1" and tokens[1].content.strip() == title.strip():
             tokens = tokens[3:]
         for i, token in enumerate(tokens):
@@ -452,9 +456,9 @@ class Wiki:
                 ("Closed", self.when(props.get("closed")))]
 
     def reference_fields(self, node):
-        props = node["props"]
+        props, authors = node["props"], node["props"].get("author")
         people = [" ".join(e(person[part]) for part in ("given", "family", "literal") if person.get(part))
-                  for person in props.get("author") or [] if isinstance(person, dict)]
+                  for person in (authors if isinstance(authors, list) else []) if isinstance(person, dict)]
         issued = props.get("issued")
         parts = issued.get("date-parts") if isinstance(issued, dict) else None
         year = parts[0][0] if isinstance(parts, list) and parts and isinstance(parts[0], list) and parts[0] else None
@@ -541,14 +545,14 @@ class Wiki:
         meanwhile, gets nobody further; the first look only keeps from
         opening what lies elsewhere."""
         def inside(where):
-            return any(os.path.realpath(where).startswith(root + "/") for root in self.roots)
+            return any(where.startswith(root + "/") for root in self.roots)
         try:
-            if not inside(path):
+            if not inside(os.path.realpath(path)):
                 raise Missing
             number = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         except (OSError, ValueError):
             raise Missing from None
-        if not stat.S_ISREG(os.fstat(number).st_mode) or not inside(f"/proc/self/fd/{number}"):
+        if not stat.S_ISREG(os.fstat(number).st_mode) or not inside(os.readlink(f"/proc/self/fd/{number}")):
             os.close(number)
             raise Missing
         file = os.fdopen(number, "rb")
@@ -617,7 +621,7 @@ class Wiki:
         try:
             new.mkdir(parents=True)
             rows = [row for kind in KINDS for row in self.brain.every(kind)]
-            files, failed = {}, []
+            index, files, failed = [], {}, []
             for path in ["/", "/all", *(f"/all/{kind}" for kind in LISTED),
                          *(f"/tag/{quote(tag, safe='')}" for tag in sorted({t for row in rows for t in row["tags"]}))]:
                 try:
@@ -628,6 +632,7 @@ class Wiki:
                 try:
                     node = self.brain.node(row["id"])
                     keep(href(node), self.record(node))
+                    index.append({key: row[key] for key in ("id", "kind", "title", "number", "updated_at")})
                     if html_page(node):
                         keep(f'/raw/{node["id"]}', self.raw(node))
                         keep(f'/text/{node["id"]}', self.as_text(node))
@@ -639,7 +644,6 @@ class Wiki:
                     raise
                 except Exception:  # noqa: BLE001 - reported by main
                     failed.append(row["id"])
-            index = [{key: row[key] for key in ("id", "kind", "title", "number", "updated_at")} for row in rows]
             (new / "index.json").write_text(json.dumps({"notice": self.notice, "rows": index, "files": files}))
             link_new = self.folder / "next"
             link_new.unlink(missing_ok=True)
@@ -661,8 +665,9 @@ class Wiki:
                 index = json.loads((current / "index.json").read_text())
                 if path != "/search":
                     return self.file(index["files"][path[6:]])
-                words = query.get("q", "").casefold().split()
-                rows = [row for row in index["rows"] if words and all(word in row["title"].casefold() for word in words)]
+                words, kind = query.get("q", "").casefold().split(), query.get("kind")
+                rows = [row for row in index["rows"] if words and all(word in row["title"].casefold() for word in words)
+                        and (kind not in KINDS or kind == row["kind"])]
                 notice = f'<p class="notice">{e(index["notice"])} The search finds titles only.</p>'
                 return self.page("Search", notice + self.found(query.get("q", ""), rows[:50]), words=query.get("q", ""))
             return Answer(200, (current / self.copied(path)).read_bytes())
@@ -713,6 +718,8 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
         except ValueError:
             return self.plain(400, "Not understood.")
+        if not url.path.startswith("/"):
+            return self.plain(400, "Not understood.")
         if url.path == "/wiki.css":
             return self.reply(Answer(200, self.server.style, "text/css; charset=utf-8"), wiki.policy("/"))
         if url.path.startswith("/raw/") and self.headers.get("Sec-Fetch-Dest") != "iframe":
@@ -739,9 +746,17 @@ class Handler(BaseHTTPRequestHandler):
     def plain(self, status, words, headers=None):
         self.reply(Answer(status, words.encode(), "text/plain; charset=utf-8", headers or {}), self.server.wiki.policy("/"))
 
-    def send_error(self, code, message=None, explain=None):
-        """A request that cannot be read (http.server's own refusals)."""
+    def handle_expect_100(self):
+        """No body is wanted, so nothing is said before the secret is seen."""
         self.close_connection = True
+        return True
+
+    def send_error(self, code, message=None, explain=None):
+        """http.server's own refusals."""
+        self.close_connection = True
+        if code == 501:  # a method it does not know: the secret comes first here too
+            return self.do_GET()
+        self.reader = "-"
         self.plain(code, "Not understood.")
 
     def reply(self, answer, policy):
@@ -769,8 +784,9 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(body, bytes):
                     self.wfile.write(body)
                 else:
-                    self.connection.settimeout(None)  # a film is read as it is watched
-                    self.connection.sendfile(body, first, length)
+                    self.connection.settimeout(600)  # a film is read as it is watched
+                    if self.connection.sendfile(body, first, length) < length:
+                        self.close_connection = True  # it became shorter
                     self.connection.settimeout(self.timeout)
         except OSError:
             self.close_connection = True  # the reader went away

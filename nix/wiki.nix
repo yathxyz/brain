@@ -2,7 +2,7 @@
 # module: the server, and a timer that writes the copy it shows while brain
 # does not answer. The deployment says who may reach it: the server answers
 # only requests that carry the sign-in proxy's secret, and the network only
-# the addresses in `peers`.
+# the addresses in `peers` and `readers`.
 {
   config,
   lib,
@@ -72,7 +72,12 @@ in {
     peers = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = ["localhost"];
-      description = "The addresses the service exchanges packets with: the sign-in proxy's, brain's and its own.";
+      description = "brain's address and the service's own.";
+    };
+    readers = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "The addresses the sign-in proxy asks from. The job that writes the copy exchanges nothing with them.";
     };
     origin = lib.mkOption {
       type = lib.types.strMatching "https://[a-z0-9.-]+";
@@ -151,7 +156,7 @@ in {
         // {
           ExecStart = "${cfg.package}/bin/brain-wiki serve ${settings "brain-wiki"}";
           LoadCredential = ["token:${cfg.tokenFile}" "proxy-secret:${cfg.proxySecretFile}"];
-          IPAddressAllow = cfg.peers;
+          IPAddressAllow = cfg.peers ++ cfg.readers;
           Restart = "always";
           RestartSec = 5;
         };

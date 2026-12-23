@@ -5,7 +5,9 @@ import http.client
 import json
 import os
 import re
+import socket
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -209,6 +211,14 @@ def test_a_record_that_becomes_hidden_or_deleted_goes(wiki, brain, add):
     assert wiki.ask(path).status == wiki.ask(f"/r/{gone['id']}").status == 404
 
 
+def test_a_deleted_neighbour_is_not_named(wiki, brain, add):
+    gone = add("note", "Vanished name")
+    note = add("note", "Neighbour", f"see [it](brain:{gone['id']})")
+    assert "Vanished name" in wiki.ask(f"/r/{note['id']}").text
+    brain.ok("PATCH", f"/v1/nodes/{gone['id']}", body={"deleted": True})
+    assert "Vanished name" not in wiki.ask(f"/r/{note['id']}").text
+
+
 def test_kinds_without_a_page(wiki, brain):
     assert wiki.ask(f"/r/{brain.ok('GET', '/v1/whoami')['actor']}").status == 404
 
@@ -281,6 +291,12 @@ def test_part_of_a_file(wiki, held, asked, status, first, last):
     assert (answer.status, answer.data) == (status, PNG[first:last])
 
 
+def test_the_file_of_a_hidden_record(wiki, brain, held):
+    node = held("private.png", PNG)
+    brain.ok("PATCH", f"/v1/nodes/{node['id']}", body={"tags": ["prv"]})
+    assert wiki.ask(f"/file/{node['id']}").status == 404
+
+
 def test_only_files_in_the_named_folder(wiki, held, files, tmp_path):
     outside = tmp_path / "outside.png"
     outside.write_bytes(PNG)
@@ -325,11 +341,26 @@ def test_only_the_sign_in_proxy_is_answered(wiki):
             assert answer.status == 403 and "marsh" not in answer.text.lower()
 
 
+def test_the_secret_comes_before_all_else(wiki):
+    for method in ("TRACE", "BREW", "POST", "HEAD"):
+        assert wiki.ask("/", method, X_Wiki_Proxy_Secret=None).status == 403
+    with socket.create_connection(("127.0.0.1", wiki.server.server_address[1]), timeout=30) as connection:
+        connection.sendall(b"POST / HTTP/1.1\r\nHost: wiki.example\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n")
+        assert connection.recv(100).startswith(b"HTTP/1.1 403")
+
+
 def test_reading_only(wiki):
-    for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+    for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"):
         assert wiki.ask("/", method, b"x=1" if method == "POST" else None).status == 405
-    assert wiki.ask("/", "TRACE").status == 501
     assert wiki.ask("/", "HEAD").data == b""
+
+
+def test_an_address_that_is_no_path(wiki, brain):
+    page = brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Raw", "html": HOSTILE})
+    for path in (f"xraw/{page['id']}", f"raw/{page['id']}", "*"):
+        assert wiki.ask(path).status == 400
+    for path in (f"/%72aw/{page['id']}", f"//raw/{page['id']}", f"/./raw/{page['id']}", f"http://x/raw/{page['id']}"):
+        assert HOSTILE not in wiki.ask(path).text
 
 
 def test_only_its_own_name(wiki):
@@ -344,7 +375,7 @@ def test_every_answer_carries_the_common_headers(wiki, add, held):
     answers += [wiki.ask("/", X_Wiki_Proxy_Secret=None), wiki.ask("/", Host="x"), wiki.ask("/", "POST"), wiki.ask("/", "BREW"),
                 wiki.ask("http://[/")]
     for answer in answers:
-        assert answer.status < 500 or answer.status == 501
+        assert answer.status < 500
         assert answer.headers["X-Content-Type-Options"] == "nosniff"
         assert answer.headers["Referrer-Policy"] == "no-referrer"
         assert answer.headers["Cache-Control"] == "no-store"
@@ -404,13 +435,46 @@ def test_the_copy_stands_in_while_brain_is_down(wiki, brain, add, held, monkeypa
     assert kept.text == HOSTILE and kept.headers["Content-Security-Policy"] == brain_wiki.RAW_POLICY
     assert wiki.ask(f"/raw/{page['id']}").status == 303
     assert wiki.ask(f"/file/{picture['id']}").data == PNG
-    for path in (f"/r/{late['id']}", "/../next", "/%2e%2e/index.json", "/index.json", "/file/index.json"):
+    for path in (f"/r/{late['id']}", f"/file/{late['id']}", "/tag/none"):
         assert wiki.ask(path).status == 503, path
+    for path in ("/../next", "/%2e%2e/index.json", "/index.json", "/file/index.json", "/next"):
+        assert wiki.ask(path).status == 404, path
+    assert "Kept note" not in wiki.ask("/search?q=kept&kind=task").text
     # A copy that fails midway leaves the last one, and nothing else.
     before = os.readlink(folder / "current")
     with pytest.raises(brain_wiki.Down):
         brain_wiki.Wiki({**wiki.config, "brain": "http://127.0.0.1:1"}).write_copy()
     assert os.readlink(folder / "current") == before and len(list(folder.iterdir())) == 2
+
+
+def test_a_record_hidden_while_the_copy_is_written(wiki, brain, add, monkeypatch):
+    note, node = add("note", "Hidden meanwhile"), brain_wiki.Brain.node
+
+    def late(self, ref):
+        if ref == note["id"]:
+            brain.ok("PATCH", f"/v1/nodes/{ref}", body={"tags": ["prv"]})
+        return node(self, ref)
+
+    monkeypatch.setattr(brain_wiki.Brain, "node", late)
+    brain_wiki.Wiki(wiki.config).write_copy()
+    assert "Hidden meanwhile" not in (wiki.server.wiki.folder / "current" / "index.json").read_text()
+
+
+def test_a_brain_that_repeats_itself(wiki, monkeypatch):
+    monkeypatch.setattr(wiki.server.wiki.brain, "get", lambda *path, **query: {"results": [{"id": "a"}]})
+    with pytest.raises(RuntimeError):
+        wiki.server.wiki.brain.every("note")
+
+
+def test_many_headings_of_one_name():
+    began = time.monotonic()
+    text = brain_wiki.Text("## Same\n\n" * 20000 + "## Same 2\n", lambda *name: None)
+    assert len({name for _, name, _ in text.headings}) == 20001 and time.monotonic() - began < 30
+
+
+def test_a_reference_with_odd_authors(wiki, brain):
+    node = brain.ok("POST", "/v1/nodes", body={"kind": "reference", "title": "Odd", "props": {"author": 7, "issued": [1]}})
+    assert wiki.ask(f"/r/{node['id']}").status == 200
 
 
 def test_a_refusal_is_not_an_outage(wiki, monkeypatch):
