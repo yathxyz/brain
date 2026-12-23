@@ -20,6 +20,8 @@
   ...
 }: let
   cfg = config.services.brain;
+  model = pkgs.callPackage ./model.nix {};
+  modelSocket = "/run/brain-embed/model.sock";
   psql = "${config.services.postgresql.package}/bin/psql";
 
   permissions = {
@@ -126,6 +128,9 @@
     // lib.optionalAttrs (cfg.oidc != null) {
       oidc = lib.filterAttrs (_: value: value != null) cfg.oidc;
     }
+    // lib.optionalAttrs cfg.meaning.enable {
+      meaning.socket = modelSocket;
+    }
   ));
 in {
   options.services.brain = {
@@ -191,6 +196,18 @@ in {
       });
       default = null;
       description = "Accept bearer access tokens from an OpenID provider in addition to static tokens.";
+    };
+    meaning = {
+      enable = lib.mkEnableOption ''
+        search by meaning: a small language model on this host
+        (brain-embed.service), reached over a Unix socket, that turns the
+        records' text into vectors. No text leaves the host. Without it, or
+        while it is down, search goes by words'';
+      threads = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 4;
+        description = "How many processor threads the model may use.";
+      };
     };
     backupRole = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -259,6 +276,58 @@ in {
     };
     users.groups.brain = {};
 
+    # Its own user, with no network and no way to the database: it reads text
+    # it is sent and answers with numbers. brain neither requires it nor
+    # waits for it.
+    users.users.brain-embed = lib.mkIf cfg.meaning.enable {
+      isSystemUser = true;
+      group = "brain-embed";
+    };
+    users.groups.brain-embed = lib.mkIf cfg.meaning.enable {};
+
+    systemd.services.brain-embed = lib.mkIf cfg.meaning.enable {
+      description = "The language model of brain's search by meaning";
+      wantedBy = ["multi-user.target"];
+      serviceConfig = {
+        ExecStart = model.command cfg.meaning.threads modelSocket;
+        User = "brain-embed";
+        Group = "brain-embed";
+        Restart = "always";
+        RestartSec = 10;
+        # brain is in the group, to use the socket.
+        RuntimeDirectory = "brain-embed";
+        RuntimeDirectoryMode = "0750";
+        UMask = "0007";
+        MemoryMax = "1500M";
+        MemorySwapMax = 0;
+        CPUWeight = 20;
+        Nice = 10;
+        CapabilityBoundingSet = [""];
+        InaccessiblePaths = ["-/run/postgresql"];
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        NoNewPrivileges = true;
+        PrivateDevices = true;
+        PrivateNetwork = true;
+        PrivateTmp = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHome = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        ProtectProc = "invisible";
+        ProtectSystem = "strict";
+        RestrictAddressFamilies = ["AF_UNIX"];
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = ["@system-service" "~@privileged"];
+      };
+    };
+
     systemd.services.brain = {
       description = "brain, the shared memory service";
       requires = ["brain-postgres-setup.service"];
@@ -269,6 +338,7 @@ in {
         ExecStart = "${cfg.package}/bin/brain-server ${configFile}";
         User = "brain";
         Group = "brain";
+        SupplementaryGroups = lib.optional cfg.meaning.enable "brain-embed";
         Restart = "always";
         RestartSec = 5;
         UMask = "0077";

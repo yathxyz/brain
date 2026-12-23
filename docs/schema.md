@@ -6,7 +6,7 @@ task tokens in 0.6, alarms on CalDAV tasks in 0.7, tasks anyone cleared works
 on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
 in 0.11, note tokens in 0.14, UTC creation-time task IDs (with numeric
 aliases) in 0.15, the memory log in 0.18, decks and card reviews in 0.19,
-the memory log's tree in 0.20, and the flashcards' schedule in 0.22 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
+the memory log's tree in 0.20, the flashcards' schedule in 0.22, and search by meaning in 0.23 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
 which the service (`../nix/server.nix`, deployed by computer's
 `modules/brain.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
@@ -102,6 +102,21 @@ Decisions taken:
    writers' lock (`docs/API.md` §14). When a card is due is in no column:
    the service works it out from the card's reviews when asked
    (`src/brain_schedule.py`).
+7. **A vector lives as long as the text it was made from** (migration 017).
+   `embedding` holds a record's vectors for the search by meaning, one for
+   each part of a long text, under the name of the model that made them. A
+   trigger drops them in the transaction that changes what the record says,
+   or deletes it, and the service's worker (`src/brain_meaning.py`) makes
+   new ones for every record that has none, the last written first. So no
+   vector is ever stale, there is no queue to keep, and a new model or a new
+   way to read a record (`MODEL` there) fills the table again by itself.
+   Row-level security shows a vector to whoever sees its record. There is no
+   vector index: one picks its candidates before the policies are asked, so
+   a hidden record would take a visible one's place. Every search measures
+   all that the caller sees. How long that takes grows with the number of
+   all records, as it does for the search by words; nothing else about a
+   hidden record shows. `searchable_text` is the one place that says what
+   text a record has. Messages and the memory log are not embedded.
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,
@@ -270,6 +285,14 @@ cluster-wide, and each item below needs handling.
   and only deleting it, restoring it and changing its trust need the
   task's trust. An agent that is misled can so rewrite or close the owner's
   tasks that it sees; every version is kept in `revision`.
+- **The model is a unit of its own** (`services.brain.meaning.enable`,
+  `brain-embed.service`): llama.cpp's server with a small multilingual model,
+  fetched by Nix under a fixed hash. It has a user of its own, no network, no
+  way to PostgreSQL, at most 1.5 GB of memory and a low processor weight. brain
+  reaches it over a Unix socket and does not need it: without it, writes are
+  as ever and searches go by words. After each request the worker rests as
+  long as the request took, so filling the table uses half of the model's
+  threads' time at most.
 - **A record is opened on purpose.** The service keeps a hiding tag that a
   whole list of tags leaves out, so a client that sends a record back
   without its tags opens nothing; the tag goes when a write names it to be
@@ -335,6 +358,6 @@ Chatbots without a shell reach brain through the public gateway
   deleting `embedding`, `revision`, `identifier`, `edge`, then `node` rows,
   after checking every match was a message with no outgoing edges; then the
   sessions were re-imported with broader redaction. Not yet a command.
-- Summaries of other records than the memory log's (OptChat-style) and
-  embeddings, which are `summary` nodes, `summarizes` edges and `embedding`
-  rows: data, not schema. The memory log's tree is built (5).
+- Summaries of other records than the memory log's (OptChat-style), which
+  are `summary` nodes and `summarizes` edges: data, not schema. The memory
+  log's tree is built (5).

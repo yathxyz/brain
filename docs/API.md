@@ -1,4 +1,4 @@
-# brain API (0.22)
+# brain API (0.23)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -298,7 +298,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/whoami` | the token's actor, clearance, trust and hiding tags |
 | `GET /v1/kinds` | node kinds, edge types, hiding tags |
 | `GET /v1/resolve?scheme=&value=` | the node an identifier names |
-| `GET /v1/search?q=&kind=&tag=` | search by words, tags and kinds (below) |
+| `GET /v1/search?q=&kind=&tag=&by=&limit=` | search by words, meaning, tags and kinds (below) |
 | `GET /v1/items/{ref}?limit=&after=` | a live note or reference with its visible document and file nodes (§12) |
 | `POST /v1/journal`, `GET /v1/journal?date=&to=&tz=&limit=&after=` | create a held entry or list entries by authored dates (§12) |
 | `POST /v1/zotero/items` | save a connector reference and its notes and file metadata atomically (§12) |
@@ -308,6 +308,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/wake?project=&lines=&max_bytes=` | the memories a session starts with; with the memory log for a token cleared for it (§13) |
 | `POST /v1/nodes` | add a node, with identifiers and links; answered as `GET` shows it (a task as `POST /v1/tasks` answers) |
 | `GET /v1/nodes/{ref}`, `…/history` | a node, its links; its earlier versions |
+| `GET /v1/nodes/{ref}/like?limit=&kind=&tag=` | the nodes nearest to one in meaning, those already linked to it marked (below) |
 | `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition |
 | `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
 | `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has |
@@ -360,6 +361,37 @@ first midnight and excludes the midnight after the last date. It does
 not fall back to creation, update, task due or scheduled time.
 `not date:…` includes undated nodes. CLI `brain search` and MCP
 `brain_search.query` take the same terms.
+
+**Search by meaning** (0.23). `/v1/search` finds a record in two ways: by
+the words, as above, and by what they mean, so that `power cut` finds a
+record on an outage, in English or another language. A model on brain's own
+host does this, and no text leaves it (`schema.md`). `by=words` or
+`by=meaning` asks for one way alone; the default is both, in one list:
+
+- Only loose words are looked for by meaning. Tags, kinds, tasks, dates,
+  `"phrases"` and everything under a `not` or `-` hold exactly in both ways.
+  A query of nothing else is not looked for by meaning (400 with
+  `by=meaning`), nor are messages and the memory log.
+- Every hit by words that `by=words` would give is there. Hits by meaning
+  alone take the room that `limit` leaves. The order is by both rankings
+  together (reciprocal rank fusion).
+- Each result has `by`: `words` if it holds them, else `meaning`; and
+  `similarity`, 0 to 1, or `null` if it is not among the nearest. A hit by
+  meaning has `rank` `null`, and as `snippet` the passage it was found by.
+  Records too far from the query are left out, but a hit by meaning is a
+  guess: something is near to almost any query.
+- The answer's `meaning` is `used`, `none` (nothing to look for by meaning),
+  `unavailable` (the model did not answer, and these are the hits by words)
+  or `off` (the service has no model). `by=meaning` then answers 503.
+
+A new or changed record is found by meaning within about a minute, and
+by words at once. Task lists and `POST /v1/tag` go by words alone.
+
+`/v1/nodes/{ref}/like` lists the nodes nearest to one, to find missing links
+and duplicates: `{id, embedded, results}`, where each result has
+`similarity`, the `snippet` nearest to it, and `linked`, the types of the
+links between the two, `[]` for none. With `embedded` `false` the node has
+not been read for its meaning yet, or says nothing.
 
 `POST /v1/tag` takes `{"query": "…", "add": ["a"], "remove": ["b"],
 "dry_run": false}` and changes every record the query finds, with no
@@ -724,7 +756,7 @@ first, each node once with its state now, and the cursor to ask from next:
 ## 7. MCP
 
 `POST /mcp`, JSON-RPC over Streamable HTTP, JSON answers only. Tools:
-`brain_wake`, `brain_search`, `brain_show`, `brain_add`, `brain_edit`,
+`brain_wake`, `brain_search`, `brain_like`, `brain_show`, `brain_add`, `brain_edit`,
 `brain_link`, `brain_tasks` (agenda or list), `brain_task` (add or change
 one), `brain_task_batch` (the structured list of §5, not command lines),
 `brain_item`, `brain_journal_add`, `brain_journal_list` (§12), `brain_read_field`,

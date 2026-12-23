@@ -24,6 +24,7 @@ offline and needs no token.
 | `src/brain_caldav.py` | its CalDAV face |
 | `src/brain_tasks.py`, `brain_ical.py`, `brain_org.py` | task rules, VTODOs, Org (shared) |
 | `src/brain_schedule.py` | when a flashcard is due: FSRS-6 over its reviews |
+| `src/brain_meaning.py` | search by meaning: what is embedded, the model's client, the worker |
 | `src/brain_cli.py` | the `brain` command (standard library only) |
 | `src/brain_import.py`, `brain_task_import.py` | the session importer, the one-time task importer |
 | `src/migrations/` | the schema, applied by the service at startup |
@@ -36,6 +37,8 @@ offline and needs no token.
 | `nix/client.nix` | NixOS module `programs.brain` |
 | `nix/tests.nix`, `tests/` | tests against a throwaway PostgreSQL |
 | `nix/client-checks.nix` | the clients' tests |
+| `nix/model.nix` | the model of search by meaning, and how it is run |
+| `nix/meaning-check.nix`, `tests/meaning/` | search quality with the real model: `nix build .#meaning-check -L` |
 | `flake.nix` | all of the above, for use outside computer |
 
 computer deploys brain on its server with `modules/brain.nix` and sets up the

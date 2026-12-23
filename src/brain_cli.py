@@ -646,6 +646,15 @@ def command():
     p.add_argument("--kind")
     p.add_argument("-n", "--limit", type=int, default=10)
     p.add_argument("--deleted", action="store_true", help="include deleted nodes")
+    p.add_argument("--by", choices=("both", "words", "meaning"),
+                   help="by the words, by what they mean, or both (default); tags, kinds, dates, IDs, "
+                   "\"phrases\" and -exclusions are exact in each")
+
+    p = commands.add_parser("like", help="the records nearest in meaning to one, those linked to it marked")
+    p.add_argument("id")
+    p.add_argument("--kind")
+    p.add_argument("--tag", help="only nodes that carry this tag")
+    p.add_argument("-n", "--limit", type=int, default=10)
 
     commands.add_parser("tag", help="add and remove tags on all a search finds: tag +a -b [--dry-run] -- QUERY")
 
@@ -939,12 +948,18 @@ def command():
     elif args.command in ("search", "recent"):
         query = {"limit": args.limit, "kind": args.kind}
         if args.command == "search":
-            query.update(q=" ".join(args.query), deleted="1" if args.deleted else None)
+            query.update(q=" ".join(args.query), deleted="1" if args.deleted else None, by=args.by)
         else:
             query.update(session=args.session, tag=args.tag)
         out = client.call("GET", f"/v1/{args.command}", query)
         if not args.json:
-            print(brain_format.results(out["results"]))
+            print("\n".join(brain_format.search_lines(out)) if args.command == "search"
+                  else brain_format.results(out["results"]))
+    elif args.command == "like":
+        out = client.call("GET", f"/v1/nodes/{urllib.parse.quote(args.id, safe='')}/like",
+                          {"limit": args.limit, "kind": args.kind, "tag": args.tag})
+        if not args.json:
+            print("\n".join(brain_format.like_lines(out)))
     elif args.command == "tag":
         if retag is None:
             parser.parse_args(["tag", "--help"])

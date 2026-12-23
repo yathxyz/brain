@@ -45,15 +45,33 @@ def inherited_tags(record):
 
 def results(nodes):
     """Search or recent results: one line each, with a snippet under search hits."""
-    if not nodes:
-        return "nothing found"
-    lines = []
-    for node in nodes:
-        lines.append(f"{record_ref(node)}  {node['kind']:<9} "
-                     f"{mark(node)}{node.get('title') or '(untitled)'}{tag_list(node)}" + warning(node))
-        if node.get("snippet"):
-            lines.append("    " + " ".join(node["snippet"].split()))
-    return "\n".join(lines)
+    return "\n".join(map(result, nodes)) or "nothing found"
+
+
+def result(node):
+    found = "  [by meaning]" if node.get("by") == "meaning" else ""
+    line = (f"{record_ref(node)}  {node['kind']:<9} "
+            f"{mark(node)}{node.get('title') or '(untitled)'}{tag_list(node)}{found}" + warning(node))
+    return line + "\n    " + " ".join(node["snippet"].split()) if node.get("snippet") else line
+
+
+def search_lines(out):
+    """A search's hits, one entry each, and whether only words were searched."""
+    yield from map(result, out["results"]) if out["results"] else ("nothing found",)
+    if out["meaning"] == "unavailable":
+        yield "(search by meaning is unavailable now: these are the records that hold the words)"
+
+
+def like_lines(out):
+    """The records like one, each with how near it is and how it is linked already."""
+    if not out["embedded"]:
+        yield "this record is not read for its meaning yet; a new or changed one is within about a minute"
+    elif not out["results"]:
+        yield "nothing like it"
+    for node in out["results"]:
+        linked = f"  [linked: {', '.join(node['linked'])}]" if node["linked"] else ""
+        first, *rest = result(node).split("\n", 1)
+        yield "\n".join([f"{node['similarity']:.2f}  {first}{linked}", *rest])
 
 
 def tag_list(node):

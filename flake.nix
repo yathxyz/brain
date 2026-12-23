@@ -16,6 +16,7 @@
     packages = each (pkgs: rec {
       default = pkgs.callPackage ./package.nix {};
       brain-anki-publish = pkgs.callPackage ./nix/anki-publish.nix {inherit (default) version;};
+      meaning-check = pkgs.callPackage ./nix/meaning-check.nix {};
     });
 
     nixosModules = {

@@ -24,7 +24,7 @@ import time
 import unicodedata
 import uuid
 from collections import OrderedDict, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import chain, islice
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo, available_timezones
 
 import brain_format
 import brain_location
+import brain_meaning
 import brain_query
 import brain_schedule
 import brain_signin
@@ -99,6 +100,12 @@ BODY_LINKS = "body"
 BODY_LINK_LIMIT = 1000
 # Where GET /v1/changes listens for writes (make_server sets it).
 LISTEN_DATABASE = {}
+# The model that search by meaning asks, where one is configured (make_server sets it).
+MEANING = {}
+# Search by meaning (search, near): how many of the nearest records are ranked,
+# and the constant of reciprocal rank fusion, as in its paper.
+NEAREST = 50
+FUSION = 60
 TASK_NUMBER = "CASE WHEN n.kind = 'task' THEN task_id(n.id) END AS number"
 NODE_METADATA = f"""
     n.id, n.kind, n.title, n.trust::text AS trust,
@@ -2437,11 +2444,11 @@ def filters(query, clauses, params):
         clauses.append("n.deleted_at IS NULL")
 
 
-def matching(query, text):
+def matching(query, text, parse=brain_query.parse):
     """(clauses, params, words) for the records a query in brain's search
     language finds (brain_query), under the request's other filters."""
     try:
-        clause, params, words, kinds = brain_query.parse(text)
+        clause, params, words, kinds = parse(text)
     except brain_query.Invalid as error:
         raise Fail(400, f"query: {error}") from None
     clauses = [clause]
@@ -2453,20 +2460,105 @@ def matching(query, text):
     return clauses, params, words
 
 
-def search(cur, caller, query, body, *, mcp=False):
-    clauses, params, words = matching(query, query.get("q", [""])[0])
-    tags = MCP_TAGS + ", n.revision" if mcp else "n.tags"
+def found_columns(mcp=False):
+    return (f"n.id, n.kind, n.title, {MCP_TAGS + ', n.revision' if mcp else 'n.tags'}, n.trust::text AS trust,"
+            f" n.updated_at, {TASK_NUMBER}")
+
+
+def near(cur, vector, clauses, params, limit):
+    """{id: (similarity, part)} of the records nearest in meaning to VECTOR,
+    nearest first, each by its nearest part. Only records the caller sees and
+    CLAUSES admit are measured, ranked and counted: the database applies its
+    row-level security and the clauses first, and every such record is
+    measured (migrations/017-embeddings.sql says why there is no index)."""
     cur.execute(
-        f"SELECT n.id, n.kind, n.title, {tags}, n.trust::text AS trust, n.updated_at, {TASK_NUMBER},"
-        " ts_rank_cd(n.search, q) AS rank,"
-        " CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
-        "   'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet"
-        " FROM node n, websearch_to_tsquery('english', %s) q"
-        f" WHERE {' AND '.join(clauses)}"
-        " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
-        (words, *params, limit_param(query)),
-    )
-    return {"results": cur.fetchall()}
+        "SELECT id, similarity, part FROM (SELECT DISTINCT ON (n.id) n.id, e.part, 1 - (e.vec <=> %s::vector) AS similarity"
+        " FROM node n JOIN embedding e ON e.node_id = n.id AND e.model = %s AND e.vec IS NOT NULL"
+        f" WHERE {' AND '.join(clauses)} ORDER BY n.id, similarity DESC, e.part) nearest"
+        " WHERE similarity >= %s ORDER BY similarity DESC, id LIMIT %s",
+        (vector, brain_meaning.MODEL, *params, brain_meaning.FLOOR, limit))
+    return {row["id"]: (row["similarity"], row["part"]) for row in cur.fetchall()}
+
+
+def near_rows(cur, nearest, ids, mcp=False):
+    """The records IDS as search shows them, with the passage each was found by."""
+    cur.execute(f"SELECT {found_columns(mcp)}, n.body, n.props FROM node n WHERE n.id = ANY (%s::uuid[])", (list(ids),))
+    rows = {}
+    for row in cur.fetchall():
+        row["snippet"] = brain_meaning.passage(row, nearest[row["id"]][1])
+        del row["body"], row["props"]
+        rows[row["id"]] = row
+    return rows
+
+
+def search(cur, caller, query, body, *, mcp=False):
+    """GET /v1/search: by words and by meaning, or by one of them (`by`). A
+    record that holds the words is never left out for one that is only near
+    in meaning: those take the room that is left. The order is that of both
+    rankings together, by reciprocal rank fusion."""
+    by, text, limit = query.get("by", ["both"])[0], query.get("q", [""])[0], limit_param(query)
+    if by not in ("both", "words", "meaning"):
+        raise Fail(400, "by must be both, words or meaning")
+    clauses, params, words = matching(query, text)
+    rows, nearest, state = [], {}, "none" if MEANING else "off"
+    if by != "words":
+        near_clauses, near_params, asked = matching(query, text, brain_query.parse_meaning)
+        if by == "meaning" and not asked:
+            raise Fail(400, "a search by meaning needs words to look for the meaning of")
+        if by == "meaning" and not MEANING:
+            raise Fail(503, "search by meaning is not set up on this service")
+        if asked and MEANING:
+            try:
+                nearest = near(cur, MEANING["model"].query(asked), near_clauses, near_params, max(limit, NEAREST))
+                state = "used"
+            except brain_meaning.Unavailable as error:
+                if by == "meaning":
+                    raise Fail(503, f"search by meaning is unavailable ({error}); search by words works") from None
+                state = "unavailable"
+    if by != "meaning":
+        cur.execute(
+            f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank,"
+            " CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
+            "   'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet"
+            " FROM node n, websearch_to_tsquery('english', %s) q"
+            f" WHERE {' AND '.join(clauses)}"
+            " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
+            (words, *params, limit),
+        )
+        rows = cur.fetchall()
+    found = {row["id"]: {**row, "by": "words"} for row in rows}
+    more = list(islice((nid for nid in nearest if nid not in found), limit - len(found)))
+    if more:
+        rest = near_rows(cur, nearest, more, mcp)
+        found.update((nid, {**rest[nid], "rank": None, "by": "meaning"}) for nid in more if nid in rest)
+    score = defaultdict(float)
+    for ranking in ([row["id"] for row in rows], nearest):
+        for rank, nid in enumerate(ranking, 1):
+            score[nid] += 1 / (FUSION + rank)
+    results = [{**row, "similarity": round(nearest[nid][0], 3) if nid in nearest else None}
+               for nid, row in sorted(found.items(), key=lambda item: -score[item[0]])]
+    return {"results": results, "meaning": state}
+
+
+def like(cur, caller, query, body, ref, *, mcp=False):
+    """GET /v1/nodes/{ref}/like: the records nearest in meaning to one, with
+    the relations each already has to it. It asks no model: the vectors are
+    there, or the worker has yet to make them."""
+    nid = fetch_node(cur, find_node(cur, ref), "n.id")["id"]
+    cur.execute("SELECT avg(vec) AS middle FROM embedding WHERE node_id = %s AND model = %s", (nid, brain_meaning.MODEL))
+    middle = cur.fetchone()["middle"]
+    if middle is None:
+        return {"id": nid, "embedded": False, "results": []}
+    clauses, params = ["n.id <> %s"], [nid]
+    filters(query, clauses, params)
+    nearest = near(cur, middle, clauses, params, limit_param(query, 10))
+    rows = near_rows(cur, nearest, nearest, mcp)
+    cur.execute("SELECT to_id, array_agg(DISTINCT rel ORDER BY rel) AS rels FROM neighbor"
+                " WHERE from_id = %s AND to_id = ANY (%s::uuid[]) GROUP BY to_id", (nid, list(nearest)))
+    linked = {row["to_id"]: row["rels"] for row in cur.fetchall()}
+    return {"id": nid, "embedded": True, "results": [
+        {**rows[other], "similarity": round(similarity, 3), "linked": linked.get(other, [])}
+        for other, (similarity, _) in nearest.items() if other in rows]}
 
 
 def retag(cur, caller, query, body):
@@ -3388,7 +3480,7 @@ def changes_after(cur, cursor, kinds, limit):
 MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MCP_BODY_LIMIT = 60000
 MCP_READ_BYTES = 64 * 1024
-MCP_READS = {"brain_show", "brain_item", "brain_wake", "brain_search", "brain_tasks", "brain_journal_list"}
+MCP_READS = {"brain_show", "brain_item", "brain_wake", "brain_search", "brain_like", "brain_tasks", "brain_journal_list"}
 MCP_TAGS = "CASE WHEN cardinality(n.tags) <= 128 AND octet_length(n.tags::text) <= 8192 THEN n.tags END AS tags"
 MCP_COLUMNS = (NODE_METADATA + f", left(n.body, {MCP_BODY_LIMIT + 1}) AS body, {MCP_TAGS},"
                " CASE WHEN octet_length(n.props::text) <= 16384 THEN n.props END AS props")
@@ -3481,15 +3573,29 @@ def mcp_tools(caller):
         },
         {
             "name": "brain_search",
-            "description": "Search the owner's memories, notes, references, flashcards and tasks by words "
-            "and tags. Use this before answering anything that may have history, and before adding something "
-            "that may exist.",
+            "description": "Search the owner's memories, notes, references, flashcards and tasks by words, by "
+            "meaning and by tags: records that say the same in other words, or in another language, are found too "
+            "and marked [by meaning]; check that those fit. Use this before answering anything that may have "
+            "history, and before adding something that may exist.",
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string", "description": QUERY_HELP},
                 "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session", "summary"})},
+                "by": {"type": "string", "enum": ["both", "words", "meaning"], "default": "both",
+                       "description": "words: only records that hold them. meaning: only nearness in meaning."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
             }},
             "annotations": {"title": "Search brain", **read_only},
+        },
+        {
+            "name": "brain_like",
+            "description": "The records nearest in meaning to one, nearest first, those already linked to it "
+            "marked. Use this to find what should be linked to a record and what says the same twice.",
+            "inputSchema": {"type": "object", "required": ["id"], "properties": {
+                "id": ref,
+                "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session", "summary"})},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
+            }},
+            "annotations": {"title": "Find records like one", **read_only},
         },
         {
             "name": "brain_show",
@@ -3861,10 +3967,12 @@ def mcp_read_rows(cur, caller, name, args, start):
         yield 0, brain_format.wake(wake(cur, caller, query, {}), commands="mcp")
         return
     if name == "brain_search":
-        query = {key: [args[key]] for key in ("kind", "limit") if args.get(key) is not None}
+        query = {key: [args[key]] for key in ("kind", "limit", "by") if args.get(key) is not None}
         query["q"] = [args.get("query", "")]
-        rows = search(cur, caller, query, {}, mcp=True)["results"]
-        lines = (brain_format.results((row,)) for row in rows) if rows else ("nothing found",)
+        lines = brain_format.search_lines(search(cur, caller, query, {}, mcp=True))
+    elif name == "brain_like":
+        query = {key: [args[key]] for key in ("kind", "limit") if args.get(key) is not None}
+        lines = brain_format.like_lines(like(cur, caller, query, {}, args.get("id"), mcp=True))
     else:
         query = {key: [str(args[key])] for key in ("days", "from", "state", "tag") if args.get(key) is not None}
         if args.get("view", "agenda") == "agenda":
@@ -4074,6 +4182,7 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("POST", "/v1/zotero/items", save_zotero_item),
     ("GET", "/v1/nodes/{ref}", show),
     ("GET", "/v1/nodes/{ref}/history", history),
+    ("GET", "/v1/nodes/{ref}/like", like),
     ("PATCH", "/v1/nodes/{ref}", edit_node),
     ("POST", "/v1/edges", create_edge),
     ("POST", "/v1/edges/{ref}/retract", retract_edge),
@@ -4480,15 +4589,33 @@ def make_server(config):
     server.config = config
     LISTEN_DATABASE["dsn"] = config["database"]
     HIDING.update(config["hiding"])
+    MEANING.clear()
+    if "meaning" in config:
+        MEANING["model"] = brain_meaning.Model(config["meaning"]["socket"])
     server.callers, server.oidc = load_callers(config)
     server.signin = _SigninRelay() if server.oidc is not None else None
     return server
+
+
+def meaning_worker(config):
+    """The thread that embeds the records (brain_meaning.Worker). It sees every
+    record, and answers nobody."""
+    @contextmanager
+    def transaction():
+        with connect(config) as conn, conn.transaction(), conn.cursor() as cur:
+            set_context(cur, config, SYSTEM_ACTOR, hiding_tags(config), "owner", "brain-meaning")
+            # What it writes can be made again: do not wait for the standby.
+            cur.execute("SET LOCAL synchronous_commit = local")
+            yield cur
+    return brain_meaning.Worker(MEANING["model"], transaction)
 
 
 def main():
     config = json.loads(Path(sys.argv[1]).read_text())
     migrate(config)
     server = make_server(config)
+    if MEANING:
+        meaning_worker(config).start()
     print(f"listening on {config['listen']['address']}:{config['listen']['port']}"
           f" with tokens {', '.join(c.label for c in server.callers.values())}", flush=True)
     server.serve_forever()
