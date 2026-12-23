@@ -22,6 +22,7 @@
     nixosModules = {
       server = ./nix/server.nix;
       client = ./nix/client.nix;
+      wiki = ./nix/wiki.nix;
     };
 
     checks = each (pkgs: let
@@ -45,7 +46,7 @@
       default = pkgs.mkShell {
         packages = [
           (pkgs.postgresql_18.withPackages (ps: [ps.pgvector]))
-          (pkgs.python3.withPackages (ps: [ps.psycopg ps.pytest ps.tzdata]))
+          (pkgs.python3.withPackages (ps: [ps.markdown-it-py ps.psycopg ps.pytest ps.tzdata]))
         ];
       };
     });

@@ -1,0 +1,404 @@
+"""The wiki, on a brain of its own: what it shows, what it never shows, and
+how an HTML note and a file are locked in. All data is invented."""
+
+import http.client
+import json
+import os
+import re
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+import brain_wiki
+from conftest import secret, serving
+
+SECRET = "proxy secret of the test"
+HOSTILE = "<!DOCTYPE html><title>Hostile</title><p>Marsh readable words<script>parent.document.title</script>"
+
+
+@pytest.fixture(scope="module")
+def brain(module_api):
+    return module_api
+
+
+@pytest.fixture(scope="module")
+def add(brain):
+    def add(kind, title, body="", tags=(), **props):
+        return brain.ok("POST", "/v1/nodes", body={"kind": kind, "title": title, "body": body, "tags": list(tags),
+                                                   "props": props})
+    return add
+
+
+@pytest.fixture(scope="module")
+def files(tmp_path_factory):
+    return tmp_path_factory.mktemp("files")
+
+
+@pytest.fixture(scope="module")
+def wiki(brain, add, files, tmp_path_factory):
+    root = tmp_path_factory.mktemp("wiki")
+    (root / "token").write_text(secret("wiki"))
+    (root / "secret").write_text(SECRET + "\n")
+    start = add("note", "Start here", "Welcome to the marsh.")
+    config = {"brain": brain.url, "tokenFile": str(root / "token"), "proxySecretFile": str(root / "secret"),
+              "origin": "https://wiki.example", "listen": {"address": "127.0.0.1", "port": 0}, "zone": "Europe/Berlin",
+              "start": start["id"], "host": "marsh", "files": [str(files)], "copy": str(root / "copy")}
+    with brain_wiki.Server(config) as server, serving(server):
+        def ask(path, method="GET", body=None, **headers):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+            sent = {"Host": "wiki.example", "X-Wiki-Proxy-Secret": SECRET,
+                    **{key.replace("_", "-"): value for key, value in headers.items()}}
+            connection.request(method, path, body, {key: value for key, value in sent.items() if value is not None})
+            answer = connection.getresponse()
+            data = answer.read()
+            connection.close()
+            return SimpleNamespace(status=answer.status, headers=answer.headers, data=data, text=data.decode("utf-8", "replace"))
+        yield SimpleNamespace(ask=ask, server=server, config=config)
+
+
+def raw(wiki, node):
+    return wiki.ask(f"/raw/{node['id']}", Sec_Fetch_Dest="iframe")
+
+
+def main(answer):
+    return re.search(r"<main>(.*)</main>", answer.text, re.DOTALL)[1]
+
+
+# --- pages
+
+
+def test_start_page(wiki, add):
+    add("task", "Mend the marsh gate", state="todo", due="2020-01-02")
+    page = wiki.ask("/")
+    assert page.status == 200
+    assert "Welcome to the marsh." in main(page)
+    assert re.search(r"Due soon.*2 Jan.*Mend the marsh gate.*overdue.*Recently changed", main(page), re.DOTALL)
+
+
+def test_a_note_with_links_from_both_sides(wiki, brain, add):
+    heron, reeds = add("note", "Heron"), add("task", "Cut the reeds", state="todo")
+    note = add("note", "Marsh birds", f"# Marsh birds\n\nSee [the heron](brain:{heron['id']}) and "
+               f"[reeds](task:{reeds['number']}).\n\n## Autumn\n\n- [x] count\n- [ ] ring\n", ["marsh", "a/b&c"])
+    page = wiki.ask(f"/r/{note['id']}")
+    assert page.text.count("<h1>") == 1
+    assert f'<a href="/r/{heron["id"]}">the heron</a>' in page.text
+    assert f'<a href="/r/task:{reeds["number"]}">reeds</a>' in page.text
+    assert '<h3 id="autumn">Autumn</h3>' in page.text
+    assert '<input type="checkbox" disabled checked> count' in page.text
+    assert '<a href="/tag/a%2Fb%26c">a/b&amp;c</a>' in page.text
+    assert "Links from here" in page.text and "What links here" not in page.text
+    back = main(wiki.ask(f"/r/{heron['id']}"))
+    assert re.search(r"What links here.*Notes.*Marsh birds", back, re.DOTALL)
+    assert "Marsh birds" in main(wiki.ask("/tag/a%2Fb%26c"))
+    # Any name of a record leads to its one address.
+    for other in (note["id"][-8:], note["id"].upper()):
+        assert wiki.ask(f"/r/{other}").headers["Location"] == f"/r/{note['id']}"
+    assert wiki.ask(f"/r/{reeds['id']}").headers["Location"] == f"/r/task:{reeds['number']}"
+
+
+def test_task_reference_memory_and_card(wiki, add):
+    task = add("task", "Oil the hinge", state="todo", due="2027-03-04", priority="A")
+    assert re.search(r"State.*todo.*Due.*4 March 2027.*Priority.*A", main(wiki.ask(f"/r/task:{task['number']}")), re.DOTALL)
+    work = add("reference", "On reeds", type="article-journal", author=[{"given": "Ada", "family": "Obi"}],
+               issued={"date-parts": [[2019, 3]]}, DOI="10.5555/reeds", URL="javascript:alert(1)")
+    page = main(wiki.ask(f"/r/{work['id']}"))
+    assert "Ada Obi" in page and "2019" in page and 'href="https://doi.org/10.5555/reeds"' in page
+    assert "javascript" not in page
+    odd = add("reference", "Odd", author="nobody", issued=[1], DOI=7, URL={"a": 1})
+    assert wiki.ask(f"/r/{odd['id']}").status == 200
+    assert wiki.ask(f"/r/{add('memory', 'Reeds rustle', 'They do.')['id']}").status == 200
+
+
+def test_all_pages_are_all(wiki, brain, add):
+    for n in range(brain_wiki.BRAIN_PAGE + 3):
+        add("note", f"Sedge {n:03}", tags=["sedge"])
+    assert main(wiki.ask("/tag/sedge")).count(">Sedge ") == brain_wiki.BRAIN_PAGE + 3
+    assert main(wiki.ask("/all")).count(">Sedge ") == brain_wiki.BRAIN_PAGE + 3
+    assert ">Sedge " not in main(wiki.ask("/all/task"))
+    assert wiki.ask("/all/session").status == 404
+
+
+def test_search(wiki, add):
+    add("note", "Bittern <b>", "A bittern booms at dusk & dawn.")
+    page = wiki.ask("/search?q=bittern")
+    assert "<mark>bittern</mark> booms" in page.text and "Bittern &lt;b&gt;" in page.text
+    assert "Nothing found" in wiki.ask("/search?q=xylophone&kind=note").text
+    assert wiki.ask("/search?q=%22%3E%3Cscript%3E").text.count("<script") == 0
+    assert wiki.ask("/search").status == 200
+
+
+# --- what a record cannot do
+
+
+@pytest.mark.parametrize("body", [
+    "<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "[x](javascript:alert(1))", "<javascript:alert(1)>",
+    "[x](JaVaScRiPt:alert(1))", "[x](data:text/html,<script>1</script>)", "![x](javascript:alert(1))",
+    "[x][y]\n\n[y]: javascript:alert(1)", "[x](vbscript:1)", "[x](//evil.example/)", "[x](file:///etc/passwd)",
+    "[x](/oauth2/sign_out)", "[x](" + "a" * 5000 + ":b)", "[x](java&#115;cript:alert(1))", "[x](%6aavascript:alert(1))"])
+def test_text_is_never_markup_or_a_way_out(wiki, add, body):
+    page = main(wiki.ask(f"/r/{add('note', 'Hostile text', body)['id']}"))
+    assert not re.search(r"<(?:script|img|iframe|a)\b", page), page
+
+
+def test_pictures_come_from_the_wiki_only(wiki, add):
+    held = add("file", "reeds.png")
+    note = add("note", "Pictures", f"![far](https://evil.example/a.png) ![out](/oauth2/sign_out) ![near](brain:{held['id']})")
+    page = wiki.ask(f"/r/{note['id']}")
+    assert re.findall(r"<img[^>]*>", page.text) == [f'<img src="/file/{held["id"]}" alt="near" loading="lazy">']
+    assert '<a href="https://evil.example/a.png">far</a>' in page.text
+    policy = page.headers["Content-Security-Policy"]
+    assert "img-src https://wiki.example/file/;" in policy and "media-src https://wiki.example/file/;" in policy
+
+
+def test_titles_tags_and_fields_are_text(wiki, add):
+    bad = '"><script>alert(1)</script>'
+    task = add("task", bad, tags=["<i>"], state="todo", waiting_on=bad)
+    work = add("reference", bad, abstract=bad, publisher=bad, author=[{"family": bad}], volume=bad)
+    for path in (f"/r/task:{task['number']}", f"/r/{work['id']}", "/", "/all", "/tag/%3Ci%3E"):
+        page = wiki.ask(path)
+        assert page.status == 200 and "<script" not in page.text and "<i>" not in page.text
+
+
+# --- what is hidden
+
+
+def test_a_hidden_record_appears_nowhere(wiki, brain, add):
+    hidden = [add("note", "Quagmire secret", "quagmire body", [tag, "quagtag"]) for tag in ("prv", "own", "roam", "log")]
+    page = brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Quagmire page", "html": HOSTILE, "tags": ["prv"]})
+    task = add("task", "Quagmire task", tags=["prv"], state="todo", due="2020-01-01")
+    open_note = add("note", "Open note", " ".join(f"[words](brain:{n['id']})" for n in [*hidden, task]))
+    for node in [*hidden, page, task]:
+        for path in (f"/r/{node['id']}", f"/r/{node['id'][-8:]}", f"/raw/{node['id']}", f"/text/{node['id']}", f"/file/{node['id']}"):
+            answer = wiki.ask(path, Sec_Fetch_Dest="iframe")
+            assert answer.status == 404 and "uagmire" not in answer.text
+            assert answer.text == wiki.ask("/r/00000000-0000-7000-8000-000000000000").text
+    assert wiki.ask(f"/r/task:{task['number']}").status == 404
+    shown = wiki.ask(f"/r/{open_note['id']}")
+    assert "<a href" not in main(shown) and "uagmire" not in shown.text
+    for path in ("/", "/all", "/all/note", "/all/task", "/tag/quagtag", "/tag/prv", "/search?q=secret", "/search?q=tag:prv"):
+        assert "Quagmire" not in wiki.ask(path).text, path
+    brain_wiki.Wiki(wiki.config).write_copy()
+    for file in (wiki.server.wiki.folder / "current").iterdir():
+        text = file.read_text("utf-8", "replace")
+        assert "Quagmire" not in text and not any(node["id"] in text for node in [*hidden, page, task]), file
+
+
+def test_a_record_that_becomes_hidden_or_deleted_goes(wiki, brain, add):
+    note, gone = add("note", "Soon hidden"), add("note", "Soon deleted")
+    path = f"/r/{note['id']}"
+    assert wiki.ask(path).status == wiki.ask(f"/r/{gone['id']}").status == 200
+    brain.ok("PATCH", f"/v1/nodes/{note['id']}", body={"tags": ["prv"]})
+    brain.ok("PATCH", f"/v1/nodes/{gone['id']}", body={"deleted": True})
+    assert wiki.ask(path).status == wiki.ask(f"/r/{gone['id']}").status == 404
+
+
+def test_kinds_without_a_page(wiki, brain):
+    assert wiki.ask(f"/r/{brain.ok('GET', '/v1/whoami')['actor']}").status == 404
+
+
+# --- HTML notes
+
+
+def test_an_html_note_is_shown_in_a_locked_frame(wiki, brain):
+    note = brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Tide table", "html": HOSTILE})
+    holder = wiki.ask(f"/r/{note['id']}")
+    assert f'<iframe sandbox="allow-scripts allow-forms" src="/raw/{note["id"]}"' in holder.text
+    assert "Never type a password" in holder.text and "<script" not in holder.text
+    assert holder.headers["Content-Security-Policy"].endswith(f"frame-src https://wiki.example/raw/{note['id']}")
+    page = raw(wiki, note)
+    assert page.status == 200 and page.text == HOSTILE
+    assert page.headers.get_all("Content-Security-Policy") == [brain_wiki.RAW_POLICY]
+    assert page.headers["Connection-Allowlist"] == "()"
+    words = page.headers["Content-Security-Policy"].split("; ")
+    assert words[:2] == ["sandbox allow-scripts allow-forms", "default-src 'none'"]
+    assert "form-action 'none'" in words and "frame-ancestors 'self'" in words
+    # Opened by itself it goes to the page that holds it.
+    for other in (None, "document", "embed", "object", "empty"):
+        alone = wiki.ask(f"/raw/{note['id']}", Sec_Fetch_Dest=other)
+        assert (alone.status, alone.headers["Location"], alone.data) == (303, f"/r/{note['id']}", b"")
+    text = wiki.ask(f"/text/{note['id']}")
+    assert "Marsh readable words" in text.text and "<script" not in text.text
+    # The text of another record is not served as a page of its own.
+    plain = brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Plain", "body": HOSTILE})
+    assert raw(wiki, plain).status == 404 and "script-src" not in raw(wiki, plain).headers["Content-Security-Policy"]
+    assert "iframe" not in wiki.ask(f"/r/{plain['id']}").text
+
+
+# --- files
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 20
+
+
+@pytest.fixture(scope="module")
+def held(add, files):
+    def held(name, data, **where):
+        if data is not None:
+            (files / name).write_bytes(data)
+        where = {"kind": "path", "host": "marsh", "path": str(files / name), **where}
+        return add("file", name, filename=name, mime="text/html",
+                   location={key: value for key, value in where.items() if value is not None})
+    return held
+
+
+def test_files_are_served_by_what_they_are(wiki, held):
+    picture = held("reeds.png", PNG)
+    answer = wiki.ask(f"/file/{picture['id']}")
+    assert (answer.status, answer.headers["Content-Type"], answer.data) == (200, "image/png", PNG)
+    assert answer.headers["Content-Security-Policy"].startswith("sandbox; default-src 'none'")
+    assert f'<img src="/file/{picture["id"]}"' in wiki.ask(f"/r/{picture['id']}").text
+    drawing = wiki.ask(f"/file/{held('reeds.svg', b'<svg xmlns=\"x\"><script>1</script></svg>')['id']}")
+    assert drawing.headers["Content-Type"] == "image/svg+xml" and "script-src" not in drawing.headers["Content-Security-Policy"]
+    for name, data in (("page.html", HOSTILE.encode()), ("fake.png", HOSTILE.encode()), ("paper.pdf", b"%PDF-1.7"), ("empty", b"")):
+        other = wiki.ask(f"/file/{held(name, data)['id']}")
+        assert other.headers["Content-Type"] == "application/octet-stream", name
+        assert other.headers["Content-Disposition"].startswith("attachment"), name
+
+
+@pytest.mark.parametrize("asked, status, first, last", [
+    ("bytes=0-9", 206, 0, 10), ("bytes=100-", 206, 100, len(PNG)), ("bytes=-5", 206, len(PNG) - 5, len(PNG)),
+    ("bytes=5-999999", 206, 5, len(PNG)), ("bytes=999999-", 416, 0, 0), ("bytes=9-3", 416, 0, 0), ("bytes=-0", 416, 0, 0),
+    ("bytes=-", 200, 0, len(PNG)), ("lines=1-2", 200, 0, len(PNG)), ("bytes=0-1,4-5", 200, 0, len(PNG))])
+def test_part_of_a_file(wiki, held, asked, status, first, last):
+    answer = wiki.ask(f"/file/{held('part.png', PNG)['id']}", Range=asked)
+    assert (answer.status, answer.data) == (status, PNG[first:last])
+
+
+def test_only_files_in_the_named_folder(wiki, held, files, tmp_path):
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(PNG)
+    (files / "link.png").symlink_to(outside)
+    (files / "folder").mkdir()
+    os.mkfifo(files / "pipe")
+    beside = files.with_name(files.name + "-beside")
+    beside.mkdir()
+    (beside / "a.png").write_bytes(PNG)
+    refused = [held("link.png", None), held("folder", None), held("pipe", None), held("absent", None),
+               held("o", None, path=str(outside)), held("b", None, path=str(beside / "a.png")),
+               held("h", PNG, host="elsewhere"), held("k", None, kind="unknown", host=None, path=None)]
+    for node in refused:
+        assert wiki.ask(f"/file/{node['id']}").status == 404
+        assert wiki.ask(f"/r/{node['id']}").status == 200
+
+
+def test_a_link_swapped_while_the_file_is_opened(wiki, held, files, tmp_path, monkeypatch):
+    node = held("swapped.png", PNG)
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(PNG + b"outside")
+    real_open = os.open
+
+    def swap(path, flags, *rest, **more):
+        if str(path).endswith("swapped.png"):
+            (files / "swapped.png").unlink()
+            (files / "swapped.png").symlink_to(outside)
+        return real_open(path, flags, *rest, **more)
+
+    monkeypatch.setattr(os, "open", swap)
+    assert wiki.ask(f"/file/{node['id']}").status == 404
+    assert (files / "swapped.png").is_symlink()
+
+
+# --- who may ask, and how
+
+
+def test_only_the_sign_in_proxy_is_answered(wiki):
+    for given in (None, "", "wrong", SECRET + "x", SECRET[:-1], "\xff"):
+        for path in ("/", "/wiki.css", "/all"):
+            answer = wiki.ask(path, X_Wiki_Proxy_Secret=given)
+            assert answer.status == 403 and "marsh" not in answer.text.lower()
+
+
+def test_reading_only(wiki):
+    for method in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+        assert wiki.ask("/", method, b"x=1" if method == "POST" else None).status == 405
+    assert wiki.ask("/", "TRACE").status == 501
+    assert wiki.ask("/", "HEAD").data == b""
+
+
+def test_only_its_own_name(wiki):
+    for host in ("evil.example", "wiki.example.evil.example", "wiki.example:81", "127.0.0.1"):
+        assert wiki.ask("/", Host=host).status == 421
+
+
+def test_every_answer_carries_the_common_headers(wiki, add, held):
+    paths = ["/", "/all", "/search?q=marsh", "/wiki.css", "/nothing", "/%00", "/raw/x", "/file/x", "/tag/none", "/..", "/r/",
+             "/r/" + "x" * 3000, f"/file/{held('c.png', PNG)['id']}", "//evil.example/"]
+    answers = [wiki.ask(path) for path in paths]
+    answers += [wiki.ask("/", X_Wiki_Proxy_Secret=None), wiki.ask("/", Host="x"), wiki.ask("/", "POST"), wiki.ask("/", "BREW"),
+                wiki.ask("http://[/")]
+    for answer in answers:
+        assert answer.status < 500 or answer.status == 501
+        assert answer.headers["X-Content-Type-Options"] == "nosniff"
+        assert answer.headers["Referrer-Policy"] == "no-referrer"
+        assert answer.headers["Cache-Control"] == "no-store"
+        assert answer.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+        policy, = answer.headers.get_all("Content-Security-Policy")
+        assert "default-src 'none'" in policy and "unsafe" not in policy.partition("style-src")[0]
+        assert not {"Set-Cookie", "Access-Control-Allow-Origin", "Date-Python"} & set(answer.headers)
+    assert wiki.ask("//evil.example/").headers.get("Location") is None
+
+
+def test_the_log_names_the_reader_and_no_words(wiki, capfd):
+    wiki.ask("/search?q=whispered", X_Auth_Request_User="ada")
+    wiki.ask("/all", X_Auth_Request_User="mallory", X_Wiki_Proxy_Secret="wrong")
+    log = capfd.readouterr().err
+    assert "ada GET /search 200" in log and "- GET /all 403" in log
+    assert "whispered" not in log and "mallory" not in log and SECRET not in log
+
+
+def test_an_empty_proxy_secret_is_refused(wiki, tmp_path):
+    (tmp_path / "empty").write_text("\n")
+    with pytest.raises(SystemExit):
+        brain_wiki.Server({**wiki.config, "proxySecretFile": str(tmp_path / "empty")})
+    with pytest.raises(KeyError):
+        brain_wiki.Server({key: value for key, value in wiki.config.items() if key != "proxySecretFile"})
+
+
+# --- the copy
+
+
+def test_the_copy_stands_in_while_brain_is_down(wiki, brain, add, held, monkeypatch):
+    long = "ü" * 64
+    note = add("note", "Kept note", f"see [far](brain:{add('note', 'Other')['id']})", [long])
+    page = brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Kept page", "html": HOSTILE})
+    picture = held("kept.png", PNG)
+    task = add("task", "Kept task", state="todo")
+    # A record whose page cannot be made is told, and the rest is copied.
+    broken, record = add("note", "Broken"), brain_wiki.Wiki.record
+
+    def failing(self, node):
+        return record(self, node) if node["id"] != broken["id"] else 1 / 0
+
+    with monkeypatch.context() as patched:
+        patched.setattr(brain_wiki.Wiki, "record", failing)
+        count, failed = brain_wiki.Wiki(wiki.config).write_copy()
+    assert count > 4 and failed == [broken["id"]]
+    folder = wiki.server.wiki.folder
+    assert len([entry for entry in folder.iterdir() if not entry.is_symlink()]) == 1
+    late = add("note", "Too late")
+
+    monkeypatch.setattr(wiki.server.wiki.brain, "url", "http://127.0.0.1:1")
+    for path in ("/", "/all", "/all/task", f"/r/{note['id']}", f"/r/task:{task['number']}", f"/text/{page['id']}",
+                 "/tag/" + brain_wiki.quote(long), "/search?q=kept"):
+        answer = wiki.ask(path)
+        assert answer.status == 200 and "brain is not answering. This is the copy of" in answer.text, path
+    assert "Kept task" in wiki.ask("/search?q=TASK+kept").text
+    kept = raw(wiki, page)
+    assert kept.text == HOSTILE and kept.headers["Content-Security-Policy"] == brain_wiki.RAW_POLICY
+    assert wiki.ask(f"/raw/{page['id']}").status == 303
+    assert wiki.ask(f"/file/{picture['id']}").data == PNG
+    for path in (f"/r/{late['id']}", "/../next", "/%2e%2e/index.json", "/index.json", "/file/index.json"):
+        assert wiki.ask(path).status == 503, path
+    # A copy that fails midway leaves the last one, and nothing else.
+    before = os.readlink(folder / "current")
+    with pytest.raises(brain_wiki.Down):
+        brain_wiki.Wiki({**wiki.config, "brain": "http://127.0.0.1:1"}).write_copy()
+    assert os.readlink(folder / "current") == before and len(list(folder.iterdir())) == 2
+
+
+def test_a_refusal_is_not_an_outage(wiki, monkeypatch):
+    """The copy never answers for a brain that is there and says no."""
+    monkeypatch.setattr(wiki.server.wiki.brain, "token", "revoked")
+    answer = wiki.ask("/all")
+    assert answer.status == 500 and "copy of" not in answer.text and "revoked" not in answer.text

@@ -11,6 +11,7 @@ clients.
   guarantees.
 - [`docs/design/items-journal-media.md`](docs/design/items-journal-media.md):
   item parts, journal days and the plan for private media storage.
+- [`docs/wiki.md`](docs/wiki.md): the records in a browser, to read.
 - `brain guide` ([`src/guide.md`](src/guide.md)): the manual agents read.
 
 `brain --version` prints the installed client's package version. It works

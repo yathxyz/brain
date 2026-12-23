@@ -4,13 +4,15 @@
 # secret patterns, the search language, task rules, iCalendar, Org), the guide the command line
 # prints, the database migrations the service applies, and two harness clients
 # as files to load: the Claude Code mod (share/brain/claude-code) and the omp
-# extension (share/brain/omp/brain.ts).
+# extension (share/brain/omp/brain.ts). brain-wiki shows the records as web
+# pages (docs/wiki.md).
 {
   lib,
   stdenvNoCC,
   python3,
 }: let
   serverPython = python3.withPackages (ps: [ps.psycopg ps.tzdata]);
+  wikiPython = python3.withPackages (ps: [ps.markdown-it-py ps.tzdata]);
   # -I keeps the environment and the script's directory off sys.path, so the
   # modules are found only where they were installed.
   launcher = python: module: ''
@@ -53,6 +55,8 @@ in
         ./src/brain_org.py
         ./src/brain_task_import.py
         ./src/brain_caldav.py
+        ./src/brain_wiki.py
+        ./src/wiki.css
         ./src/guide.md
         ./src/migrations
       ];
@@ -64,7 +68,7 @@ in
       runHook preInstall
       mkdir -p $out/bin $out/lib/brain $out/share/brain
       cp brain_cli.py brain_login.py brain_signin.py brain_server.py brain_format.py brain_gate.py brain_import.py brain_nodes_import.py brain_bib.py brain_zotero.py brain_secrets.py brain_meaning.py brain_query.py brain_schedule.py \
-        brain_location.py brain_page.py brain_tasks.py brain_ical.py brain_org.py brain_task_import.py brain_caldav.py $out/lib/brain/
+        brain_location.py brain_page.py brain_tasks.py brain_ical.py brain_org.py brain_task_import.py brain_caldav.py brain_wiki.py wiki.css $out/lib/brain/
       for module in brain_cli brain_server; do
         substituteInPlace "$out/lib/brain/$module.py" --replace-fail '"unpackaged"' "\"$version\""
       done
@@ -74,7 +78,10 @@ in
       cat > $out/bin/brain-server <<'PY'
       ${launcher serverPython "brain_server"}
       PY
-      chmod 0755 $out/bin/brain $out/bin/brain-server
+      cat > $out/bin/brain-wiki <<'PY'
+      ${launcher wikiPython "brain_wiki"}
+      PY
+      chmod 0755 $out/bin/brain $out/bin/brain-server $out/bin/brain-wiki
       cp guide.md $out/share/brain/guide.md
       cp -r migrations $out/share/brain/migrations
       cp -r ${clients}/claude-code $out/share/brain/claude-code
