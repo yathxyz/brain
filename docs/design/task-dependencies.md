@@ -46,6 +46,11 @@ None of them stops a worker that is already running. That part is ours.
 - **The soft form**, `--may-prepare`: reading, research and writing
   documents may go on; building may not.
 
+- **Whoever sees a task sees what it waits for.** A wait for a task that is
+  hidden from some who see the waiting one is refused, and so is a change
+  of tags that would make one. No reader then meets a block that cannot be
+  explained, or learns from one that a hidden task exists.
+
 ## Who may do what
 
 Anyone who works on tasks may set a wait. Taking one away, or letting a

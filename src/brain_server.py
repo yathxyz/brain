@@ -739,6 +739,8 @@ def node_details(cur, node):
     node["identifiers"] = cur.fetchall()
     cur.execute(SHOW_LINKS.format(tags=", n.tags") + " LIMIT 500", (nid,))
     node["links"] = cur.fetchall()
+    if node["kind"] == "task":
+        add_waits(cur, [node])
     return node
 
 
@@ -914,6 +916,8 @@ def insert_edge(cur, src, dst, fields):
         if parent["kind"] not in ITEM_PARENTS or part["kind"] != ("file" if rel == "attached" else "note"):
             raise Fail(400, "attached links a file to a note or reference" if rel == "attached" else
                        "an ordered contains edge links a note or reference to a note")
+    if rel in ("waits_for", "goes_ahead_of"):
+        check_wait(cur, src, dst, fields)
     cur.execute(
         "INSERT INTO edge (src, dst, type, key, props, method, confidence, trust)"
         " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
@@ -922,6 +926,46 @@ def insert_edge(cur, src, dst, fields):
         (src["id"], dst["id"], *fields),
     )
     return cur.fetchone()
+
+
+def check_wait(cur, src, dst, fields):
+    """Refuse a wait (or the owner's leave to go ahead of one) that means nothing."""
+    rel, key, props = fields[0], fields[1], fields[2].obj
+    if src["kind"] != "task" or dst["kind"] != "task":
+        raise Fail(400, f"{rel} links a task to a task")
+    if key:
+        raise Fail(400, f"a {rel} edge takes no key")
+    extra = props.keys() - ({"why", "prepare"} if rel == "waits_for" else {"why"})
+    if extra:
+        raise Fail(400, f"unknown {rel} props: {', '.join(sorted(extra))}")
+    if not isinstance(props.get("prepare", False), bool):
+        raise Fail(400, "prepare is true or false")
+    why = text_field(props, "why", 1000, rel == "goes_ahead_of")
+    if why is not None and not one_line(why):
+        raise Fail(400, "why is one line of text")
+    if rel == "goes_ahead_of":
+        cur.execute("SELECT created_at FROM edge WHERE src = %s AND dst = %s AND type = 'waits_for'"
+                    " AND retracted_at IS NULL", (src["id"], dst["id"]))
+        wait = cur.fetchone()
+        if wait is None:
+            raise Fail(400, "the task does not wait for that one, so there is nothing to go ahead of")
+        # Leave given for an earlier wait makes way for this one.
+        cur.execute("UPDATE edge SET retracted_at = now() WHERE src = %s AND dst = %s AND type = 'goes_ahead_of'"
+                    " AND retracted_at IS NULL AND created_at < %s", (src["id"], dst["id"], wait["created_at"]))
+        return
+    # Under the writers' lock, so two waits set at once cannot close a cycle.
+    # Every live wait counts, a finished one too: its blocker can be reopened.
+    cur.execute(
+        "WITH RECURSIVE ahead (id, path) AS (SELECT %s::uuid, ARRAY[%s::uuid]"
+        " UNION ALL SELECT e.dst, a.path || e.dst FROM ahead a JOIN edge e ON e.src = a.id"
+        " WHERE e.type = 'waits_for' AND e.retracted_at IS NULL AND a.id <> %s)"
+        " CYCLE id SET looped USING seen"
+        " SELECT ARRAY(SELECT n.title FROM unnest(path) WITH ORDINALITY p(id, i) JOIN node n USING (id) ORDER BY i)"
+        " AS titles FROM ahead WHERE id = %s LIMIT 1", (dst["id"], dst["id"], src["id"], src["id"]))
+    row = cur.fetchone()
+    if row is not None:
+        raise Fail(409, "that would make tasks wait for each other in a circle: "
+                   + " waits for ".join([row["titles"][-1], *row["titles"]]))
 
 
 SOURCES_ARE_PROJECTED = ("props.sources says which files hold a note, and only the note projection "
@@ -3145,6 +3189,58 @@ def fetch_task(cur, nid, lock=False, *, tasks_only=False):
     return row
 
 
+# Whoever sees a task sees every task it waits for (019-task-waits.sql), so
+# the reader's own clearance leaves no wait out. A milestone is a task that
+# another contains (part_of). Leave to go ahead is for the wait it was given
+# for, not for one set later.
+WAITS = f"""
+    SELECT e.src, e.id AS edge_id, e.created_at AS since, n.id, {TASK_NUMBER}, n.title,
+        coalesce(n.props->>'state', 'todo') AS state, n.props->>'last_done' AS last_done, n.deleted_at,
+        coalesce(e.props->>'prepare', 'false') = 'true' AS prepare, e.props->>'why' AS why,
+        (SELECT g.props->>'why' FROM edge g WHERE g.src = e.src AND g.dst = e.dst AND g.type = 'goes_ahead_of'
+            AND g.retracted_at IS NULL AND g.trust = 'owner' AND g.created_at >= e.created_at) AS ahead,
+        (SELECT p.title FROM edge c JOIN node p ON p.id = c.src WHERE c.dst = n.id AND c.type = 'contains'
+            AND c.retracted_at IS NULL AND p.kind = 'task' AND p.deleted_at IS NULL
+            ORDER BY c.created_at, c.id LIMIT 1) AS part_of
+    FROM edge e JOIN node n ON n.id = e.dst
+    WHERE e.src = ANY(%s::uuid[]) AND e.type = 'waits_for' AND e.retracted_at IS NULL
+    ORDER BY e.created_at, e.id
+"""
+
+
+def add_waits(cur, tasks):
+    """Give each task waits_for, what it waits for, and may, what it may do now."""
+    cur.execute(WAITS, ([task["id"] for task in tasks],))
+    waits = {}
+    for row in cur.fetchall():
+        row["finished"] = brain_tasks.finished(row, row["since"])
+        del row["last_done"]
+        waits.setdefault(row.pop("src"), []).append(row)
+    for task in tasks:
+        task["waits_for"] = waits.get(task["id"], [])
+        task["may"] = brain_tasks.may(task["waits_for"])
+    return tasks
+
+
+def open_waiters(cur, nid):
+    """The open tasks that wait for this one."""
+    cur.execute(f"SELECT n.id, n.title, {TASK_NUMBER} FROM edge e JOIN node n ON n.id = e.src"
+                " WHERE e.dst = %s AND e.type = 'waits_for' AND e.retracted_at IS NULL AND n.deleted_at IS NULL"
+                " AND coalesce(n.props->>'state', 'todo') = ANY(%s) ORDER BY e.created_at, e.id",
+                (nid, list(brain_tasks.OPEN)))
+    return add_waits(cur, cur.fetchall())
+
+
+def waiting_tasks(cur, caller, query, body):
+    """Every open task that waits for another, with what it waits for: the
+    whole tree, which a client draws from waits_for."""
+    cur.execute(f"SELECT n.id, n.title, coalesce(n.props->>'state', 'todo') AS state, {TASK_NUMBER} FROM node n"
+                " WHERE n.kind = 'task' AND n.deleted_at IS NULL AND coalesce(n.props->>'state', 'todo') = ANY(%s)"
+                " AND EXISTS (SELECT FROM edge e WHERE e.src = n.id AND e.type = 'waits_for' AND e.retracted_at IS NULL)"
+                " ORDER BY n.created_at, n.id", (list(brain_tasks.OPEN),))
+    return {"tasks": add_waits(cur, cur.fetchall())}
+
+
 # What a task token may send to a task route: the task's own fields and how
 # the write is applied. Links, identifiers and other props reach other
 # records and other writers' facts, so they are not for it.
@@ -3254,7 +3350,17 @@ def create_task(cur, caller, query, body, *, batch=False, derived_client_id=Fals
     }, task_client_id=client_id, batch=batch, submitted_links=body_links(text) if source else None)
     if source and not node.get("existing"):
         set_checklist_source(cur, node["id"], source)
+    add_waits(cur, [node])
+    if props["state"] == "next" and not node.get("existing"):
+        refuse_next(node)
     return node
+
+
+def refuse_next(task):
+    """Refuse to make a task the next to do while it may not start."""
+    if task["may"] == "wait":
+        raise Fail(409, f"it cannot be next: {task['title']} {brain_format.waits(task)}. It is free when that is done,"
+                   " or when the owner lets it go ahead", {"waits_for": task["waits_for"]})
 
 
 def task_state(row):
@@ -3321,6 +3427,11 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
         repeated = transition == "advanced"
     except brain_tasks.Invalid as error:
         raise Fail(400, f"task: {error}") from None
+    if props["state"] == "next" and current["props"].get("state") != "next":
+        add_waits(cur, [current])
+        refuse_next(current)
+    completes = current["props"].get("state", "todo") != "done" and (repeated or props["state"] == "done")
+    held = [task["id"] for task in open_waiters(cur, nid) if task["may"] != "go"] if completes else []
     patch = {"props": props}
     for key in ("title", "body"):
         if key in incoming:
@@ -3361,6 +3472,10 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
     elif copy_steps and current["body"] != node["body"]:
         link_body(cur, caller, node, submitted=set(), previous=current["body"] or "")
     result = {**fetch_task(cur, nid), "clashes": clashes}
+    add_waits(cur, [result])
+    if held and (freed := [{key: task[key] for key in ("id", "number", "title")}
+                           for task in open_waiters(cur, nid) if task["id"] in held and task["may"] == "go"]):
+        result["freed"] = freed
     if unavailable:
         result["warning"] = SOURCE_UNAVAILABLE
     if transition == "ended":
@@ -3429,7 +3544,7 @@ def _batch_operation(cur, caller, operation, prefix, over_mcp):
     return {"status": status, "number": task["number"], "title": task["title"], "tags": task["tags"],
             "revision": task["revision"], "trust": task["trust"], "created_by_title": task["created_by_title"],
             "props": task_fields(task["props"]), "clashes": [c["field"] for c in task.get("clashes", ())],
-            **{key: task[key] for key in ("date_list_ended", "warning") if key in task}}
+            **{key: task[key] for key in ("date_list_ended", "warning", "freed", "waits_for") if key in task}}
 
 
 def task_batch(cur, caller, query, body, *, over_mcp=False):
@@ -3518,13 +3633,13 @@ def list_tasks(cur, caller, query, body, *, columns=NODE_COLUMNS):
                 " coalesce(least(n.props->>'due' COLLATE \"C\", n.props->>'scheduled' COLLATE \"C\"), '9999'),"
                 " coalesce(n.title, '') COLLATE \"C\", n.updated_at DESC, n.id LIMIT %s OFFSET %s",
                 (*params, list(brain_tasks.CLOSED), limit_param(query, 100), offset))
-    return {"tasks": cur.fetchall()}
+    return {"tasks": add_waits(cur, cur.fetchall())}
 
 
 def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
     """Open tasks by day: what is due or scheduled from `from` (default
-    today, in UTC) for `days` days, what is overdue before it, and the next
-    actions with no date."""
+    today, in UTC) for `days` days, what is overdue before it, and with no
+    date the next actions and what waits for another task."""
     try:
         start = date.fromisoformat(query.get("from", [brain_tasks.utcnow().date().isoformat()])[0])
         days = max(1, min(366, int(query.get("days", ["7"])[0])))
@@ -3538,8 +3653,8 @@ def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
     filters({k: v for k, v in query.items() if k not in ("kind", "session")}, clauses, params)
     order = " ORDER BY n.id" if columns == MCP_TASK_COLUMNS else ""
     cur.execute(f"SELECT {columns} {NODE_FROM} WHERE {' AND '.join(clauses)}{order}", params)
-    overdue, dated, undated = [], {}, []
-    for task in cur.fetchall():
+    overdue, dated, undated, waiting = [], {}, [], []
+    for task in add_waits(cur, cur.fetchall()):
         props = task["props"]
         occurrences = {} if project else None
         placed = False
@@ -3579,7 +3694,9 @@ def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
             for key, row in occurrences.items():
                 bucket = overdue if "day" in row else dated.setdefault(date.fromordinal(key[0]).isoformat(), [])
                 bucket.append(((key, props.get("priority") or "B", task["title"] or "", task["id"]), row))
-        if not placed and props.get("state") == "next":
+        if not placed and task["may"] == "wait":
+            waiting.append(task)
+        elif not placed and props.get("state") == "next":
             undated.append(task)
 
     def ordered(bucket):
@@ -3590,11 +3707,12 @@ def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
         "overdue": ordered(overdue),
         "dated": [{"date": d, "tasks": ordered(dated[d])} for d in sorted(dated)],
         "next": sorted(undated, key=lambda t: brain_tasks.sort_key(t["props"], t["title"])),
+        "waiting": sorted(waiting, key=lambda t: brain_tasks.sort_key(t["props"], t["title"])),
     }
 
 
 # What a task token is good for.
-TASK_ROUTES = (list_tasks, create_task, update_task, task_batch, agenda)
+TASK_ROUTES = (list_tasks, create_task, update_task, task_batch, agenda, waiting_tasks)
 
 
 # --- changes ----------------------------------------------------------------
@@ -3693,7 +3811,7 @@ MCP_TASK_COLUMNS = (NODE_METADATA + f", {MCP_TAGS}, jsonb_build_object("
                     " CASE WHEN length(n.props->>'waiting_on') > 1024 THEN '[use brain_read_field field=props]'"
                     " ELSE n.props->>'waiting_on' END) AS props")
 WRITABLE_KINDS = ["memory", "note", "task", "reference", "flashcard", "file"]
-LINK_TYPES = ["about", "cites", "links_to", "contains", "attached", "supersedes", "similar_to"]
+LINK_TYPES = ["about", "cites", "links_to", "contains", "attached", "supersedes", "similar_to", "waits_for"]
 # The tags that hide a record, each with who sees one (make_server sets it).
 HIDING = {}
 QUERY_HELP = ("Words to find; \"quoted phrases\" and -exclusions work. tag:x finds what carries the tag x and "
@@ -3900,7 +4018,8 @@ def mcp_tools(caller):
             "name": "brain_link",
             "description": "Connect two records: SRC TYPE DST. about: SRC is about DST. "
             "cites, links_to, contains (DST is part of SRC), supersedes (SRC replaces DST, which "
-            "stays for history), similar_to. For media: FILE attached PARENT (a note or reference).",
+            "stays for history), similar_to, waits_for (task SRC may not start before task DST is done; "
+            "only the owner can end that). For media: FILE attached PARENT (a note or reference).",
             "inputSchema": {"type": "object", "required": ["src", "type", "dst"], "properties": {
                 "src": ref, "type": {"type": "string", "enum": LINK_TYPES}, "dst": ref, "key": edge_key,
             }},
@@ -4418,6 +4537,7 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("GET", "/v1/tasks", list_tasks),
     ("POST", "/v1/tasks", create_task),
     ("POST", "/v1/tasks/batch", task_batch),
+    ("GET", "/v1/tasks/waits", waiting_tasks),
     ("PATCH", "/v1/tasks/{ref}", update_task),
     ("GET", "/v1/agenda", agenda),
     ("GET", "/v1/changes", changes),

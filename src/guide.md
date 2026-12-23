@@ -177,6 +177,18 @@ work is about. Deleting a task the owner made is the owner's.
 `brain task set task:20261201-151207 --delete` reports `deleted task:20261201-151207  <title>`;
 in `--json` the returned task includes `"deleted": true`.
 
+**A task can wait for another.** `brain task wait A --for B` says that A may
+not start before B is done. `--until "first page judged"` waits only for
+that part of B, which becomes a task of its own; `--may-prepare` lets A be
+researched and designed meanwhile, not built. A blocked task cannot become
+`next`, and the agenda lists it under what it waits for. Before you start
+on a task, ask `brain task ready A`: exit code 0 yes, 3 no. `brain task
+tree` shows what waits for what. A cancelled task frees nobody.
+Set a wait when the owner says so. Only the owner ends one (`unwait`) or lets
+the task start all the same (`go-ahead A --why ...`); what you set by mistake
+your session can take back for ten minutes. If your task is blocked, say
+so and stop: do not close the other task to get free.
+
 A task body links to other records just like a note: write
 `[label](task:20261201-151207)` or `[label](brain:<id>)`. When you change the body,
 brain updates the links within your clearance and trust. A task-only

@@ -37,6 +37,7 @@ in
         ./src/brain_login.py
         ./src/brain_signin.py
         ./src/brain_format.py
+        ./src/brain_gate.py
         ./src/brain_location.py
         ./src/brain_page.py
         ./src/brain_import.py
@@ -62,7 +63,7 @@ in
     installPhase = ''
       runHook preInstall
       mkdir -p $out/bin $out/lib/brain $out/share/brain
-      cp brain_cli.py brain_login.py brain_signin.py brain_server.py brain_format.py brain_import.py brain_nodes_import.py brain_bib.py brain_zotero.py brain_secrets.py brain_meaning.py brain_query.py brain_schedule.py \
+      cp brain_cli.py brain_login.py brain_signin.py brain_server.py brain_format.py brain_gate.py brain_import.py brain_nodes_import.py brain_bib.py brain_zotero.py brain_secrets.py brain_meaning.py brain_query.py brain_schedule.py \
         brain_location.py brain_page.py brain_tasks.py brain_ical.py brain_org.py brain_task_import.py brain_caldav.py $out/lib/brain/
       for module in brain_cli brain_server; do
         substituteInPlace "$out/lib/brain/$module.py" --replace-fail '"unpackaged"' "\"$version\""
