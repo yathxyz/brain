@@ -83,17 +83,6 @@ def test_client_id_makes_create_idempotent(api):
     assert again["id"] == first["id"] and again["existing"]
 
 
-def test_hidden_client_key_conflict_names_only_the_submitted_id(api):
-    key = "opaque:phone-retry"
-    private = add(api, "Private original task", tags=["own"], client_id=key)
-    fields = {"title": "Public task", "client_id": key}
-    assert api("GET", f"/v1/nodes/client:{key}", token="laptop").status == 404
-    refused = api("POST", "/v1/tasks", token="laptop", body=fields)
-    assert (refused.status, refused.json()) == (409, {"error": f"identifier already exists: client:{key}"})
-    retry = add(api, "Private original task", tags=["own"], client_id=key)
-    assert retry["existing"] and retry["id"] == private["id"]
-
-
 @pytest.mark.parametrize("title", ["", "  "])
 def test_single_create_accepts_blank_title(api, title):
     assert add(api, title)["title"] == title
@@ -331,19 +320,20 @@ def test_task_batch_preserves_refusals(api, tags, patch, status):
     assert api.ok("GET", "/v1/nodes/" + task["id"])["revision"] == task["revision"]
 
 
-def test_hidden_client_key_on_line_two_rolls_back_batch_and_allows_next_write(api):
-    key = "private-batch-key"
-    add(api, "Hidden task", client_id=key, tags=["own"])
+def test_hidden_identifier_on_line_two_rolls_back_batch_and_allows_next_write(api):
+    identifier = {"scheme": "external", "value": "private-batch-name"}
+    add(api, "Hidden task", identifiers=[identifier], tags=["own"])
     visible = add(api, "Original title")
     nid = visible["id"]
-    assert api("GET", f"/v1/nodes/client:{key}", token="laptop").status == 404
+    assert api("GET", "/v1/nodes/external:private-batch-name", token="laptop").status == 404
     ops = [{"op": "set", "ref": nid, "title": "Rolled back"},
-           {"op": "add", "client_id": key, "title": "Conflicting claim"}]
+           {"op": "add", "client_id": "claims-a-name", "identifiers": [identifier], "title": "Conflicting claim"}]
     headers = {"Authorization": f"Bearer {secret('laptop')}", "Content-Type": "application/json"}
     with closing(http.client.HTTPConnection(urlsplit(api.url).netloc, timeout=30)) as conn:
         conn.request("POST", TASK_BATCH, json.dumps({"operations": ops}), headers)
         refused = conn.getresponse()
-        assert (refused.status, json.load(refused)) == (409, {"error": f"line 2: identifier already exists: client:{key}"})
+        assert (refused.status, json.load(refused)) == (
+            409, {"error": "line 2: identifier already exists: external:private-batch-name"})
         assert not refused.will_close
 
         after = api.ok("GET", f"/v1/nodes/{nid}", token="laptop")

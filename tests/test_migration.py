@@ -299,7 +299,8 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
     with brain_server.connect(config) as conn, conn.cursor() as cur:
         cur.execute("SELECT name FROM schema_migrations ORDER BY name")
         assert [r["name"] for r in cur.fetchall()] == before + ["012-task-time-ids.sql", "013-memory-log.sql",
-                                                                  "014-card-reviews.sql", "015-memory-tree.sql"]
+                                                                  "014-card-reviews.sql", "015-memory-tree.sql",
+                                                                  "016-retry-keys.sql"]
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None
     listening = dict(brain_server.LISTEN_DATABASE)

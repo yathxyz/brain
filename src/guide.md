@@ -247,7 +247,8 @@ the owner pins the ones every session should see (`brain --owner edit <id>
 --trust owner --prop pinned=true`).
 
 Ids may be given whole or as their last 8 hex digits, as `brain wake`
-prints them. The suffix must be unique among the records you can see;
+prints them; a task also by its number, with or without `task:`. The
+suffix must be unique among the records you can see;
 with a task-only token only visible tasks count.
 
 ## Commands
