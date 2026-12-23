@@ -221,13 +221,15 @@ def test_offline_provider_returns_uncached_503(oidc, provider):
 
 def test_upstream_errors_are_not_negative_decisions(oidc, online):
     valid = online.reply
-    online.status = 503
-    assert whoami(oidc).status == 503
+    # Also a provider that refuses brain itself (401, 403): that says nothing of the caller's token.
+    for status in (401, 403, 500, 503):
+        online.status = status
+        assert whoami(oidc).status == 503
     online.status, online.reply = 200, b"not JSON"
     assert whoami(oidc).status == 503
     online.reply = valid
     assert whoami(oidc).status == 200
-    assert online.calls == [ACCESS] * 3
+    assert online.calls == [ACCESS] * 6
 
 
 def test_only_jwt_shaped_bearers_can_use_introspection(oidc, online):
