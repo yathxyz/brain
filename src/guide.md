@@ -76,6 +76,14 @@ A few notes are kept in files instead, in Edwin's notes folder on the server, an
 brain holds only their titles, tags and links: `brain cat` and `brain edit`
 name the file, which is where to change them.
 
+A note can also be a whole HTML page: `brain add note --html page.html`,
+with `--source URL` when it is kept elsewhere (a claude.ai artifact, say):
+adding the same URL again updates that note. brain keeps the exact page
+(`brain cat ID`), searches its text (`brain cat --text ID`), links its
+`<a href="task:…">`, warns of what works only where it was made, and shows it in a
+sandbox with `brain page ID`. Markdown is the normal form; use a page for
+what Markdown cannot show.
+
 ## Items and journal
 
 `brain item REF` reads a note or reference and the documents and files

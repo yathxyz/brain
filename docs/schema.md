@@ -309,6 +309,28 @@ Chatbots without a shell reach brain through the public gateway
   pinned and general memories unless they name a project; other projects'
   memories come up through search.
 
+## HTML pages as notes
+
+A note may be an HTML page (migration 018, `API.md` §11). It is a property
+of the note, not a kind: tags, links, history, trust and search are the same.
+
+The note's `body` holds the page's readable text and `props.page` its hash,
+size and source; the page itself is in `page(node_id, sha256, html)`.
+Everything that reads a body (the `search` column, snippets, embeddings,
+MCP) works on text and needed no change, and what a record says to search stays
+title and body. A page is seen by whoever sees a version of
+its note that names its hash.
+
+Why a table beside the row: `node_write` copies the whole row into
+`revision` at every change, a new tag included, and the hourly dumps keep
+about 78 copies of the database on each of two hosts. In the row, a page of
+10 MB would be stored again for each tag. Here each distinct page is stored
+once, and a version of the note costs its text.
+
+Files outside the database, or pictures taken out of the page, would make
+the dumps smaller; neither is worth a second store and a second backup
+until pages of that size are many.
+
 ## Not designed yet
 
 - Per-session tokens from Workbench (ACP `session/new` can pass an MCP server

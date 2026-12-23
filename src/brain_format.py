@@ -34,7 +34,8 @@ def mark(node):
 
 
 def warning(record):
-    return f"\n  warning: {record['warning']}" if record.get("warning") else ""
+    warnings = [record["warning"]] if record.get("warning") else record.get("warnings", ())
+    return "".join(f"\n  warning: {text}" for text in warnings)
 
 
 def inherited_tags(record):
@@ -121,6 +122,11 @@ def node(record, history=(), body_limit=None):
             lines.append("  content   text in this record")
         else:
             lines.append("  content   metadata only; no known location for the original")
+    page = record["props"].get("page") if record["kind"] == "note" and record["props"] else None
+    if isinstance(page, dict) and page.get("format") == "html":
+        source = page.get("source")
+        lines.append(f"  page      HTML, {page['size']} bytes" + (f", from {source['provider']}" if source else "")
+                     + "; the text here is what brain reads of it")
     if record.get("props"):
         lines.append("  props     " + json.dumps(record["props"], ensure_ascii=False))
     elif record.get("props") is None:
