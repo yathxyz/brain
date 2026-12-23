@@ -256,12 +256,18 @@ Identifier schemes in use:
 | `client` | a client's id for a create, so a retry is not a second create | any client (`client_id`) |
 | `claude-session`, `codex-session`, `omp-session`, `…-message` | coding sessions | `brain import` |
 
-Every identifier, including `client:KEY`, is unique across the whole
-store. Reading a hidden identifier gives 404, as for a free one. A task
-create with a `client_id` held by a visible task returns that task; if
-the holder is hidden, the create gives 409 instead. This tells a caller
-who guesses a key that it is in use. Use unguessable client keys (or batch
-prefixes) where that matters.
+Every identifier but `client:KEY` is unique across the whole store, so a
+write that gives one a hidden record holds answers 409, which tells the
+caller that it is in use. Reading a hidden identifier gives 404, as for a
+free one.
+
+A `client:KEY` is unique among the records its writer sees. A task create
+with a `client_id` held by a visible task returns that task, and any other
+use of a visible record's key gives 409. A key that only hidden records
+hold is taken as a free one, on every route and in a batch: the write is
+stored, and nothing in the answer tells of the hidden record. Whoever sees
+several records under one key gets, by `client:KEY` and on a retry, the one
+whose key they wrote themselves, or else the oldest.
 
 An identifier uniqueness conflict reports `identifier already exists: scheme:value`,
 using only the identifier being claimed. This applies to `identifiers` on node
@@ -1434,8 +1440,9 @@ and another writer's use of one neither refuses nor answers a review. A
 review whose `id` the same writer stored already, sent again with the same
 fields (a resend after a lost answer), is answered as stored with
 `"existing": true` and stores nothing; the writer's use of it for another
-review answers 409. The reviews read below can therefore share an `id`
-between writers.
+review answers 409. A review of a card hidden from the caller does not
+count: its `id` is taken as a free one. The reviews read below can
+therefore share an `id`, between writers and between cards.
 
 `GET /v1/reviews?after=CURSOR` answers `{"reviews": […], "cursor"}`: the
 reviews of the cards the caller sees, in the order brain received them

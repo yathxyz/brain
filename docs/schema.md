@@ -90,8 +90,9 @@ Decisions taken:
    client writes many, and none changes, so none needs a revision, tags or
    links. It names its card (`card_id`, deleted with it by a purge), the
    grade as sent (−2 to 4), the client's time and its own UUID, unique
-   per writer (`created_by`, `id`): the key that makes a resend store
-   nothing, which tells no writer of another's ids. `seq` is the primary
+   per writer among the cards the writer sees (`created_by`, `id`,
+   `card_id`; migration 016): the key that makes a resend store nothing,
+   which tells no writer of another's ids. `seq` is the primary
    key. Its writer and arrival time are the database's, as for every
    write. Row-level security shows a review to whoever sees its card,
    writes one only for a live flashcard the writer sees, and has no policy
@@ -161,9 +162,11 @@ These were each tested.
 - **No duplicate edges by accident.** At most one live edge per
   `(src, dst, type, key)`, so re-running an importer is safe.
 - **No duplicate nodes by accident.** `identifier(scheme, value)` is unique
-  across all nodes, including `client` retry keys, org-roam ids, DOIs, URLs,
-  session ids and commit SHAs. `content_hash` tells an importer whether the
-  source changed since it last ran.
+  across all nodes for org-roam ids, DOIs, URLs, session ids and commit
+  SHAs. `client` retry keys are unique among the nodes their writer sees
+  (migration 016), which the service checks under the writers' lock.
+  `content_hash` tells an importer whether the source changed since it last
+  ran.
 
 Deletion is not blocked by the schema but by grants: the writing service's
 role gets INSERT and UPDATE, never DELETE. Only the owner role deletes, for
@@ -273,10 +276,10 @@ cluster-wide, and each item below needs handling.
   removed, and a trigger refuses that without owner trust. Both guard
   against a slip, not against a hostile agent that is cleared for the tag
   and can copy what it reads.
-- **Known leak, kept:** `identifier(scheme, value)` is unique across every
-  node, so a write naming an identifier that a node hidden from the caller
-  holds fails with a conflict, which tells the caller a hidden node holds
-  it (`API.md` §3). Tasks also skip time IDs held by hidden records.
+- **Known leak, kept:** an identifier other than a `client` key is unique
+  across every node, so a write naming one that a node hidden from the
+  caller holds fails with a conflict, which tells the caller a hidden node
+  holds it (`API.md` §3). Tasks also skip time IDs held by hidden records.
 
 ## MCP for chatbots
 

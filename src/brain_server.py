@@ -458,6 +458,22 @@ def parse_node_ref(value, name, *, batch=False):
     return node_id(text, name)
 
 
+# Which of the records an identifier names comes first. Only a client: key may
+# name several, each stored by a writer who did not see the others
+# (migrations/016-retry-keys.sql): the caller's own record, then the oldest.
+HOLDER_ORDER = "i.created_by = brain_actor() DESC, i.created_at, i.node_id"
+
+
+def identified(cur, scheme, value, condition="true"):
+    """The id of the record an identifier names among those the caller sees
+    that meet CONDITION (on n), or None."""
+    cur.execute("SELECT n.id FROM identifier i JOIN node n ON n.id = i.node_id"
+                f" WHERE i.scheme = %s AND i.value = %s AND {condition} ORDER BY {HOLDER_ORDER} LIMIT 1",
+                (scheme, value))
+    row = cur.fetchone()
+    return row and str(row["id"])
+
+
 def find_node(cur, value, name="id"):
     return resolve_node_ref(cur, parse_node_ref(value, name), name)
 
@@ -467,11 +483,10 @@ def resolve_node_ref(cur, ref, name):
     they are unique among visible nodes; or an identifier, scheme:value."""
     if ":" in ref:
         scheme, _, rest = ref.partition(":")
-        cur.execute("SELECT node_id FROM identifier WHERE scheme = %s AND value = %s", (scheme, rest))
-        row = cur.fetchone()
-        if row is None:
+        nid = identified(cur, scheme, rest)
+        if nid is None:
             raise Fail(404, f"no node with identifier {ref} within your clearance")
-        return str(row["node_id"])
+        return nid
     if len(ref) != 8:
         return ref  # parse_node_ref already canonicalized the UUID
     cur.execute("SELECT id FROM node WHERE right(id::text, 8) = %s LIMIT 2", (ref,))
@@ -785,11 +800,10 @@ def resolve(cur, caller, query, body):
     value = query.get("value", [None])[0]
     if not scheme or not value:
         raise Fail(400, "scheme and value are required")
-    cur.execute("SELECT node_id FROM identifier WHERE scheme = %s AND value = %s", (scheme, value))
-    row = cur.fetchone()
-    if row is None:
+    nid = identified(cur, scheme, value)
+    if nid is None:
         raise Fail(404, f"no node with identifier {scheme}:{value} within your clearance")
-    return {"id": str(row["node_id"])}
+    return {"id": nid}
 
 
 def check_explicit_client_id(value, field):
@@ -818,14 +832,20 @@ def identifier_fields(identifiers):
 
 
 def insert_identifiers(cur, nid, rows):
+    """Give a record its identifiers. One that is taken is refused; a client:
+    key held only by records hidden from the caller is not taken (the request
+    holds the brain-change lock, so no other write comes between)."""
     for scheme, value, content_hash in rows:
+        taken = Fail(409, f"identifier already exists: {scheme}:{value}")
+        if scheme == "client" and identified(cur, scheme, value):
+            raise taken
         try:
             cur.execute(
                 "INSERT INTO identifier (scheme, value, node_id, content_hash) VALUES (%s, %s, %s, %s)",
                 (scheme, value, nid, content_hash),
             )
         except errors.UniqueViolation:
-            raise Fail(409, f"identifier already exists: {scheme}:{value}") from None
+            raise taken from None
 
 
 def add_identifiers(cur, nid, identifiers):
@@ -969,10 +989,9 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
 
     # A retry may skip the write, never the checks on the submitted create.
     if task_client_id:
-        cur.execute("SELECT node_id FROM identifier WHERE scheme = 'client' AND value = %s", (task_client_id,))
-        row = cur.fetchone()
-        if row:
-            return {**fetch_task(cur, row["node_id"]), "existing": True}
+        existing = identified(cur, "client", task_client_id)
+        if existing:
+            return {**fetch_task(cur, existing), "existing": True}
         identifiers.append(("client", task_client_id, None))
     inherited = None
     if links:
@@ -1704,9 +1723,11 @@ def find_among(cur, ref, what, condition):
     no more of the records the caller sees than a listing would."""
     if ":" in ref:
         scheme, _, rest = ref.partition(":")
-        sql, params = "FROM identifier i JOIN node n ON n.id = i.node_id WHERE i.scheme = %s AND i.value = %s", \
-            (scheme, rest)
-    elif len(ref) == 8:
+        nid = identified(cur, scheme, rest, condition)
+        if nid is None:
+            raise Fail(404, f"no {what} {ref} within your clearance")
+        return nid
+    if len(ref) == 8:
         sql, params = "FROM node n WHERE right(n.id::text, 8) = %s", (ref,)
     else:
         sql, params = "FROM node n WHERE n.id = %s", (ref,)
@@ -1817,23 +1838,21 @@ def add_review(cur, caller, review):
         raise Fail(400, "mode is a short name on one line")
     card_ref = parse_node_ref(review.get("card"), "card", batch=True)
     card = find_among(cur, card_ref, "card", LIVE_CARD)
-    # The id is the writer's own (unique on created_by, id): another writer's
-    # use of it neither conflicts nor shows.
-    cur.execute("INSERT INTO review (id, card_id, grade, reviewed_at, duration_ms, mode)"
-                " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (created_by, id) DO NOTHING RETURNING seq",
-                (rid, card, grade, reviewed_at, duration, mode))
-    stored = cur.fetchone() is not None
-    cur.execute(REVIEW_SELECT + " WHERE r.created_by = %s AND r.id = %s", (caller.actor, rid))
-    row = cur.fetchone()
-    if stored:
-        return review_row(row)
-    # A resend: the same review is the one this writer stored.
-    cur.execute("SELECT FROM review WHERE created_by = %s AND id = %s AND card_id = %s AND grade = %s"
-                " AND reviewed_at = %s AND duration_ms IS NOT DISTINCT FROM %s AND mode IS NOT DISTINCT FROM %s",
-                (caller.actor, rid, card, grade, reviewed_at, duration, mode))
-    if row is None or cur.fetchone() is None:
+    # The id is the writer's own: another writer's use of it does not count,
+    # nor does the writer's for a card this caller does not see. A resend is
+    # the same review as one this writer stored.
+    cur.execute("SELECT seq, card_id = %s AND grade = %s AND reviewed_at = %s AND duration_ms IS NOT DISTINCT FROM %s"
+                " AND mode IS NOT DISTINCT FROM %s AS same FROM review WHERE created_by = %s AND id = %s"
+                " ORDER BY same DESC LIMIT 1", (card, grade, reviewed_at, duration, mode, caller.actor, rid))
+    existing = cur.fetchone()
+    if existing and not existing["same"]:
         raise Fail(409, f"id {rid} is another of your reviews")
-    return {**review_row(row), "existing": True}
+    if not existing:
+        cur.execute("INSERT INTO review (id, card_id, grade, reviewed_at, duration_ms, mode)"
+                    " VALUES (%s, %s, %s, %s, %s, %s) RETURNING seq", (rid, card, grade, reviewed_at, duration, mode))
+    cur.execute(REVIEW_SELECT + " WHERE r.seq = %s", ((existing or cur.fetchone())["seq"],))
+    row = review_row(cur.fetchone())
+    return {**row, "existing": True} if existing else row
 
 
 def add_reviews(cur, caller, query, body):
@@ -1970,9 +1989,11 @@ def review_card(cur, caller, args):
     zone = journal_zone("UTC" if args.get("tz") is None else args["tz"])
     review = {key: args[key] for key in REVIEW_FIELDS if args.get(key) is not None}
     review["id"] = node_id(review.get("id", uuid.uuid4()))
+    review["card"] = find_among(cur, parse_node_ref(review.get("card"), "card", batch=True), "card", LIVE_CARD)
     now = utc_now(cur)
     if "reviewed_at" not in review:
-        cur.execute("SELECT reviewed_at FROM review WHERE created_by = %s AND id = %s", (caller.actor, review["id"]))
+        cur.execute("SELECT reviewed_at FROM review WHERE created_by = %s AND id = %s AND card_id = %s",
+                    (caller.actor, review["id"], review["card"]))
         review["reviewed_at"] = (cur.fetchone() or {"reviewed_at": now})["reviewed_at"].astimezone(
             timezone.utc).isoformat()
     stored = add_review(cur, caller, review)
@@ -2143,8 +2164,9 @@ def resolve_links(cur, names):
     resolves no more than one of a missing record does."""
     names = sorted(names)
     cur.execute(
-        "SELECT i.scheme || ':' || i.value AS name, i.node_id FROM identifier i"
-        " JOIN unnest(%s::text[], %s::text[]) AS w(scheme, value) ON (i.scheme, i.value) = (w.scheme, w.value)",
+        "SELECT DISTINCT ON (i.scheme, i.value) i.scheme || ':' || i.value AS name, i.node_id FROM identifier i"
+        " JOIN unnest(%s::text[], %s::text[]) AS w(scheme, value) ON (i.scheme, i.value) = (w.scheme, w.value)"
+        f" ORDER BY i.scheme, i.value, {HOLDER_ORDER}",
         ([t.partition(":")[0] for t in names], [t.partition(":")[2] for t in names]),
     )
     resolved = {row["name"]: row["node_id"] for row in cur.fetchall()}
@@ -2797,15 +2819,13 @@ def find_task_token_ref(cur, value):
     ref = parse_node_ref(value, "id")
     if ":" in ref:
         scheme, _, rest = ref.partition(":")
-        cur.execute(
-            "SELECT n.id FROM identifier i JOIN node n ON n.id = i.node_id"
-            " WHERE i.scheme = %s AND i.value = %s AND n.kind = 'task' LIMIT 2",
-            (scheme, rest),
-        )
-    elif len(ref) == 8:
-        cur.execute("SELECT id FROM node WHERE right(id::text, 8) = %s AND kind = 'task' LIMIT 2", (ref,))
-    else:
+        nid = identified(cur, scheme, rest, "n.kind = 'task'")
+        if nid is None:
+            raise Fail(404, f"no task {value} within your clearance")
+        return nid
+    if len(ref) != 8:
         return ref  # fetch_task checks the full UUID and kind together
+    cur.execute("SELECT id FROM node WHERE right(id::text, 8) = %s AND kind = 'task' LIMIT 2", (ref,))
     rows = cur.fetchall()
     if not rows:
         raise Fail(404, f"no task {value} within your clearance")
