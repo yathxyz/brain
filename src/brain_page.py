@@ -58,13 +58,23 @@ NEEDS = (
 
 # What a page may do where brain opens it: run its own scripts and styles and
 # show pictures it carries. Its origin is opaque (no allow-same-origin), so it
-# reaches no cookie, storage or file; it has no network; it cannot leave its
+# reaches no cookie, storage or file; every request is refused; it cannot leave its
 # frame, open a window or move the page around it. The frame takes the policy
 # of the document that holds it, before anything in the page is read.
 SANDBOX = "allow-scripts allow-forms allow-modals allow-pointer-lock"
 POLICY = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:;"
           " media-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none';"
-          " base-uri 'none'; webrtc 'block'")
+          " base-uri 'none'")
+# A link to a place in the page itself. In a srcdoc frame the browser takes it
+# for a link to another document: it does nothing, or breaks the page.
+PLACES = """<script>addEventListener("click", event => {
+  const link = !event.defaultPrevented && event.target.closest?.('a[href^="#"]');
+  if (!link) return;
+  event.preventDefault();
+  const name = decodeURIComponent(link.getAttribute("href").slice(1));
+  const place = document.getElementById(name) ?? document.getElementsByName(name)[0];
+  if (place) place.scrollIntoView(); else if (!name || name === "top") scrollTo(0, 0);
+})</script>"""
 
 
 def sandboxed(html, title):
@@ -73,7 +83,7 @@ def sandboxed(html, title):
             f'<meta http-equiv="Content-Security-Policy" content="{markup.escape(POLICY)}">'
             f'<meta name="referrer" content="no-referrer"><title>{markup.escape(title)}</title>'
             "<style>html, body, iframe { margin: 0; border: 0; width: 100%; height: 100%; display: block }</style></head>"
-            f'<body><iframe sandbox="{SANDBOX}" srcdoc="{markup.escape(html)}"></iframe></body></html>\n')
+            f'<body><iframe sandbox="{SANDBOX}" srcdoc="{markup.escape(PLACES + html)}"></iframe></body></html>\n')
 
 
 class NotAPage(ValueError):

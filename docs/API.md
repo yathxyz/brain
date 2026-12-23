@@ -1055,9 +1055,12 @@ in a form a browser would run: the answer above is `text/plain`, an attachment,
 with `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`,
 and brain sets no cookie. `brain page ID` writes a document that holds the page in an
 `<iframe sandbox="allow-scripts allow-forms allow-modals allow-pointer-lock"
-srcdoc="…">` under a policy with no network at all: the page has an opaque
+srcdoc="…">` under a policy that refuses it every request: the page has an opaque
 origin, no storage, no access to files but those the reader picks for it, and cannot leave its frame or
-open a window. Its web links therefore do nothing there. A page saved with `-o` and opened by
+open a window. Its web links therefore do nothing there. No policy stops
+two ways out in every browser, WebRTC and looking up a name: by them a page can
+still tell a stranger what it holds or what is typed into it, but it has nothing else of
+brain's. So never type a password into one. A page saved with `-o` and opened by
 hand has none of this protection. Another client that shows pages must:
 
 1. fetch the source with its own token, on its server or in code the page
