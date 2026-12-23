@@ -322,10 +322,18 @@ title and body. A page is seen by whoever sees a version of
 its note that names its hash.
 
 Why a table beside the row: `node_write` copies the whole row into
-`revision` at every change, a new tag included, and the hourly dumps keep
-about 78 copies of the database on each of two hosts. In the row, a page of
-10 MB would be stored again for each tag. Here each distinct page is stored
-once, and a version of the note costs its text.
+`revision` at every change, a new tag included, and a deployment keeps many
+dumps of the database. In the row, a page of 10 MB would be stored again for
+each tag. Here each distinct page is stored once, and a version of the note
+costs its text. Measured, in bytes added to a compressed dump:
+
+| page | new | five tag changes | each new version |
+| --- | --- | --- | --- |
+| 216 KB, 44 KB of it text | 75 KB | 87 KB | 75 KB |
+| 2 MB, mostly pictures | 1.5 MB | 0.3 KB | 1.5 MB |
+| 9.6 MB, mostly pictures | 7.3 MB | 0.2 KB | 7.3 MB |
+
+A Markdown note of 2.5 KB adds 1.2 KB.
 
 Files outside the database, or pictures taken out of the page, would make
 the dumps smaller; neither is worth a second store and a second backup
