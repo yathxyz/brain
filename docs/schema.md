@@ -6,7 +6,7 @@ task tokens in 0.6, alarms on CalDAV tasks in 0.7, tasks anyone cleared works
 on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
 in 0.11, note tokens in 0.14, UTC creation-time task IDs (with numeric
 aliases) in 0.15, the memory log in 0.18, decks and card reviews in 0.19,
-the memory log's tree in 0.20, and the flashcards' schedule in 0.22 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
+the memory log's tree in 0.20, the flashcards' schedule in 0.22, and search by meaning in 0.23 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
 which the service (`../nix/server.nix`, deployed by computer's
 `modules/brain.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
@@ -102,6 +102,24 @@ Decisions taken:
    writers' lock (`docs/API.md` §14). When a card is due is in no column:
    the service works it out from the card's reviews when asked
    (`src/brain_schedule.py`).
+7. **A vector lives as long as the text it was made from** (migration 017).
+   `embedding` holds a record's vectors for the search by meaning, one for
+   each part of a long text, under the name of the model that made them. A
+   trigger drops them in the transaction that changes what the record says,
+   or deletes it, and the service's worker (`src/brain_meaning.py`) makes
+   new ones for every record that has none, the last written first. So no
+   vector is ever stale, there is no queue to keep, and a new model or a new
+   way to read a record (`MODEL` there) fills the table again by itself.
+   Row-level security shows a vector to whoever sees its record. There is no
+   vector index: one picks its candidates before the policies are asked, so
+   a hidden record would take a visible one's place. Every search measures
+   all that the caller sees: 0.2 s for 10,000 records in 20,000 parts, beside
+   50,000 logged messages, on a busy host. How long that takes grows with the number of
+   all records, as it does for the search by words, and how soon a record is
+   read for its meaning, or whether the model answers a search in time, on how
+   much there is to read, hidden records too. Nothing else about a hidden
+   record shows. `searchable_text` is the one place that says what
+   text a record has. Messages and the memory log are not embedded.
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,
@@ -270,6 +288,40 @@ cluster-wide, and each item below needs handling.
   and only deleting it, restoring it and changing its trust need the
   task's trust. An agent that is misled can so rewrite or close the owner's
   tasks that it sees; every version is kept in `revision`.
+- **The model is a unit of its own** (`services.brain.meaning.enable`,
+  `brain-embed.service`): llama.cpp's server with a small multilingual model,
+  fetched by Nix under a fixed hash. It has a user of its own, no network, no
+  way to PostgreSQL, at most 1.5 GB of memory and a low processor weight. brain
+  reaches it over a Unix socket and does not need it: without it, writes are
+  as ever and searches go by words. After each request the worker rests as
+  long as the request took, so filling the table uses half of the model's
+  threads' time at most.
+- **The model was chosen by measuring** (2026-12-23, `tests/meaning/set.json`:
+  71 invented records in English, German and Greek, and 62 queries that share
+  no word with the record they are after). All at 8 bits, two threads, on a
+  busy 20-core host:
+
+  | model | numbers | first | in the first 10 | a query | memory |
+  | --- | --- | --- | --- | --- | --- |
+  | EmbeddingGemma 2 | 768 | 84 % | 95 % | 0.3 s | 495 MB |
+  | the same, cut | **256** | 82 % | 95 % | | |
+  | the same, cut | 128 | 63 % | 95 % | | |
+  | Qwen3 Embedding 0.6B | 1024 | 84 % | 97 % | 1.7 s | 1140 MB |
+  | Granite Embedding 97M | 384 | 74 % | 100 % | 0.1 s | 241 MB |
+  | Harrier 270M | 640 | 74 % | 94 % | 0.4 s | 425 MB |
+
+  E5 small found next to nothing as it was run here. One query is 1.6 %, so
+  the first two rows and Qwen3 are equal. How long a part of a text is, from
+  400 to 1600 characters, made no difference; at 3000 it was slightly worse.
+- **Unrelated has to be cut off.** To this model any two texts are somewhat
+  alike: half of all records are above 0.59 to any query. Without a limit
+  every search would fill up with them. At 0.62 (`FLOOR`) the same queries
+  find what they found, and 14 queries that nothing answers get 2.4 records
+  in place of 20. At 0.64 the first right record is lost.
+- **Through brain itself** (`nix build .#meaning-check`) the same queries find
+  their record first in 79 % and among ten in 94 %; by words alone, in none.
+  Queries by the record's own words keep it first in all. Of 15 pairs of
+  records judged related, `like` lists 12 among its ten.
 - **A record is opened on purpose.** The service keeps a hiding tag that a
   whole list of tags leaves out, so a client that sends a record back
   without its tags opens nothing; the tag goes when a write names it to be
@@ -309,6 +361,36 @@ Chatbots without a shell reach brain through the public gateway
   pinned and general memories unless they name a project; other projects'
   memories come up through search.
 
+## HTML pages as notes
+
+A note may be an HTML page (migration 018, `API.md` §11). It is a property
+of the note, not a kind: tags, links, history, trust and search are the same.
+
+The note's `body` holds the page's readable text and `props.page` its hash,
+size and source; the page itself is in `page(node_id, sha256, html)`.
+Everything that reads a body (the `search` column, snippets, embeddings,
+MCP) works on text and needed no change, and what a record says to search stays
+title and body. A page is seen by whoever sees a version of
+its note that names its hash.
+
+Why a table beside the row: `node_write` copies the whole row into
+`revision` at every change, a new tag included, and a deployment keeps many
+dumps of the database. In the row, a page of 10 MB would be stored again for
+each tag. Here each distinct page is stored once, and a version of the note
+costs its text. Measured, in bytes added to a compressed dump:
+
+| page | new | five tag changes | each new version |
+| --- | --- | --- | --- |
+| 216 KB, 44 KB of it text | 75 KB | 87 KB | 75 KB |
+| 2 MB, mostly pictures | 1.5 MB | 0.3 KB | 1.5 MB |
+| 9.6 MB, mostly pictures | 7.3 MB | 0.2 KB | 7.3 MB |
+
+A Markdown note of 2.5 KB adds 1.2 KB.
+
+Files outside the database, or pictures taken out of the page, would make
+the dumps smaller; neither is worth a second store and a second backup
+until pages of that size are many.
+
 ## Not designed yet
 
 - Per-session tokens from Workbench (ACP `session/new` can pass an MCP server
@@ -335,6 +417,6 @@ Chatbots without a shell reach brain through the public gateway
   deleting `embedding`, `revision`, `identifier`, `edge`, then `node` rows,
   after checking every match was a message with no outgoing edges; then the
   sessions were re-imported with broader redaction. Not yet a command.
-- Summaries of other records than the memory log's (OptChat-style) and
-  embeddings, which are `summary` nodes, `summarizes` edges and `embedding`
-  rows: data, not schema. The memory log's tree is built (5).
+- Summaries of other records than the memory log's (OptChat-style), which
+  are `summary` nodes and `summarizes` edges: data, not schema. The memory
+  log's tree is built (5).

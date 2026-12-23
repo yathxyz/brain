@@ -1,4 +1,4 @@
-# brain API (0.22)
+# brain API (0.23)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -298,7 +298,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/whoami` | the token's actor, clearance, trust and hiding tags |
 | `GET /v1/kinds` | node kinds, edge types, hiding tags |
 | `GET /v1/resolve?scheme=&value=` | the node an identifier names |
-| `GET /v1/search?q=&kind=&tag=` | search by words, tags and kinds (below) |
+| `GET /v1/search?q=&kind=&tag=&by=&limit=` | search by words, meaning, tags and kinds (below) |
 | `GET /v1/items/{ref}?limit=&after=` | a live note or reference with its visible document and file nodes (§12) |
 | `POST /v1/journal`, `GET /v1/journal?date=&to=&tz=&limit=&after=` | create a held entry or list entries by authored dates (§12) |
 | `POST /v1/zotero/items` | save a connector reference and its notes and file metadata atomically (§12) |
@@ -308,6 +308,8 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/wake?project=&lines=&max_bytes=` | the memories a session starts with; with the memory log for a token cleared for it (§13) |
 | `POST /v1/nodes` | add a node, with identifiers and links; answered as `GET` shows it (a task as `POST /v1/tasks` answers) |
 | `GET /v1/nodes/{ref}`, `…/history` | a node, its links; its earlier versions |
+| `GET /v1/nodes/{ref}/like?limit=&kind=&tag=` | the nodes nearest to one in meaning, those already linked to it marked (below) |
+| `GET /v1/nodes/{ref}/html?revision=` | the source of a note that is an HTML page, as plain text (§11) |
 | `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition |
 | `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
 | `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has |
@@ -361,6 +363,41 @@ not fall back to creation, update, task due or scheduled time.
 `not date:…` includes undated nodes. CLI `brain search` and MCP
 `brain_search.query` take the same terms.
 
+**Search by meaning** (0.23). `/v1/search` finds a record in two ways: by
+the words, as above, and by what they mean, so that `power cut` finds a
+record on an outage, in English or another language. A model on brain's own
+host does this, and no text leaves it (`schema.md`). `by=words` or
+`by=meaning` asks for one way alone; the default is both, in one list:
+
+- Only loose words are looked for by meaning. Tags, kinds, tasks, dates,
+  `"phrases"` and everything under a `not` or `-` hold exactly in both ways.
+  A query of nothing else is not looked for by meaning (400 with
+  `by=meaning`), nor are messages and the memory log. Phrases and
+  exclusions read the title and body, as the search by words does, and not
+  the props that are also read for meaning (a card's `front` and `back`, a
+  reference's `abstract`). The loose words of all branches of an `or` are
+  looked for together, among the records that any branch admits.
+- Every hit by words that `by=words` would give is there. Hits by meaning
+  alone take the room that `limit` leaves. The order is by both rankings
+  together (reciprocal rank fusion).
+- Each result has `by`: `words` if it holds them, else `meaning`; and
+  `similarity`, 0 to 1, or `null` if it is not among the nearest. A hit by
+  meaning has `rank` `null`, and as `snippet` the passage it was found by.
+  Records too far from the query are left out, but a hit by meaning is a
+  guess: something is near to almost any query.
+- The answer's `meaning` is `used`, `none` (nothing to look for by meaning),
+  `unavailable` (the model did not answer, and these are the hits by words)
+  or `off` (the service has no model). `by=meaning` then answers 503.
+
+A new or changed record is found by meaning within about a minute, and
+by words at once. Task lists and `POST /v1/tag` go by words alone.
+
+`/v1/nodes/{ref}/like` lists the nodes nearest to one, to find missing links
+and duplicates: `{id, embedded, results}`, where each result has
+`similarity`, the `snippet` nearest to it, and `linked`, the types of the
+links between the two, `[]` for none. With `embedded` `false` the node has
+not been read for its meaning yet, or says nothing.
+
 `POST /v1/tag` takes `{"query": "…", "add": ["a"], "remove": ["b"],
 "dry_run": false}` and changes every record the query finds, with no
 limit, in one transaction. It answers `{matched, changed, unchanged,
@@ -387,7 +424,8 @@ Errors are JSON `{"error": "…"}` with the status that fits: 400 a bad
 request, 401 no or unknown token, 403 trust, or a route the token is not
 for, 404 not found or hidden from the token, 409 a conflict (stale revision, duplicate), 411 a
 body without a `Content-Length`, 413 one over 2 MiB (these two close the
-connection).
+connection). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
+HTML page (§11), once the token is known to be good for them.
 A duplicate live edge returns 409 naming the submitted endpoints, type and
 key (empty if omitted). Retracting the edge frees that combination.
 A request returns 400 if the agenda window's exclusive end or a repeating
@@ -724,7 +762,7 @@ first, each node once with its state now, and the cursor to ask from next:
 ## 7. MCP
 
 `POST /mcp`, JSON-RPC over Streamable HTTP, JSON answers only. Tools:
-`brain_wake`, `brain_search`, `brain_show`, `brain_add`, `brain_edit`,
+`brain_wake`, `brain_search`, `brain_like`, `brain_show`, `brain_add`, `brain_edit`,
 `brain_link`, `brain_tasks` (agenda or list), `brain_task` (add or change
 one), `brain_task_batch` (the structured list of §5, not command lines),
 `brain_item`, `brain_journal_add`, `brain_journal_list` (§12), `brain_read_field`,
@@ -745,7 +783,8 @@ Read tools do not take the writer lock. Read replies have a 64 KiB budget
 for their JSON-escaped text. When the display ends with `Next page: TOKEN`,
 repeat the same tool and arguments with `page: TOKEN`. For item/journal row
 limits use the separate `after` cursor. Page tokens expire on service restart.
-To read a long `body`, `props` or `tags` field, call `brain_read_field` with
+To read a long `body`, `props` or `tags` field, or the source of an HTML
+page (`html`, §11), call `brain_read_field` with
 `id`, `field` and optionally `revision`. Its JSON text gives `revision`,
 `text`, and `next_offset` (characters, null at end). On each call pass
 that revision and the next offset; concatenate text and JSON-decode it for
@@ -901,7 +940,7 @@ A `note` is one of two sorts:
   projection below writes it. `brain cat` and `brain edit` name its
   file instead.
 - **Held in brain**: a note with no `sources`, whose `body` is its text in
-  Markdown. Any writer cleared for it writes it, as any record, through
+  Markdown, or which is an HTML page (below). Any writer cleared for it writes it, as any record, through
   `POST`/`PATCH /v1/nodes` and MCP. The command line reads it with
   `brain cat <id>` (the body, byte for byte), makes one with
   `brain new <title>` and changes it with `brain edit <id>`, both in
@@ -947,6 +986,94 @@ be picked up on a later body edit, not by resending the same body or kind.
 
 Over MCP, `brain_edit` refuses a new body for a note (or any record)
 whose body is longer than `brain_show` shows (§7); `brain edit` changes it.
+
+### HTML pages
+
+A held note may be a whole HTML page with its scripts, as assistants make
+them, instead of Markdown. A write gives `html` in place of `body`:
+
+```json
+{"kind": "note", "html": "<!doctype html>…",
+ "source": {"url": "https://claude.ai/code/artifact/…", "provider": "claude.ai", "version": "3"}}
+```
+
+- The page is kept byte for byte, up to 10 MiB of UTF-8, and
+  `GET /v1/nodes/{ref}/html` gives it back; with `revision=N`, as it was
+  then. Read the note first and pass its `revision`, so that the page and
+  what you know of it belong together.
+- `body` is what brain reads of the page: its `<title>`, meta description
+  (and claude.ai's own, `claude:search`) and text, with headings, lists, links and table cells as Markdown writes
+  them, at most 500,000 characters. Scripts, styles, comments, `<template>` and
+  `<noscript>` are left out; text that a style hides is in. Everything that
+  reads a body (search, snippets, history, MCP, Edwin) so reads this text
+  and needs to know nothing of HTML. Text that only the page's scripts write is
+  not in it.
+- `props.page` says that the note is a page and which: `{"format": "html",
+  "sha256", "size", "source"}`, with `edited: true` in `source` once the
+  page was changed in brain after its import. It is brain's: a write that changes it answers 400, one
+  that replaces the other props leaves it. The change feed carries it, so a
+  client sees from `sha256` that the page changed. A page stays a page: `body` cannot be
+  written on it (400), and it cannot become another kind.
+- Without a `title`, a new note takes the page's own (400 when it has
+  none), and later pages rename it, until someone gives the note another title.
+- `<a>`, `<area>` and `<link>` whose `href` is a link name (`brain:…`,
+  `task:…`, `doi:…`, percent-encoded or not) become `links_to` edges, under
+  the rules above. A page whose text is written by scripts can so still
+  say what it belongs to: `<link rel="related" href="task:20261201-151207">`.
+- `source` says where the page is kept elsewhere: `url` (its address
+  without a `#fragment`), `provider` (the URL's host without one) and
+  `version`. The note gets `url:<url>` as an identifier. `POST` with a
+  `source` whose URL already names a page writes that note instead of a
+  second one, and answers `imported`: `new`, `updated` or `unchanged` (the
+  bytes the note has). On an existing note only the page and its
+  source are written; `tags`, `title`, `links` and the rest of the request
+  are for a new one. A page that was changed in brain since its last import,
+  or that was last imported from another URL,
+  is not written over (409) without `force: true`, nor is a deleted note
+  brought back (409). `PATCH` with `source` tells it later.
+- Every write of a page answers with `warnings`: what of the page will not
+  work, or not be found, away from where it was made. Known are the functions
+  of claude.ai (`window.claude`, `window.storage`), ChatGPT
+  (`window.openai`) and Gemini (`__firebase_config`), browser storage,
+  requests of its own, files from other hosts or beside the page, and text
+  written by scripts. They are found by pattern in the page's scripts, so
+  one can be missed. brain does not imitate such functions.
+- A page is refused as any record is when it looks as if it holds a secret. It cannot be a
+  journal entry or a task's checklist source.
+
+The command line: `brain add note --html FILE` (`-` for standard input),
+with `--source URL`, `--provider` and `--source-version`; `brain edit ID
+--html FILE`, or `brain edit ID` for the source in the editor; `brain cat
+ID` prints the source and `brain cat --text ID` the text; `brain page ID
+-o FILE` writes the page to a file, and `brain page ID` opens it in the
+browser. MCP's `brain_add` and `brain_edit` take `html` (within a 2 MiB
+request) and `source`; `brain_show` and the other tools give the text, and
+`brain_read_field` with `field: html` the source.
+
+**Showing a page.** A page is someone else's program. brain never sends one
+in a form a browser would run: the answer above is `text/plain`, an attachment,
+with `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`,
+and brain sets no cookie. `brain page ID` writes a document that holds the page in an
+`<iframe sandbox="allow-scripts allow-forms allow-modals allow-pointer-lock"
+srcdoc="…">` under a policy that refuses it every request: the page has an opaque
+origin, no storage, no access to files but those the reader picks for it, and cannot leave its frame or
+open a window. Its web links therefore do nothing there. No policy stops
+two ways out in every browser, WebRTC and looking up a name: by them a page can
+still tell a stranger what it holds or what is typed into it, but it has nothing else of
+brain's. So never type a password into one. A page saved with `-o` and opened by
+hand has none of this protection. Another client that shows pages must:
+
+1. fetch the source with its own token, on its server or in code the page
+   cannot reach, and never hand the page an address of brain or a token;
+2. put it in a frame as above, never with `allow-same-origin`,
+   `allow-top-navigation` or `allow-popups`, under a policy without network,
+   that is set outside the page, whose own markup may come before any policy
+   added to it;
+3. key whatever it grants a page to the note's id and `sha256`, so that a
+   changed page asks again, and grant nothing because of the note's trust
+   or `source`, which are its writer's words;
+4. treat messages from the frame as hostile: open a record it names only on
+   the reader's own click, and never answer with record text.
 
 ### Projection
 

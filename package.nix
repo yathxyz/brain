@@ -27,7 +27,7 @@
 in
   stdenvNoCC.mkDerivation {
     pname = "brain";
-    version = "0.22.0";
+    version = "0.23.0";
 
     src = lib.fileset.toSource {
       root = ./src;
@@ -38,11 +38,13 @@ in
         ./src/brain_signin.py
         ./src/brain_format.py
         ./src/brain_location.py
+        ./src/brain_page.py
         ./src/brain_import.py
         ./src/brain_nodes_import.py
         ./src/brain_bib.py
         ./src/brain_zotero.py
         ./src/brain_secrets.py
+        ./src/brain_meaning.py
         ./src/brain_query.py
         ./src/brain_schedule.py
         ./src/brain_tasks.py
@@ -60,8 +62,8 @@ in
     installPhase = ''
       runHook preInstall
       mkdir -p $out/bin $out/lib/brain $out/share/brain
-      cp brain_cli.py brain_login.py brain_signin.py brain_server.py brain_format.py brain_import.py brain_nodes_import.py brain_bib.py brain_zotero.py brain_secrets.py brain_query.py brain_schedule.py \
-        brain_location.py brain_tasks.py brain_ical.py brain_org.py brain_task_import.py brain_caldav.py $out/lib/brain/
+      cp brain_cli.py brain_login.py brain_signin.py brain_server.py brain_format.py brain_import.py brain_nodes_import.py brain_bib.py brain_zotero.py brain_secrets.py brain_meaning.py brain_query.py brain_schedule.py \
+        brain_location.py brain_page.py brain_tasks.py brain_ical.py brain_org.py brain_task_import.py brain_caldav.py $out/lib/brain/
       for module in brain_cli brain_server; do
         substituteInPlace "$out/lib/brain/$module.py" --replace-fail '"unpackaged"' "\"$version\""
       done

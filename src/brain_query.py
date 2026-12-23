@@ -17,7 +17,8 @@ not one of the prefixes above (e.g. 10:30) is a word like any other.
 
 parse() turns a query into a WHERE clause over `node n`. A pure function,
 shared by search, the task list and retagging, so all three match the same
-records.
+records. parse_meaning() reads the same query for a search by meaning, which
+has the loose words rank and keeps all else exact.
 """
 
 import re
@@ -111,11 +112,15 @@ class Parser:
     """Each method reads one part of the query and returns its clause and the
     words to rank and quote results by: those not under a `not`."""
 
-    def __init__(self, text):
+    def __init__(self, text, by_meaning=False):
         self.tokens = tokens(text)
         self.at = 0
         self.params = []
         self.kinds = False
+        self.by_meaning = by_meaning
+        self.negated = 0
+        self.asked = []
+        self.loose = False
 
     def peek(self):
         return self.tokens[self.at] if self.at < len(self.tokens) else None
@@ -124,7 +129,18 @@ class Parser:
         """Whether nothing that could be searched for comes next."""
         return self.peek() in (None, ")") or operator(self.peek()) in ("and", "or")
 
-    def text(self, words):
+    def text(self, run):
+        """The clause for words next to each other. By meaning, a record need
+        not hold the loose words: only a phrase, and what is excluded, stays
+        exact."""
+        if self.by_meaning and not self.negated:
+            self.asked += [token.strip('"') for token in run if not token.startswith("-")]
+            exact = [token for token in run if token[0] in '"-']
+            self.loose = self.loose or len(exact) < len(run)
+            if not exact:
+                return "true"
+            run = exact
+        words = " ".join(run)
         self.params += [words, words]
         return TEXT
 
@@ -146,7 +162,7 @@ class Parser:
 
         def flush():
             if run:
-                clauses.append(self.text(" ".join(run)))
+                clauses.append(self.text(run))
                 ranked.append(" ".join(run))
                 run.clear()
 
@@ -180,13 +196,15 @@ class Parser:
         if operator(token) == "not":
             if self.ends():
                 raise Invalid("`not` needs something after it")
+            self.negated += 1
             following = self.peek()
             if following in ("(", "*") or operator(following) == "not" or prefixed(following):
                 clause, _ = self.one()
             else:
                 # One word or phrase: `not a b` is (not a) and b.
                 self.at += 1
-                clause = self.text(following)
+                clause = self.text([following])
+            self.negated -= 1
             return f"(NOT {clause})", ""
         if token == "(":
             clause, words = self.either()
@@ -214,14 +232,27 @@ class Parser:
         return "n.kind = %s", ""
 
 
+def _parsed(text, by_meaning):
+    if not isinstance(text, str):
+        raise Invalid("the query must be text")
+    parser = Parser(text, by_meaning)
+    clause, words = parser.either()
+    if parser.peek() is not None:
+        raise Invalid("a ) has no ( before it")
+    return parser, clause, words
+
+
 def parse(text):
     """(clause, params, words, kinds): a WHERE clause over `node n` with its
     parameters; the words to rank and quote results by, '' when the query has
     none; and whether it names a kind."""
-    if not isinstance(text, str):
-        raise Invalid("the query must be text")
-    parser = Parser(text)
-    clause, words = parser.either()
-    if parser.peek() is not None:
-        raise Invalid("a ) has no ( before it")
+    parser, clause, words = _parsed(text, False)
     return clause, parser.params, words, parser.kinds
+
+
+def parse_meaning(text):
+    """As parse, for a search by meaning: the clause leaves the loose words
+    out and keeps tags, kinds, dates, IDs, phrases and exclusions, and the
+    words are what to look for the meaning of, '' when no word is loose."""
+    parser, clause, _ = _parsed(text, True)
+    return clause, parser.params, " ".join(parser.asked) if parser.loose else "", parser.kinds

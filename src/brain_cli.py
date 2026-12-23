@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 import brain_bib
@@ -50,6 +51,7 @@ import brain_import
 import brain_login
 import brain_nodes_import
 import brain_org
+import brain_page
 import brain_signin
 import brain_task_import
 import brain_tasks
@@ -141,11 +143,12 @@ class Client:
             self.url = config["publicBaseUrl"]
             self.open = brain_signin.direct_opener().open
 
-    def call(self, method, path, query=None, body=None):
+    def call(self, method, path, query=None, body=None, read=json.load):
         url = self.url + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None}, doseq=True)
-        data = None if body is None else json.dumps(body).encode()
+        # Not as \u escapes, which make a page in another script twice as large or more.
+        data = None if body is None else json.dumps(body, ensure_ascii=False).encode(errors="surrogatepass")
         request = urllib.request.Request(url, data=data, method=method)
         try:
             # Also refresh in long-lived commands (changes --follow, zotero-connector).
@@ -158,7 +161,7 @@ class Client:
             request.add_header("Content-Type", "application/json")
         try:
             with self.open(request, timeout=60) as response:
-                return json.load(response)
+                return read(response)
         except urllib.error.HTTPError as error:
             try:
                 payload = json.load(error)
@@ -232,6 +235,35 @@ def read_body(args):
     if args.body_file:
         return sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_text()
     return args.body
+
+
+def page_options(args):
+    """What --html and --source ask for, as the fields of a write."""
+    fields = {}
+    if args.html:
+        try:
+            fields["html"] = (sys.stdin.buffer.read() if args.html == "-" else Path(args.html).read_bytes()).decode()
+        except OSError as error:
+            sys.exit(f"brain: cannot read {args.html}: {error.strerror}")
+        except UnicodeDecodeError:
+            sys.exit("brain: the page is not UTF-8")
+    if args.source:
+        source = {"url": args.source, "provider": args.provider, "version": args.source_version}
+        fields["source"] = {key: value for key, value in source.items() if value is not None}
+    elif args.provider or args.source_version:
+        sys.exit("brain: --provider and --source-version say more about --source URL")
+    return fields
+
+
+def is_page(node):
+    """Whether NODE is a note that is an HTML page."""
+    page = node["props"].get("page")
+    return node["kind"] == "note" and isinstance(page, dict) and page.get("format") == "html"
+
+
+def page_bytes(client, nid, revision=None):
+    """The page a note is, exactly as it was given."""
+    return client.call("GET", f"/v1/nodes/{nid}/html", {"revision": revision}, read=lambda response: response.read())
 
 
 def parse_props(pairs, props_json):
@@ -334,7 +366,7 @@ def editor():
     return shlex.split(command)
 
 
-def edit_text(command, text):
+def edit_text(command, text, name="note.md"):
     """Run the editor on TEXT in a file only the user can read, under
     $XDG_STATE_HOME/brain/drafts: kept text has to outlive a logout or a
     reboot, which empty $XDG_RUNTIME_DIR. Returns the text the editor leaves
@@ -347,7 +379,7 @@ def edit_text(command, text):
         directory = Path(tempfile.mkdtemp(prefix="brain-", dir=drafts))
     except OSError as error:
         sys.exit(f"brain: cannot make a place for the text under {drafts}: {error.strerror}")
-    path = directory / "note.md"
+    path = directory / name
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as file:
         file.write(text.encode())
@@ -646,6 +678,15 @@ def command():
     p.add_argument("--kind")
     p.add_argument("-n", "--limit", type=int, default=10)
     p.add_argument("--deleted", action="store_true", help="include deleted nodes")
+    p.add_argument("--by", choices=("both", "words", "meaning"),
+                   help="by the words, by what they mean, or both (default); tags, kinds, dates, IDs, "
+                   "\"phrases\" and -exclusions are exact in each")
+
+    p = commands.add_parser("like", help="the records nearest in meaning to one, those linked to it marked")
+    p.add_argument("id")
+    p.add_argument("--kind")
+    p.add_argument("--tag", help="only nodes that carry this tag")
+    p.add_argument("-n", "--limit", type=int, default=10)
 
     commands.add_parser("tag", help="add and remove tags on all a search finds: tag +a -b [--dry-run] -- QUERY")
 
@@ -712,6 +753,11 @@ def command():
     def content_options(p, *, creating=False):
         p.add_argument("--body", help="body text")
         p.add_argument("--body-file", help="read the body from a file, or - for stdin")
+        p.add_argument("--html", metavar="FILE", help="a whole HTML page instead of a body, for a note; - for stdin")
+        p.add_argument("--source", metavar="URL", help="with --html: where the page is kept elsewhere, e.g. its"
+                       " claude.ai address; brain add with the same URL updates the note that holds it")
+        p.add_argument("--provider", help="with --source: who keeps it there (default: the URL's host)")
+        p.add_argument("--source-version", metavar="VERSION", help="with --source: its version there")
         p.add_argument("--prop", action="append", metavar="KEY=VALUE",
                        help="set a property (VALUE is parsed as JSON when it can be)")
         p.add_argument("--props-json", help="properties as a JSON object")
@@ -736,10 +782,17 @@ def command():
     p.add_argument("--links-json", help='inline links as a JSON list, e.g. '
                    '\'[{"type":"contains","from":"citekey:paper","key":"doc:000010"}]\' for a new document note')
     p.add_argument("--force", action="store_true",
-                   help="add a memory even though similar ones exist")
+                   help="add a memory even though similar ones exist; with --source, write over a page changed in brain")
 
-    p = commands.add_parser("cat", help="print a record's body exactly as brain holds it")
+    p = commands.add_parser("cat", help="print a record's body exactly as brain holds it: of an HTML page, its source")
     p.add_argument("ref", help="node id or scheme:value identifier")
+    p.add_argument("--text", action="store_true", help="of an HTML page, the text brain reads in it")
+
+    p = commands.add_parser("page", help="open a note that is an HTML page in the browser, in a sandbox without"
+                            " network access, or write it to a file")
+    p.add_argument("ref", help="node id or scheme:value identifier")
+    p.add_argument("-o", "--output", metavar="FILE", help="write the page here, exactly as it is, and open nothing")
+    p.add_argument("--revision", type=int, help="the page as it was at this revision of the note")
 
     p = commands.add_parser("new", help="write a new note in $VISUAL or $EDITOR")
     p.add_argument("title", nargs="+")
@@ -939,12 +992,18 @@ def command():
     elif args.command in ("search", "recent"):
         query = {"limit": args.limit, "kind": args.kind}
         if args.command == "search":
-            query.update(q=" ".join(args.query), deleted="1" if args.deleted else None)
+            query.update(q=" ".join(args.query), deleted="1" if args.deleted else None, by=args.by)
         else:
             query.update(session=args.session, tag=args.tag)
         out = client.call("GET", f"/v1/{args.command}", query)
         if not args.json:
-            print(brain_format.results(out["results"]))
+            print("\n".join(brain_format.search_lines(out)) if args.command == "search"
+                  else brain_format.results(out["results"]))
+    elif args.command == "like":
+        out = client.call("GET", f"/v1/nodes/{urllib.parse.quote(args.id, safe='')}/like",
+                          {"limit": args.limit, "kind": args.kind, "tag": args.tag})
+        if not args.json:
+            print("\n".join(brain_format.like_lines(out)))
     elif args.command == "tag":
         if retag is None:
             parser.parse_args(["tag", "--help"])
@@ -1053,17 +1112,35 @@ def command():
         }
         if args.tags is not None:
             body["tags"] = args.tags
-        out = client.call("POST", "/v1/nodes", body=body)
+        page = page_options(args)
+        if page and body["body"] is None:
+            del body["body"]
+        out = client.call("POST", "/v1/nodes", body={**body, **page})
         if not args.json:
-            print(brain_format.results([out]) + brain_format.inherited_tags(out))
+            print(brain_format.results([out]) + brain_format.inherited_tags(out)
+                  + (f"\n  {out['imported']}, revision {out['revision']}" if out.get("imported") else ""))
     elif args.command == "cat":
         node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
         if file_note(node):
             sys.exit(file_note(node))
         if node["body"] is None:
             sys.exit(f"brain: {node['id']} has no body")
-        sys.stdout.buffer.write(node["body"].encode())
+        sys.stdout.buffer.write(page_bytes(client, node["id"], node["revision"]) if is_page(node) and not args.text
+                                else node["body"].encode())
         sys.stdout.flush()
+        return
+    elif args.command == "page":
+        node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
+        data = page_bytes(client, node["id"], args.revision)
+        if args.output:
+            Path(args.output).write_bytes(data)
+            return
+        # In a directory only the user can read, left there: the browser opens it in its own time.
+        path = Path(tempfile.mkdtemp(prefix="brain-page-")) / "page.html"
+        path.write_text(brain_page.sandboxed(data.decode(), node["title"] or "page"), encoding="utf-8", newline="")
+        print(path)
+        if not webbrowser.open(path.as_uri()):
+            sys.exit("brain: no browser to open it in; the file above shows it in a sandbox")
         return
     elif args.command == "new":
         command = editor()
@@ -1098,15 +1175,16 @@ def command():
             sys.exit(file_note(node))
         if node["deleted_at"]:
             sys.exit(f"brain: {node['id']} is deleted; brain edit {args.ref} --undelete restores it")
-        before = node["body"] or ""
-        text, path = edit_text(command, before)
+        page = is_page(node)
+        before = page_bytes(client, node["id"], node["revision"]).decode() if page else node["body"] or ""
+        text, path = edit_text(command, before, "page.html" if page else "note.md")
         if text == before:
             discard(path)
             print("unchanged: nothing was sent")
             return
         try:
             out = client.call("PATCH", f"/v1/nodes/{node['id']}",
-                              body={"body": text, "expect_revision": node["revision"]})
+                              body={"html" if page else "body": text, "expect_revision": node["revision"]})
         except BrainError as error:
             if error.status == 409:
                 sys.exit(f"brain: {error}\nbrain: the record changed meanwhile, so nothing was saved;"
@@ -1128,6 +1206,7 @@ def command():
         text = read_body(args)
         if text is not None:
             body["body"] = text
+        body.update(page_options(args))
         props = parse_props(args.prop, args.props_json)
         if props:
             body["set_props"] = props

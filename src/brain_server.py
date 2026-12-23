@@ -24,7 +24,7 @@ import time
 import unicodedata
 import uuid
 from collections import OrderedDict, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import chain, islice
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
@@ -37,6 +37,8 @@ from zoneinfo import ZoneInfo, available_timezones
 
 import brain_format
 import brain_location
+import brain_meaning
+import brain_page
 import brain_query
 import brain_schedule
 import brain_signin
@@ -53,6 +55,9 @@ TAG = re.compile(r'[^\s"(),:+.\-][^\s"(),:]{0,63}')
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 JWT = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 MAX_REQUEST = 2 * 1024 * 1024
+# One that writes an HTML page: JSON escapes some of it, so there is room for
+# twice the largest page. Read only for a caller already known (raw_body).
+MAX_PAGE_REQUEST = 2 * brain_page.LIMIT
 ITEM_PARENTS = ("note", "reference")
 DOC_KEY_PATTERN = r"doc:[0-9]{6}"
 FILE_NAME_LIMIT = 4096  # Imported Zotero display names can be entire linked paths.
@@ -99,6 +104,12 @@ BODY_LINKS = "body"
 BODY_LINK_LIMIT = 1000
 # Where GET /v1/changes listens for writes (make_server sets it).
 LISTEN_DATABASE = {}
+# The model that search by meaning asks, where one is configured (make_server sets it).
+MEANING = {}
+# Search by meaning (search, near): how many of the nearest records are ranked,
+# and the constant of reciprocal rank fusion, as in its paper.
+NEAREST = 50
+FUSION = 60
 TASK_NUMBER = "CASE WHEN n.kind = 'task' THEN task_id(n.id) END AS number"
 NODE_METADATA = f"""
     n.id, n.kind, n.title, n.trust::text AS trust,
@@ -601,6 +612,8 @@ def check_content(node, *, previous_file_props=None, creating=False, journal_wri
         raise Fail(400, "title must be one line; put the rest in the body")
     if journal_write and "journal" in node["props"]:
         check_journal(node, creating=creating)
+    if held_page(node) and "journal" in node["props"]:
+        raise Fail(400, "a journal entry is Markdown, not an HTML page")
     if node["kind"] == "file":
         check_file_props(node["props"], previous_file_props)
     if node["kind"] == "task" and not node.get("deleted_at"):
@@ -954,7 +967,7 @@ def part_parent_tags(kind, links, ends):
     return sorted(tags) if tags is not None else None
 
 
-def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, submitted_links=None):
+def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, submitted_links=None, named=None):
     if body.get("kind") == "line":
         raise Fail(400, "a line of the memory log is added with POST /v1/log/lines (brain remember)")
     if body.get("kind") == "block":
@@ -1025,8 +1038,8 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
                 direction = "to" if outgoing else "from"
                 raise Fail(409, f"duplicate link {direction} {ref}: {fields[0]} (key {fields[1]!r})")
     node = fetch_node(cur, nid)
-    if node["kind"] in ("note", "task") and (node["body"] or links):
-        link_body(cur, caller, node, submitted=submitted_links)
+    if node["kind"] in ("note", "task") and (node["body"] or links or named):
+        link_body(cur, caller, node, submitted=submitted_links, named=named)
     if inherited is not None:
         node["inherited_tags"] = inherited
     return node
@@ -1055,7 +1068,134 @@ def add_node(cur, caller, query, body):
         props = object_field(body, "props") or {}
         if not all(isinstance(props.get(k), str) and props[k].strip() for k in ("front", "back")):
             raise Fail(400, "a flashcard needs props front and back (deck and extra are optional)")
+    if "html" in body or "source" in body:
+        return add_page(cur, caller, query, body)
+    if body.get("kind") == "note" and "page" in (object_field(body, "props") or {}):
+        raise Fail(400, PAGE_IS_BRAINS)
     return node_details(cur, create_node(cur, caller, query, body))
+
+
+PAGE_IS_BRAINS = "props.page is brain's: it says which HTML page a note is; send the page itself as html"
+
+
+def held_page(node):
+    """What props.page says of the HTML page a note is ({format, sha256,
+    size, source}), or None for any other record."""
+    page = node["props"].get("page")
+    return page if node["kind"] == "note" and isinstance(page, dict) and page.get("format") == "html" else None
+
+
+def read_page(body):
+    """Parse the page a write sends as `html`, in its place. This is done
+    before the write takes the change lock: a large page takes a while."""
+    if "html" not in body:
+        return
+    source = text_field(body, "html", MAX_PAGE_REQUEST, True)
+    if "body" in body:
+        raise Fail(400, "give html or body, not both: brain reads a page's text from the page")
+    try:
+        page = brain_page.Page(source)
+    except brain_page.NotAPage as error:
+        raise Fail(400, str(error)) from None
+    reject_secret("page", source)
+    page.names = {link_identifier(target) for target in page.links} - {None}
+    if len(page.names) > BODY_LINK_LIMIT:
+        raise Fail(400, f"a page may link to at most {BODY_LINK_LIMIT} records")
+    body["html"] = page
+
+
+def page_source(body):
+    """Where a page was made and is kept, as a write gives it: the address
+    that names it there, who runs that place, and its version there."""
+    source = object_field(body, "source")
+    if source is None:
+        return None
+    if source.keys() - {"url", "provider", "version"}:
+        raise Fail(400, "source takes url, provider and version")
+    url = text_field(source, "url", 2048, True)
+    try:
+        host = urlsplit(url).hostname if re.fullmatch(r"https?://[^\s#]+", url) else None
+    except ValueError:
+        host = None
+    if not host:
+        raise Fail(400, "source.url is the page's web address, without a #fragment")
+    provider, version = text_field(source, "provider", 64), text_field(source, "version", 200)
+    return {"url": url, "provider": provider or host, **({"version": version} if version else {})}
+
+
+def page_fields(body, page, source, held=None):
+    """The props.page and the fields of a note that a write of PAGE, its
+    SOURCE or both leaves, for a note that is the page HELD or is none yet.
+    A page written without a source is `edited`: it is no longer what its
+    source has. That is a mark and not the source's hash, which would tell
+    of a version that may be hidden from who sees this one."""
+    now = {**(held or {}), "format": "html"}
+    before = now.get("source")
+    if page:
+        now.update(sha256=page.sha256, size=page.size)
+        body = {**body, "body": page.text}
+        if source:
+            now["source"] = source
+        elif before and page.sha256 != held["sha256"]:
+            now["source"] = {**before, "edited": True}
+    elif source:
+        now["source"] = {**source, "edited": True} if before and before.get("edited") else source
+    return {k: v for k, v in body.items() if k not in ("html", "source")}, now
+
+
+def keep_page(cur, nid, page):
+    cur.execute("INSERT INTO page (node_id, sha256, html) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                (nid, page.sha256, page.html))
+
+
+def add_page(cur, caller, query, body):
+    """A note that is an HTML page. With a `source`, the page of that address
+    is one note: sent again, it is written over the note's page, and the
+    other fields of the request, which are for a new note, are left out. A
+    page changed here since it was last imported, or that came from another
+    address, is not overwritten without `force`. The answer's `imported` says
+    new, updated or unchanged."""
+    if body.get("kind") != "note":
+        raise Fail(400, "html and source are for a note: give kind note")
+    if "page" in (object_field(body, "props") or {}):
+        raise Fail(400, PAGE_IS_BRAINS)
+    page, source = body.get("html"), page_source(body)
+    if not page:
+        raise Fail(400, "send the page as html with its source")
+    nid = source and identified(cur, "url", source["url"])
+    if not nid:
+        if not body.get("title"):
+            if not page.title:
+                raise Fail(400, "the page has no <title>: give the note a title")
+            body = {**body, "title": page.title}
+        if source:
+            named = body.get("identifiers") or []
+            own = {"scheme": "url", "value": source["url"]}
+            if isinstance(named, list) and own not in named:
+                body = {**body, "identifiers": [*named, own]}
+        fields, held = page_fields(body, page, source)
+        fields["props"] = {**(object_field(body, "props") or {}), "page": held}
+        node = create_node(cur, caller, query, fields, named=page.names)
+        keep_page(cur, node["id"], page)
+        return {**node_details(cur, node), "warnings": page.warnings, **({"imported": "new"} if source else {})}
+
+    current = fetch_node(cur, nid)
+    held = held_page(current)
+    if not held:
+        raise Fail(409, f"url:{source['url']} already names {current['kind']} {nid}, which is not an HTML page")
+    if current["deleted_at"]:
+        raise Fail(409, f"note {nid}, which holds this page, was deleted: restore it to import the page again")
+    last = held.get("source") or {}
+    if page.sha256 == held["sha256"]:
+        update_node(cur, caller, query, {"set_props": {"page": {**held, "source": source}}}, nid)
+    elif (last.get("url") != source["url"] or last.get("edited")) and body.get("force") is not True:
+        raise Fail(409, f"note {nid} was changed here since this page was last imported, or came from another "
+                   "address: send it with force to write over that (its versions are kept)")
+    else:
+        edit_node(cur, caller, query, {"html": page, "source": body["source"]}, nid)
+    node = show(cur, caller, query, {}, nid)
+    return {**node, "warnings": page.warnings,
+            "imported": "unchanged" if node["revision"] == current["revision"] else "updated"}
 
 
 def edit_node(cur, caller, query, body, ref):
@@ -1079,10 +1219,14 @@ def edit_node(cur, caller, query, body, ref):
     if body.get("kind", current["kind"]) == "note" and "sources" in written:
         raise Fail(400, SOURCES_ARE_PROJECTED)
     if current["kind"] != "task":
+        body, page = edit_page(cur, current, body, written)
         node = update_node(cur, caller, query, body, nid)
-        if "body" in body and node["body"] != current["body"]:
-            link_body(cur, caller, node)
-        return show(cur, caller, query, {}, nid)
+        if page:
+            keep_page(cur, nid, page)
+        if "body" in body and node["body"] != current["body"] or page:
+            link_body(cur, caller, node, named=page.names if page else None)
+        out = show(cur, caller, query, {}, nid)
+        return {**out, "warnings": page.warnings} if page else out
     own = {*brain_tasks.FIELDS, *brain_tasks.STAMPS}
     props = object_field(body, "props")
     set_props = object_field(body, "set_props") or {}
@@ -1106,6 +1250,67 @@ def edit_node(cur, caller, query, body, ref):
         if key in body:
             task_body[key] = body[key]
     return update_task(cur, caller, query, task_body, nid)
+
+
+def edit_page(cur, current, body, written):
+    """(body, page) of a change to a record that is no task: BODY with what
+    its `html` and `source` set in their place, and the page `html` gives. A
+    page stays one: its text is read from it and is not written by itself,
+    and its props.page stays through a change of the other props. WRITTEN are
+    the props the change leaves, those it removes aside."""
+    held, kind = held_page(current), body.get("kind", current["kind"])
+    if "html" not in body and "source" not in body and not held and kind != "note":
+        return body, None
+    if kind != "note":
+        raise Fail(400, "an HTML page is a note, and stays one")
+    if written.get("page") != (current["props"].get("page") if current["kind"] == "note" else None):
+        raise Fail(400, PAGE_IS_BRAINS)
+    page, source = body.get("html"), page_source(body)
+    if not held and not page:
+        if source:
+            raise Fail(400, "source is for an HTML page: send the page as html with it")
+        return body, None
+    if not page and "body" in body:
+        raise Fail(400, "this note is an HTML page, whose text brain reads from it: change the page (html)")
+    if isinstance(body.get("unset_props"), list) and "page" in body["unset_props"]:
+        raise Fail(400, PAGE_IS_BRAINS)
+    if page and page.title and held and "title" not in body and current["body"].split("\n", 1)[0] == current["title"]:
+        # The note's title is the page's own (its text starts with it) until someone gives it another.
+        body = {**body, "title": page.title}
+    body, now = page_fields(body, page, source, held)
+    if source and str(identified(cur, "url", source["url"])) != str(current["id"]):
+        body["identifiers"] = [*(body.get("identifiers") or []), {"scheme": "url", "value": source["url"]}]
+    if "props" in body:
+        body["props"] = {**(object_field(body, "props") or {}), "page": now}
+    elif now != held:
+        body["set_props"] = {**(object_field(body, "set_props") or {}), "page": now}
+    return body, page
+
+
+def show_html(cur, caller, query, body, ref):
+    """GET /v1/nodes/{ref}/html: the page a note is, byte for byte, as it is
+    now or was at `revision`. Sent as plain text to keep, never as a page to
+    run: whoever shows it does so in a frame of its own (docs/API.md)."""
+    nid = find_node(cur, ref)
+    revision = page_limit(query, default=1, maximum=2**31 - 1, name="revision") if "revision" in query else None
+    return PlainText(page_html(cur, nid, revision)["html"])
+
+
+def page_html(cur, nid, revision=None, columns="p.html"):
+    """COLUMNS of the page a note is, now or at REVISION."""
+    cur.execute(
+        f"SELECT v.revision, {columns} FROM (SELECT id, revision, props FROM node WHERE id = %s"
+        "   UNION ALL SELECT node_id, revision, props FROM revision WHERE node_id = %s AND %s::int IS NOT NULL) v"
+        " JOIN page p ON p.node_id = v.id AND p.sha256 = v.props->'page'->>'sha256'"
+        " WHERE %s::int IS NULL OR v.revision = %s", (nid, nid, revision, revision, revision))
+    row = cur.fetchone()
+    if row is None:
+        raise Fail(404, "no HTML page" + (f" at revision {revision}" if revision else "") + f" of {nid} within your clearance")
+    return row
+
+
+class PlainText(str):
+    """An answer sent as it is, not as JSON."""
 
 
 def update_node(cur, caller, query, body, nid, *, advance_revision=False):
@@ -2214,18 +2419,20 @@ def body_links(text):
     return names - {None}
 
 
-def link_body(cur, caller, node, *, submitted=None, previous=None):
+def link_body(cur, caller, node, *, submitted=None, previous=None, named=None):
     """Sync a held note's or task's body edges under the writer's clearance.
     Other kinds have none; other methods and edges the caller cannot retract
     stay. New edges have the node's trust, capped by the writer (edge_write):
-    an agent can write the body of an owner's task, not an owner-trust edge."""
+    an agent can write the body of an owner's task, not an owner-trust edge.
+    NAMED are the link names of an HTML page, which its text does not tell."""
     if caller.tasks:
         # A task-only token writes the task's text, never links to another record.
         return
     nid = node["id"]
-    named = set()
-    if node["kind"] == "task" or (node["kind"] == "note" and "sources" not in node["props"]):
-        named = body_links(node["body"])
+    if named is None:
+        named = set()
+        if node["kind"] == "task" or (node["kind"] == "note" and "sources" not in node["props"]):
+            named = body_links(node["body"])
     # Copied text is not a link assertion from this writer. With no body
     # edit, only links actually removed by the copy are ours to retract.
     removed = body_links(previous) - named if previous is not None else None
@@ -2437,11 +2644,11 @@ def filters(query, clauses, params):
         clauses.append("n.deleted_at IS NULL")
 
 
-def matching(query, text):
+def matching(query, text, parse=brain_query.parse):
     """(clauses, params, words) for the records a query in brain's search
     language finds (brain_query), under the request's other filters."""
     try:
-        clause, params, words, kinds = brain_query.parse(text)
+        clause, params, words, kinds = parse(text)
     except brain_query.Invalid as error:
         raise Fail(400, f"query: {error}") from None
     clauses = [clause]
@@ -2453,20 +2660,105 @@ def matching(query, text):
     return clauses, params, words
 
 
-def search(cur, caller, query, body, *, mcp=False):
-    clauses, params, words = matching(query, query.get("q", [""])[0])
-    tags = MCP_TAGS + ", n.revision" if mcp else "n.tags"
+def found_columns(mcp=False):
+    return (f"n.id, n.kind, n.title, {MCP_TAGS + ', n.revision' if mcp else 'n.tags'}, n.trust::text AS trust,"
+            f" n.updated_at, {TASK_NUMBER}")
+
+
+def near(cur, vector, clauses, params, limit):
+    """{id: (similarity, part)} of the records nearest in meaning to VECTOR,
+    nearest first, each by its nearest part. Only records the caller sees and
+    CLAUSES admit are measured, ranked and counted: the database applies its
+    row-level security and the clauses first, and every such record is
+    measured (migrations/017-embeddings.sql says why there is no index)."""
     cur.execute(
-        f"SELECT n.id, n.kind, n.title, {tags}, n.trust::text AS trust, n.updated_at, {TASK_NUMBER},"
-        " ts_rank_cd(n.search, q) AS rank,"
-        " CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
-        "   'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet"
-        " FROM node n, websearch_to_tsquery('english', %s) q"
-        f" WHERE {' AND '.join(clauses)}"
-        " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
-        (words, *params, limit_param(query)),
-    )
-    return {"results": cur.fetchall()}
+        "SELECT id, similarity, part FROM (SELECT DISTINCT ON (n.id) n.id, e.part, 1 - (e.vec <=> %s::vector) AS similarity"
+        " FROM node n JOIN embedding e ON e.node_id = n.id AND e.model = %s AND e.vec IS NOT NULL"
+        f" WHERE {' AND '.join(clauses)} ORDER BY n.id, similarity DESC, e.part) nearest"
+        " WHERE similarity >= %s ORDER BY similarity DESC, id LIMIT %s",
+        (vector, brain_meaning.MODEL, *params, brain_meaning.FLOOR, limit))
+    return {row["id"]: (row["similarity"], row["part"]) for row in cur.fetchall()}
+
+
+def near_rows(cur, nearest, ids, mcp=False):
+    """The records IDS as search shows them, with the passage each was found by."""
+    cur.execute(f"SELECT {found_columns(mcp)}, n.body, n.props FROM node n WHERE n.id = ANY (%s::uuid[])", (list(ids),))
+    rows = {}
+    for row in cur.fetchall():
+        row["snippet"] = brain_meaning.passage(row, nearest[row["id"]][1])
+        del row["body"], row["props"]
+        rows[row["id"]] = row
+    return rows
+
+
+def search(cur, caller, query, body, *, mcp=False):
+    """GET /v1/search: by words and by meaning, or by one of them (`by`). A
+    record that holds the words is never left out for one that is only near
+    in meaning: those take the room that is left. The order is that of both
+    rankings together, by reciprocal rank fusion."""
+    by, text, limit = query.get("by", ["both"])[0], query.get("q", [""])[0], limit_param(query)
+    if by not in ("both", "words", "meaning"):
+        raise Fail(400, "by must be both, words or meaning")
+    clauses, params, words = matching(query, text)
+    rows, nearest, state = [], {}, "none" if MEANING else "off"
+    if by != "words":
+        near_clauses, near_params, asked = matching(query, text, brain_query.parse_meaning)
+        if by == "meaning" and not asked:
+            raise Fail(400, "a search by meaning needs words to look for the meaning of")
+        if by == "meaning" and not MEANING:
+            raise Fail(503, "search by meaning is not set up on this service")
+        if asked and MEANING:
+            try:
+                nearest = near(cur, MEANING["model"].query(asked), near_clauses, near_params, max(limit, NEAREST))
+                state = "used"
+            except brain_meaning.Unavailable as error:
+                if by == "meaning":
+                    raise Fail(503, f"search by meaning is unavailable ({error}); search by words works") from None
+                state = "unavailable"
+    if by != "meaning":
+        cur.execute(
+            f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank,"
+            " CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
+            "   'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet"
+            " FROM node n, websearch_to_tsquery('english', %s) q"
+            f" WHERE {' AND '.join(clauses)}"
+            " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
+            (words, *params, limit),
+        )
+        rows = cur.fetchall()
+    found = {row["id"]: {**row, "by": "words"} for row in rows}
+    more = list(islice((nid for nid in nearest if nid not in found), limit - len(found)))
+    if more:
+        rest = near_rows(cur, nearest, more, mcp)
+        found.update((nid, {**rest[nid], "rank": None, "by": "meaning"}) for nid in more if nid in rest)
+    score = defaultdict(float)
+    for ranking in ([row["id"] for row in rows], nearest):
+        for rank, nid in enumerate(ranking, 1):
+            score[nid] += 1 / (FUSION + rank)
+    results = [{**row, "similarity": round(nearest[nid][0], 3) if nid in nearest else None}
+               for nid, row in sorted(found.items(), key=lambda item: -score[item[0]])]
+    return {"results": results, "meaning": state}
+
+
+def like(cur, caller, query, body, ref, *, mcp=False):
+    """GET /v1/nodes/{ref}/like: the records nearest in meaning to one, with
+    the relations each already has to it. It asks no model: the vectors are
+    there, or the worker has yet to make them."""
+    nid = fetch_node(cur, find_node(cur, ref), "n.id")["id"]
+    cur.execute("SELECT avg(vec) AS middle FROM embedding WHERE node_id = %s AND model = %s", (nid, brain_meaning.MODEL))
+    middle = cur.fetchone()["middle"]
+    if middle is None:
+        return {"id": nid, "embedded": False, "results": []}
+    clauses, params = ["n.id <> %s"], [nid]
+    filters(query, clauses, params)
+    nearest = near(cur, middle, clauses, params, limit_param(query, 10))
+    rows = near_rows(cur, nearest, nearest, mcp)
+    cur.execute("SELECT to_id, array_agg(DISTINCT rel ORDER BY rel) AS rels FROM neighbor"
+                " WHERE from_id = %s AND to_id = ANY (%s::uuid[]) GROUP BY to_id", (nid, list(nearest)))
+    linked = {row["to_id"]: row["rels"] for row in cur.fetchall()}
+    return {"id": nid, "embedded": True, "results": [
+        {**rows[other], "similarity": round(similarity, 3), "linked": linked.get(other, [])}
+        for other, (similarity, _) in nearest.items() if other in rows]}
 
 
 def retag(cur, caller, query, body):
@@ -2898,7 +3190,8 @@ def requested_source(cur, ref):
             raise Fail(404, SOURCE_UNAVAILABLE) from None
         raise
     cur.execute("SELECT id, coalesce(body, '') AS steps FROM node WHERE id = %s AND kind = 'note'"
-                " AND deleted_at IS NULL AND NOT (props ? 'sources')", (nid,))
+                " AND deleted_at IS NULL AND NOT (props ? 'sources') AND props->'page'->>'format' IS DISTINCT FROM 'html'",
+                (nid,))
     row = cur.fetchone()
     if not row:
         raise Fail(404, SOURCE_UNAVAILABLE)
@@ -2924,7 +3217,8 @@ def current_source(cur, caller, nid):
     else:
         cur.execute("SELECT CASE WHEN n.id IS NOT NULL THEN coalesce(n.body, '') END AS steps"
                     " FROM task_checklist_source s LEFT JOIN node n ON n.id = s.note_id AND n.kind = 'note'"
-                    " AND n.deleted_at IS NULL AND NOT (n.props ? 'sources') WHERE s.task_id = %s", (nid,))
+                    " AND n.deleted_at IS NULL AND NOT (n.props ? 'sources')"
+                    " AND n.props->'page'->>'format' IS DISTINCT FROM 'html' WHERE s.task_id = %s", (nid,))
     return cur.fetchone()
 
 
@@ -3388,7 +3682,7 @@ def changes_after(cur, cursor, kinds, limit):
 MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MCP_BODY_LIMIT = 60000
 MCP_READ_BYTES = 64 * 1024
-MCP_READS = {"brain_show", "brain_item", "brain_wake", "brain_search", "brain_tasks", "brain_journal_list"}
+MCP_READS = {"brain_show", "brain_item", "brain_wake", "brain_search", "brain_like", "brain_tasks", "brain_journal_list"}
 MCP_TAGS = "CASE WHEN cardinality(n.tags) <= 128 AND octet_length(n.tags::text) <= 8192 THEN n.tags END AS tags"
 MCP_COLUMNS = (NODE_METADATA + f", left(n.body, {MCP_BODY_LIMIT + 1}) AS body, {MCP_TAGS},"
                " CASE WHEN octet_length(n.props::text) <= 16384 THEN n.props END AS props")
@@ -3440,6 +3734,10 @@ def mcp_tools(caller):
            "or a scheme:value identifier, e.g. task:20261201-151207 or doi:10.1000/x."}
     edge_key = {"type": "string", "description": "On contains, doc: followed by six ASCII digits orders a "
                 "note within its note or reference parent (e.g. doc:000010). No key on attached."}
+    page_from = {"type": "object", "required": ["url"], "additionalProperties": False, "properties": {
+        "url": {"type": "string"}, "provider": {"type": "string"}, "version": {"type": "string"}},
+        "description": "Where an html page is kept elsewhere, e.g. its claude.ai address. Adding a page from the "
+        "same url again updates its note instead of making a second one."}
     nullable_text = {"type": ["string", "null"]}
     repeat_help = ("Org interval (+1w, ++1d, .+1m), weekdays (tue,thu) "
                    f"or up to {brain_tasks.DATE_LIST_LIMIT} fixed dates (dates:2026-12-04,2026-12-18). "
@@ -3481,15 +3779,29 @@ def mcp_tools(caller):
         },
         {
             "name": "brain_search",
-            "description": "Search the owner's memories, notes, references, flashcards and tasks by words "
-            "and tags. Use this before answering anything that may have history, and before adding something "
-            "that may exist.",
+            "description": "Search the owner's memories, notes, references, flashcards and tasks by words, by "
+            "meaning and by tags: records that say the same in other words, or in another language, are found too "
+            "and marked [by meaning]; check that those fit. Use this before answering anything that may have "
+            "history, and before adding something that may exist.",
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
                 "query": {"type": "string", "description": QUERY_HELP},
                 "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session", "summary"})},
+                "by": {"type": "string", "enum": ["both", "words", "meaning"], "default": "both",
+                       "description": "words: only records that hold them. meaning: only nearness in meaning."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
             }},
             "annotations": {"title": "Search brain", **read_only},
+        },
+        {
+            "name": "brain_like",
+            "description": "The records nearest in meaning to one, nearest first, those already linked to it "
+            "marked. Use this to find what should be linked to a record and what says the same twice.",
+            "inputSchema": {"type": "object", "required": ["id"], "properties": {
+                "id": ref,
+                "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session", "summary"})},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
+            }},
+            "annotations": {"title": "Find records like one", **read_only},
         },
         {
             "name": "brain_show",
@@ -3517,7 +3829,9 @@ def mcp_tools(caller):
                            "Pass the revision and next_offset as offset to continue. Join chunks before "
                            "decoding props or tags as JSON. Text offsets count Unicode characters.",
             "inputSchema": {"type": "object", "required": ["id", "field"], "additionalProperties": False,
-                            "properties": {"id": ref, "field": {"type": "string", "enum": ["body", "props", "tags"]},
+                            "properties": {"id": ref, "field": {"type": "string", "enum": ["body", "props", "tags", "html"],
+                                                     "description": "html: the source of a note that is an HTML page; "
+                                                     "its body is the page's readable text."},
                                            "revision": {"type": "integer", "minimum": 1},
                                            "offset": {"type": "integer", "minimum": 0}}},
             "annotations": {"title": "Read one brain record field", **read_only},
@@ -3525,7 +3839,7 @@ def mcp_tools(caller):
         {
             "name": "brain_add",
             "description": "Record something new. memory: one durable fact, decision or preference (title "
-            "at most 280 bytes, short body). note: longer writing, ideas, summaries. task: prefer brain_task. "
+            "at most 280 bytes, short body). note: longer writing, ideas, summaries, in Markdown or as an HTML page. task: prefer brain_task. "
             "reference: a citable work (props: CSL-JSON). flashcard: a card for the owner's Anki (title: the "
             "question; props: front, back, optional extra and deck; it reaches Anki within 15 minutes). "
             "file: text or metadata pointing to a file, never a binary upload. "
@@ -3535,6 +3849,9 @@ def mcp_tools(caller):
                 "kind": {"type": "string", "enum": WRITABLE_KINDS},
                 "title": {"type": "string", "description": "One line: for a memory, the fact itself."},
                 "body": {"type": "string", "description": "Why it matters, how to apply it, the details."},
+                "html": {"type": "string", "description": "note only, instead of body: a whole HTML page with its "
+                         "scripts, kept as it is. The answer says what of it works only where it was made."},
+                "source": page_from,
                 "occurred_at": {"type": "string", "description": "When it happened, as an ISO timestamp with offset."},
                 "tags": {**tags, "description": "On a new item part, omit to copy all parent tags once; "
                          "give [] for an open part or a list to choose its own tags. " + tags["description"]},
@@ -3567,6 +3884,9 @@ def mcp_tools(caller):
                 "title": {"type": "string"},
                 "body": {"type": "string", "description": "Replaces the whole body. Refused for a record "
                          f"whose body is longer than brain_show shows ({MCP_BODY_LIMIT} characters)."},
+                "html": {"type": "string", "description": "Replaces the whole page of a note that is an HTML page, or "
+                         "makes a note one. Read the source first with brain_read_field html."},
+                "source": page_from,
                 "add_tags": {**tags, "description": "Tags to add." + hides},
                 "remove_tags": {"type": "array", "items": {"type": "string"},
                                 "description": "Tags to remove. One that hides the record is the owner's to remove."},
@@ -3746,8 +4066,8 @@ def mcp_tools(caller):
 def mcp_read_field(cur, args):
     fields = {"body": "coalesce(body, '')", "props": "props::text", "tags": "to_json(tags)::text"}
     field = args.get("field")
-    if not isinstance(field, str) or field not in fields:
-        raise Fail(400, "field must be body, props or tags")
+    if not isinstance(field, str) or field not in {*fields, "html"}:
+        raise Fail(400, "field must be body, props, tags or html")
     offset, revision = args.get("offset", 0), args.get("revision")
     if type(offset) is not int or not 0 <= offset <= 2**31 - 8192:
         raise Fail(400, "offset must be a nonnegative character position")
@@ -3756,6 +4076,9 @@ def mcp_read_field(cur, args):
     if offset and revision is None:
         raise Fail(400, "continue with the revision from the previous chunk")
     nid = find_node(cur, args.get("id"))
+    if field == "html":
+        row = page_html(cur, nid, revision, f"substring(p.html FROM {offset + 1} FOR 4097) AS text")
+        return field_chunk(row, offset)
     # Both branches run under RLS. Pin chunks to a revision even if the current
     # record is edited (or the caller loses clearance) between reads.
     select = f"SELECT revision, substring({fields[field]} FROM %s FOR 4097) AS text FROM "
@@ -3767,6 +4090,10 @@ def mcp_read_field(cur, args):
     row = cur.fetchone()
     if row is None:
         raise Fail(404, "no such record revision within your clearance")
+    return field_chunk(row, offset)
+
+
+def field_chunk(row, offset):
     text = row["text"]
     return json.dumps({"revision": row["revision"], "text": text[:4096],
                        "next_offset": offset + 4096 if len(text) > 4096 else None}, ensure_ascii=False)
@@ -3861,10 +4188,12 @@ def mcp_read_rows(cur, caller, name, args, start):
         yield 0, brain_format.wake(wake(cur, caller, query, {}), commands="mcp")
         return
     if name == "brain_search":
-        query = {key: [args[key]] for key in ("kind", "limit") if args.get(key) is not None}
+        query = {key: [args[key]] for key in ("kind", "limit", "by") if args.get(key) is not None}
         query["q"] = [args.get("query", "")]
-        rows = search(cur, caller, query, {}, mcp=True)["results"]
-        lines = (brain_format.results((row,)) for row in rows) if rows else ("nothing found",)
+        lines = brain_format.search_lines(search(cur, caller, query, {}, mcp=True))
+    elif name == "brain_like":
+        query = {key: [args[key]] for key in ("kind", "limit") if args.get(key) is not None}
+        lines = brain_format.like_lines(like(cur, caller, query, {}, args.get("id"), mcp=True))
     else:
         query = {key: [str(args[key])] for key in ("days", "from", "state", "tag") if args.get(key) is not None}
         if args.get("view", "agenda") == "agenda":
@@ -3952,6 +4281,8 @@ def mcp_call(cur, caller, name, args):
             raise Fail(400, "decks is a list of decks")
         return json_text(due(cur, caller, {"deck": decks, **{key: [args[key]] for key in ("limit", "new", "tz")
                                                              if args.get(key) is not None}}, {}))
+    if name in ("brain_add", "brain_edit"):
+        read_page(args)
     cur.execute("SELECT brain_change_lock()")
 
     def node_text(nid):
@@ -3959,7 +4290,8 @@ def mcp_call(cur, caller, name, args):
         return brain_format.node(record, body_limit=MCP_BODY_LIMIT)
 
     if name == "brain_add":
-        body = {key: args[key] for key in ("kind", "title", "body", "tags", "props", "force", "occurred_at") if key in args}
+        body = {key: args[key] for key in ("kind", "title", "body", "tags", "props", "force", "occurred_at",
+                                           "html", "source") if key in args}
         body["identifiers"] = []
         for ident in args.get("identifiers") or []:
             scheme, sep, value = str(ident).partition(":")
@@ -3973,12 +4305,12 @@ def mcp_call(cur, caller, name, args):
         body["links"] = links
         node = add_node(cur, caller, {}, body)
         text = node_text(node["id"]) if node["kind"] == "task" else brain_format.node(node, body_limit=MCP_BODY_LIMIT)
-        return "added:\n" + text + brain_format.inherited_tags(node)
+        return (node.get("imported") or "added") + ":\n" + text + brain_format.inherited_tags(node) + brain_format.warning(node)
     if name == "brain_edit":
         if args.get("expect_revision") is None:
             raise Fail(400, "expect_revision is required: the revision brain_show reported")
         body = {key: args[key] for key in ("title", "body", "add_tags", "remove_tags", "set_props", "unset_props",
-                                           "deleted", "expect_revision") if key in args}
+                                           "deleted", "expect_revision", "html", "source") if key in args}
         if "body" in body:
             shown_whole(cur, args.get("id"))
         edited = edit_node(cur, caller, {}, body, args.get("id"))
@@ -4074,6 +4406,8 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("POST", "/v1/zotero/items", save_zotero_item),
     ("GET", "/v1/nodes/{ref}", show),
     ("GET", "/v1/nodes/{ref}/history", history),
+    ("GET", "/v1/nodes/{ref}/like", like),
+    ("GET", "/v1/nodes/{ref}/html", show_html),
     ("PATCH", "/v1/nodes/{ref}", edit_node),
     ("POST", "/v1/edges", create_edge),
     ("POST", "/v1/edges/{ref}/retract", retract_edge),
@@ -4108,7 +4442,7 @@ NOTE_ROUTES = (titles, show, add_node, edit_node)
 # What a review client reads and writes: decks, cards, what is due and the reviews.
 REVIEW_ROUTES = (list_decks, deck_cards, list_cards, list_reviews, add_reviews, due)
 # The reads of several queries that see one snapshot (connect).
-SNAPSHOT_READS = (wake, zoom, recall, log_blocks, due)
+SNAPSHOT_READS = (search, like, wake, zoom, recall, log_blocks, due)
 
 
 def database_error(error):
@@ -4168,6 +4502,17 @@ class _SigninRelay:
             self.entries[key] = (until, None)
             return {"code": code}
 
+
+# A page is someone else's program. Were a browser to open this answer, it
+# would show the source, or save it, and run nothing.
+PLAIN_TEXT_HEADERS = (
+    ("Cache-Control", "no-store"),
+    ("Content-Disposition", "attachment"),
+    ("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Content-Type-Options", "nosniff"),
+)
 
 _SIGNIN_WIRE_LIMIT = 8192  # applies before any percent decoding or form parsing
 _SIGNIN_HEADERS = (
@@ -4284,20 +4629,30 @@ class Handler(BaseHTTPRequestHandler):
             raise Fail(403, "this token is for reviews: it is good for decks, cards and reviews")
         return caller
 
-    def raw_body(self):
+    def raw_body(self, path=None):
         """The request's body, read before anything is answered: an answer sent
         with the body unread leaves it on the connection, where it is read as
         the start of the next request. A body that cannot be read (too large,
-        no usable length) closes the connection instead."""
+        no usable length) closes the connection instead. A write to the
+        records may carry an HTML page (PATH), and is then larger than any
+        other request: of a caller who is not known, not even that is read."""
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if 0 <= length <= MAX_REQUEST and not self.headers.get("Transfer-Encoding"):
+        limit = MAX_REQUEST
+        if limit < length <= MAX_PAGE_REQUEST and path and not self.headers.get("Transfer-Encoding"):
+            handler = next((h for method, _, pattern, h in ROUTES if h in (add_node, edit_node)
+                            and method == self.command and pattern.fullmatch(path)), None)
+            if handler:
+                closing_already, self.close_connection = self.close_connection, True
+                self.caller(handler)
+                self.close_connection, limit = closing_already, MAX_PAGE_REQUEST
+        if 0 <= length <= limit and not self.headers.get("Transfer-Encoding"):
             return self.rfile.read(length) if length else b""
         self.close_connection = True
-        if length > MAX_REQUEST:
-            raise Fail(413, f"request larger than {MAX_REQUEST} bytes")
+        if length > limit:
+            raise Fail(413, f"request larger than {limit} bytes")
         raise Fail(411, "a request body needs a Content-Length")
 
     def body(self, raw):
@@ -4392,7 +4747,7 @@ class Handler(BaseHTTPRequestHandler):
         started = time.monotonic()
         status, label, route = 500, "-", "<unmatched>"
         try:
-            raw = self.raw_body()
+            raw = self.raw_body(url.path)
             if method == "GET" and url.path == "/v1/health":
                 status, route = 200, "/v1/health"
                 return self.reply(200, {"ok": True})
@@ -4411,6 +4766,8 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(url.query, keep_blank_values=handler in (read_item, due) or url.path == "/v1/journal")
             if "scope" in body or "scope" in query:
                 raise Fail(400, NO_SCOPE)
+            if handler in (add_node, edit_node):
+                read_page(body)
             session = (self.headers.get("X-Brain-Session") or "")[:200]
             with connect(self.server.config, handler in SNAPSHOT_READS) as conn, conn.transaction(), \
                     conn.cursor() as cur:
@@ -4433,7 +4790,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             status = 200
-            self.reply(200, result)
+            if isinstance(result, PlainText):
+                self._reply_bytes(200, "text/plain; charset=utf-8", result.encode(), PLAIN_TEXT_HEADERS)
+            else:
+                self.reply(200, result)
         except Fail as failure:
             status = failure.status
             self.reply(status, {"error": failure.message, **failure.details})
@@ -4480,15 +4840,33 @@ def make_server(config):
     server.config = config
     LISTEN_DATABASE["dsn"] = config["database"]
     HIDING.update(config["hiding"])
+    MEANING.clear()
+    if "meaning" in config:
+        MEANING["model"] = brain_meaning.Model(config["meaning"]["socket"])
     server.callers, server.oidc = load_callers(config)
     server.signin = _SigninRelay() if server.oidc is not None else None
     return server
+
+
+def meaning_worker(config):
+    """The thread that embeds the records (brain_meaning.Worker). It sees every
+    record, and answers nobody."""
+    @contextmanager
+    def transaction():
+        with connect(config) as conn, conn.transaction(), conn.cursor() as cur:
+            set_context(cur, config, SYSTEM_ACTOR, hiding_tags(config), "owner", "brain-meaning")
+            # What it writes can be made again: do not wait for the standby.
+            cur.execute("SET LOCAL synchronous_commit = local")
+            yield cur
+    return brain_meaning.Worker(MEANING["model"], transaction)
 
 
 def main():
     config = json.loads(Path(sys.argv[1]).read_text())
     migrate(config)
     server = make_server(config)
+    if MEANING:
+        meaning_worker(config).start()
     print(f"listening on {config['listen']['address']}:{config['listen']['port']}"
           f" with tokens {', '.join(c.label for c in server.callers.values())}", flush=True)
     server.serve_forever()
