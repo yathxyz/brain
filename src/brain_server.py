@@ -444,7 +444,8 @@ def node_id(value, name="id"):
 
 
 def parse_node_ref(value, name, *, batch=False):
-    """Check syntax without consulting the database; keep identifier case."""
+    """Check syntax without consulting the database; keep identifier case.
+    A task's number stands for its identifier."""
     if batch and not isinstance(value, str):
         raise Fail(400, f"{name} must be a node reference")
     text = str(value)
@@ -455,7 +456,13 @@ def parse_node_ref(value, name, *, batch=False):
         return text
     if re.fullmatch(r"[0-9a-fA-F]{8}", text):
         return text.lower()
-    return node_id(text, name)
+    if re.fullmatch(r"[0-9]{8}-[0-9]{6}", text):
+        return "task:" + text
+    try:
+        return str(uuid.UUID(text))
+    except ValueError:
+        raise Fail(400, f"{name} is not a record's id: give the whole id, its last 8 hex digits, a task's"
+                   " YYYYMMDD-HHMMSS, or an identifier as scheme:value") from None
 
 
 # Which of the records an identifier names comes first. Only a client: key may

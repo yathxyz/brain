@@ -89,6 +89,29 @@ def brain(service, cluster, tmp_path):
     return run
 
 
+def test_a_task_is_named_by_its_number_alone(api, brain):
+    task = api.ok("POST", "/v1/tasks", body={"title": "Shown by number", "tags": ["prv"]})
+    assert brain("show", task["number"]).stdout == brain("show", f"task:{task['number']}").stdout
+    brain("task", "done", task["number"], token="tasks")
+    assert json.loads(brain("--json", "show", task["number"]).stdout)["props"]["state"] == "done"
+    # A number tells no more of a hidden task than its identifier does.
+    hidden = brain("show", task["number"], token="chatbots", check=False)
+    assert hidden.returncode == 1
+    assert hidden.stderr == f"brain: no node with identifier task:{task['number']} within your clearance (HTTP 404)\n"
+
+
+@pytest.mark.parametrize("ref", ["20261220", "20261220-1947", "0198c", "notes"])
+def test_a_wrong_id_is_answered_with_the_forms_an_id_takes(brain, ref):
+    refused = brain("show", ref, check=False)
+    assert refused.returncode == 1
+    if len(ref) == 8:  # as the end of an id
+        assert f"no node {ref} within your clearance (HTTP 404)" in refused.stderr
+    else:
+        assert "YYYYMMDD-HHMMSS" in refused.stderr and "last 8 hex digits" in refused.stderr
+    refused = brain("zoom", ref, check=False)
+    assert refused.returncode == 1 and "is not a block" in refused.stderr and "like 16-31" in refused.stderr
+
+
 @pytest.fixture
 def editing(service, cluster, tmp_path):
     """editing(*args, write=TEXT, token=LABEL, **env) runs the command line on a terminal, with EDITOR as

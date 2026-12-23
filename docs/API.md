@@ -234,7 +234,10 @@ Everything is a node (`kind`, `title`, `body`, `props`, `tags`, `trust`,
 reference to a node is any of:
 
 - its id (a UUIDv7), or the last 8 hex digits of it when those are unique;
+- a task's number, `20261201-151207`, short for `task:20261201-151207`;
 - an identifier written `scheme:value`: `task:20261201-151207`, `org-id:…`, `doi:…`.
+
+Anything else is refused (400) with these forms.
 
 `occurred_at` is optional, including on tasks created by a general writer.
 Use `YYYY-MM-DDTHH:MM:SS`, optional 1–6 fractional digits, then `Z` or
