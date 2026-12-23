@@ -1038,7 +1038,7 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
                 direction = "to" if outgoing else "from"
                 raise Fail(409, f"duplicate link {direction} {ref}: {fields[0]} (key {fields[1]!r})")
     node = fetch_node(cur, nid)
-    if node["kind"] in ("note", "task") and (node["body"] or links):
+    if node["kind"] in ("note", "task") and (node["body"] or links or named):
         link_body(cur, caller, node, submitted=submitted_links, named=named)
     if inherited is not None:
         node["inherited_tags"] = inherited

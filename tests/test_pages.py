@@ -104,6 +104,9 @@ def test_links_in_a_page_become_edges(api):
     api.ok("PATCH", f"/v1/nodes/{held['id']}", body={"html": f'<a href="doi:10.1000/a(b)c">x</a>'})
     assert links(api, held["id"], "links_to") == ["Page paper"]
     assert paper["id"]
+    # A page that its scripts draw says nothing by itself, and still what it is related to.
+    drawn = add(api, f'<link rel="related" href="brain:{memory["id"]}"><script>draw()</script>', title="Drawn page")
+    assert not drawn["body"] and links(api, drawn["id"], "links_to") == ["Page memory"]
 
 
 def test_a_page_from_elsewhere_is_one_note(api):
