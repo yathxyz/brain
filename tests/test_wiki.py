@@ -128,6 +128,22 @@ def test_search(wiki, add):
     assert wiki.ask("/search").status == 200
 
 
+def test_an_excerpt_shows_no_addresses(wiki):
+    one = "01a2a532-ea0a-74b1-a05f-a54d416d5d4a"
+    assert brain_wiki.excerpt(f"begin with [the «watering»](brain:{one}). ## Areas - Drip «watering» ... {one}) - "
+                                f"[How long](brain:{one[:20]}") == "begin with the «watering». Areas - Drip «watering» ... - How long"
+    assert brain_wiki.excerpt("every day ([Moreau") == "every day (Moreau"
+    assert brain_wiki.excerpt("- [x] shut [ ] open a[1] (b)") == "- [x] shut [ ] open a[1] (b)"
+
+
+def test_hits_by_meaning_are_told_apart(wiki):
+    row = {"id": "01a2a532-ea0a-74b1-a05f-a54d416d5d4a", "kind": "note", "title": "Outage", "updated_at": "2026-12-23T10:00:00Z",
+           "snippet": "no light"}
+    page = brain_wiki.Wiki(wiki.config).found("power cut", [{**row, "by": "words"}, {**row, "by": "meaning"}])
+    assert "1 found for" in page and "1 more may be" in page and page.count("near in meaning") == 1
+    assert "Nothing found for" in brain_wiki.Wiki(wiki.config).found("power cut", [{**row, "by": "meaning"}])
+
+
 # --- what a record cannot do
 
 

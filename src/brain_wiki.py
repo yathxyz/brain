@@ -169,6 +169,14 @@ MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethr
 MARKDOWN.validateLink = lambda url: True
 
 
+def excerpt(text):
+    """A piece of a Markdown text without the addresses of its links and the
+    marks of its headings; the piece may begin or end within a link."""
+    text = re.sub(r"!?\[([^\[\]]*)\]\([^()\s]*\)?", r"\1", text)
+    text = re.sub(r"(^|\s)(?:brain:)?[0-9a-f-]{8,36}\)\s?", r"\1", text)
+    return re.sub(r"(^|\s)#{1,6}\s", r"\1", re.sub(r"!?\[([^\[\]]{2,}?)(?= \.\.\. |$)", r"\1", text))
+
+
 class Text:
     """Markdown from a record as HTML. LOOK_UP gives the address of the
     record a link name stands for, or None when the wiki cannot see it."""
@@ -485,12 +493,15 @@ class Wiki:
                          words=words)
 
     def found(self, words, rows, nav=""):
-        count = {0: "Nothing", 50: "The first 50"}.get(len(rows), len(rows))
-        main = [f"<h1>{count} found for “{e(words)}”</h1>", f'<nav class="links" aria-label="Kind">{nav}</nav>' if nav else ""]
+        near = sum(row.get("by") == "meaning" for row in rows)
+        count = "Nothing" if len(rows) == near else "The first 50" if len(rows) == 50 and not near else len(rows) - near
+        main = [f"<h1>{count} found for “{e(words)}”</h1>",
+                f"<p>{near} more may be about the same.</p>" if near else "",
+                f'<nav class="links" aria-label="Kind">{nav}</nav>' if nav else ""]
         for row in rows:
-            snippet = re.sub(r"«([^«»]*)»", r"<mark>\1</mark>", e(row.get("snippet") or ""))
-            main.append(f'<h2>{link(row)}</h2><p><small>{e(row["kind"])}, {self.day(row["updated_at"])}</small>'
-                        f'<br>{snippet}</p>')
+            snippet = re.sub(r"«([^«»]*)»", r"<mark>\1</mark>", e(excerpt(row.get("snippet") or "")))
+            main.append(f'<h2>{link(row)}</h2><p><small>{e(row["kind"])}, {self.day(row["updated_at"])}'
+                        f'{", near in meaning" if row.get("by") == "meaning" else ""}</small><br>{snippet}</p>')
         return "\n".join(main)
 
     def all(self, kind):
@@ -567,7 +578,8 @@ class Wiki:
         shown = {"image": f'<br><img src="{address}" alt="{e(node["title"])}">',
                  "video": f'<br><video src="{address}" controls preload="metadata"></video>',
                  "audio": f'<br><audio src="{address}" controls preload="metadata"></audio>'}.get((kind or "").split("/")[0], "")
-        return [*rows, ("File", f'<a href="{address}">open</a>, {size / 1e6:.1f} MB{shown}')]
+        size = f"{size / 1e6:.1f} MB" if size >= 1e5 else f"{size / 1e3:.1f} kB"
+        return [*rows, ("File", f'<a href="{address}">open</a>, {size}{shown}')]
 
     # --- the copy
 
