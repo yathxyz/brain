@@ -460,6 +460,52 @@ def test_a_record_hidden_while_the_copy_is_written(wiki, brain, add, monkeypatch
     assert "Hidden meanwhile" not in (wiki.server.wiki.folder / "current" / "index.json").read_text()
 
 
+def test_when_the_copy_is_written_anew(wiki, brain, add, monkeypatch):
+    program, note, other = brain_wiki.Wiki(wiki.config), add("note", "Copied note"), add("note", "Unrelated")
+    card = brain.ok("POST", "/v1/nodes", body={"kind": "flashcard", "title": "Copied card", "props": {"front": "a", "back": "b"}})
+    program.write_copy()
+    folder = program.folder / "current"
+    assert not (folder / program.copied(f"/r/{card['id']}")).exists()
+    assert program.copy_stands()
+    add("note", "One more")
+    brain.ok("PATCH", f"/v1/nodes/{other['id']}", body={"body": "changed"})
+    assert program.copy_stands()
+    with monkeypatch.context() as patched:
+        patched.setattr(program, "copy_hours", 0)
+        assert not program.copy_stands()
+    for change in ({"title": "Renamed note"}, {"tags": ["prv"]}):
+        brain.ok("PATCH", f"/v1/nodes/{note['id']}", body=change)
+        assert not program.copy_stands()
+        program.write_copy()
+        assert program.copy_stands()
+    brain.ok("PATCH", f"/v1/nodes/{other['id']}", body={"deleted": True})
+    assert not program.copy_stands()
+
+
+def test_a_task_that_waits(wiki, brain, add):
+    first, second = add("task", "Dig the ditch", state="todo"), add("task", "Lay the pipe", state="todo")
+    brain.ok("POST", "/v1/edges", body={"src": second["id"], "type": "waits_for", "dst": first["id"]})
+    page = lambda: main(wiki.ask(f"/r/task:{second['number']}"))  # noqa: E731
+    assert f'not yet: waits for <a href="/r/task:{first["number"]}">Dig the ditch</a>' in page()
+    brain.ok("PATCH", f"/v1/tasks/{first['id']}", body={"state": "done"})
+    assert "May start" not in page()
+
+
+@pytest.mark.parametrize("due", ["0001-01-01T00:00:00+00:00", "9999-12-31T23:59:00-12:00"])
+def test_a_time_at_the_edge_of_the_calendar(wiki, due):
+    for zone in ("America/New_York", "Asia/Tokyo"):
+        program = brain_wiki.Wiki({**wiki.config, "zone": zone})
+        assert program.when(due) and program.day(due)
+
+
+def test_a_file_that_begins_with_comments():
+    began = time.monotonic()
+    assert brain_wiki.media_type((b"<!---->" * 200)[:1023] + b"x") is None
+    assert brain_wiki.media_type(b"<!--" * 256) is None
+    assert brain_wiki.media_type(b"<!-- a -- b --> <!---->\n<svg xmlns='x'>") == "image/svg+xml"
+    assert time.monotonic() - began < 1
+
+
 def test_a_brain_that_repeats_itself(wiki, monkeypatch):
     monkeypatch.setattr(wiki.server.wiki.brain, "get", lambda *path, **query: {"results": [{"id": "a"}]})
     with pytest.raises(RuntimeError):

@@ -265,7 +265,7 @@ class Wiki:
         self.origin, self.start_id = config["origin"].rstrip("/"), config.get("start")
         self.zone, self.host = ZoneInfo(config.get("zone", "UTC")), config.get("host")
         self.roots = [os.path.realpath(root) for root in config.get("files", [])]
-        self.folder = Path(config["copy"]) if config.get("copy") else None
+        self.folder, self.copy_hours = Path(config["copy"]) if config.get("copy") else None, config.get("copyHours", 6)
         self.notice = ""
 
     # Where the words of a page come together.
@@ -303,7 +303,7 @@ class Wiki:
         return self.page("No such page", "<h1>No such page</h1><p>There is nothing here, or it is not shown in this "
                          'wiki. Search for it above, or go to the <a href="/">start page</a>.</p>', status=404)
 
-    def when(self, value, short=False):
+    def when(self, value, short=False, clock=True):
         """A date or time in brain's form, in the reader's zone."""
         try:
             if len(value) == 10:
@@ -311,15 +311,15 @@ class Wiki:
             else:
                 moment = datetime.fromisoformat(value)
                 moment = moment.astimezone(self.zone) if moment.tzinfo else moment
-                day, clock = moment.date(), f", {moment:%H:%M}"
-        except (TypeError, ValueError):
+                day, clock = moment.date(), f", {moment:%H:%M}" if clock else ""
+        except (TypeError, ValueError, OverflowError):
             return e(value)
         return f'<time datetime="{day}">{day.day} {day:%b}</time>' if short else \
             f'<time datetime="{day}">{day.day} {day:%B %Y}</time>{clock}'
 
     def day(self, value):
         """The day alone of an instant brain gives."""
-        return self.when(datetime.fromisoformat(value).astimezone(self.zone).date().isoformat())
+        return self.when(value, clock=False)
 
     def rows(self, rows, dated=None, late=()):
         """A list of records, each with its kind and the date DATED gives it; those in LATE are overdue."""
@@ -450,7 +450,11 @@ class Wiki:
 
     def task_fields(self, node):
         props = node["props"]
-        return [("State", e(props.get("state") or "todo")), ("Due", self.when(props.get("due"))),
+        waits = ", ".join(link({**task, "kind": "task"}) for task in node.get("waits_for", ())
+                          if not (task["finished"] or task["ahead"] or task["deleted_at"]))
+        may = {"wait": "not yet", "prepare": "not yet, only be prepared"}.get(node.get("may"))
+        return [("State", e(props.get("state") or "todo")),
+                ("May start", f"{may}: waits for {waits}" if may and waits else ""), ("Due", self.when(props.get("due"))),
                 ("Scheduled", self.when(props.get("scheduled"))), ("Priority", e(props.get("priority"))),
                 ("Repeats", e(props.get("recur"))), ("Waits for", e(props.get("waiting_on"))),
                 ("Closed", self.when(props.get("closed")))]
@@ -605,8 +609,20 @@ class Wiki:
         it, for a tag may be longer than a file's name can be."""
         return hashlib.sha256(unquote(path).encode()).hexdigest() + ".html"
 
+    def copy_stands(self):
+        """Whether the last copy will do: it is not old, and brain still
+        shows every record in it under the same title. That takes brain a
+        few questions, and the copy one for each record."""
+        try:
+            index = json.loads((self.folder / "current" / "index.json").read_text())
+        except (OSError, ValueError):
+            return False
+        shown = {(row["id"], row["title"]) for kind in LISTED for row in self.brain.every(kind)}
+        return 0 <= time.time() - index["at"] < self.copy_hours * 3600 \
+            and all((row["id"], row["title"]) in shown for row in index["rows"])
+
     def write_copy(self):
-        """Every page in a new folder, which then takes the old one's place.
+        """Every page but the cards' in a new folder, which then takes the old one's place.
         Nothing is carried over, so a record that was hidden or removed is
         gone. brain failing midway leaves the old copy as it is. Returns how
         many records there are, and the ids of those whose page failed: they
@@ -620,14 +636,15 @@ class Wiki:
 
         try:
             new.mkdir(parents=True)
-            rows = [row for kind in KINDS for row in self.brain.every(kind)]
+            began = time.time()
+            rows = [row for kind in LISTED for row in self.brain.every(kind)]
             index, files, failed = [], {}, []
             for path in ["/", "/all", *(f"/all/{kind}" for kind in LISTED),
                          *(f"/tag/{quote(tag, safe='')}" for tag in sorted({t for row in rows for t in row["tags"]}))]:
                 try:
                     keep(path, self.answer(path, {}))
                 except Missing:
-                    pass  # a tag that only cards carry has no page
+                    pass  # a tag gone since
             for row in rows:
                 try:
                     node = self.brain.node(row["id"])
@@ -644,7 +661,7 @@ class Wiki:
                     raise
                 except Exception:  # noqa: BLE001 - reported by main
                     failed.append(row["id"])
-            (new / "index.json").write_text(json.dumps({"notice": self.notice, "rows": index, "files": files}))
+            (new / "index.json").write_text(json.dumps({"at": began, "notice": self.notice, "rows": index, "files": files}))
             link_new = self.folder / "next"
             link_new.unlink(missing_ok=True)
             link_new.symlink_to(new.name)
@@ -682,7 +699,7 @@ def media_type(start):
         return "image/avif" if start[8:12] in (b"avif", b"avis") else "audio/mp4" if start[8:11] == b"M4A" else "video/mp4"
     if start[:4] == b"RIFF":
         return {b"WEBP": "image/webp", b"WAVE": "audio/wav"}.get(start[8:12])
-    if re.match(rb"(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*>\s*)?(?:<!--.*?-->\s*)*(?:<!DOCTYPE svg[^>]*>\s*)?<svg[\s>]", start, re.DOTALL):
+    if re.match(rb"(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*>\s*)?(?:<!--(?:(?!-->).)*-->\s*)*(?:<!DOCTYPE svg[^>]*>\s*)?<svg[\s>]", start, re.DOTALL):
         return "image/svg+xml"
     for begins, kind in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"),
                          (b"\x1aE\xdf\xa3", "video/webm"), (b"OggS", "audio/ogg"), (b"fLaC", "audio/flac"),
@@ -821,8 +838,11 @@ def main():
         Server(config).serve_forever()
     os.umask(0o077)
     began = time.monotonic()
+    wiki = Wiki(config)
     try:
-        count, failed = Wiki(config).write_copy()
+        if wiki.copy_stands():
+            return
+        count, failed = wiki.write_copy()
     except Down:
         raise SystemExit("brain is not answering: the copy stays as it was") from None
     print(f"copied {count} records in {time.monotonic() - began:.0f} s at {datetime.now(timezone.utc):%H:%M} UTC")

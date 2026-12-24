@@ -83,22 +83,30 @@ everything else, PDF and HTML included, is a download. Parts of a file can be
 asked for, so a film can be wound forward. An SVG picture is shown, and its
 scripts do not run.
 
+A hiding tag on a file record hides the record, not the file: another record
+that names the same path and has no such tag hands it out. So nothing private
+belongs in these folders.
+
 brain's backup holds the records, not these files: the folders need a backup
 of their own. There is no limit on size; 200 MB a file is a sensible most.
 
 ## The copy
 
-`brain-wiki copy` writes every page the wiki can show into a new folder and
-then puts it in the old one's place. The server shows it, with a line that
+`brain-wiki copy` writes every page the wiki can show, but for flashcards,
+into a new folder and then puts it in the old one's place. The server shows it, with a line that
 says so and from when it is, only while brain cannot be reached or fails
 (5xx), never when brain refuses. Search then finds titles only; files are
 still read from their folder.
 
-It is written anew every 15 minutes (`copyEvery`). **So a record that is
-hidden or removed can be in the copy for up to that long, and longer while
-brain is down or the copy fails.** To be rid of it at once, start
-`brain-wiki-copy.service`, or delete `/var/lib/brain-wiki`. Leave that folder
-out of backups: it would keep there what was removed here.
+Every 15 minutes (`copyEvery`) the job reads brain's lists of titles and
+writes the copy anew if a record in it is no longer there or has another
+title, and otherwise when it is six hours old (`copyHours`), for that asks
+brain for every record. **So a record that is hidden or removed can be in the
+copy for up to 15 minutes, and longer while brain is down or the copy fails;
+what was only taken out of a text, for up to six hours.** To be rid of the
+first at once, start `brain-wiki-copy.service`; of the second, delete
+`/var/lib/brain-wiki` before. Leave that folder out of backups: it would keep
+there what was removed here.
 
 ## Settings
 
@@ -113,4 +121,4 @@ The module writes them. By hand, a JSON file:
 | `start` | id of the start note |
 | `zone` | time zone of the dates |
 | `host`, `files` | this host as file records name it, and the folders files may come from |
-| `copy` | the folder of the copy |
+| `copy`, `copyHours` | the folder of the copy, and how old it may become |

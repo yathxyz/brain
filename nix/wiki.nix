@@ -18,6 +18,7 @@
       tokenFile = "/run/credentials/${unit}.service/token";
       proxySecretFile = "/run/credentials/${unit}.service/proxy-secret";
       copy = "/var/lib/brain-wiki";
+      copyHours = cfg.copyHours;
     });
   confined = {
     User = "brain-wiki";
@@ -123,7 +124,12 @@ in {
     copyEvery = lib.mkOption {
       type = lib.types.str;
       default = "15min";
-      description = "How often the copy is written anew: also the longest a record hidden or removed stays in it.";
+      description = "How often the copy is looked at, and written anew when a record in it was hidden, removed or renamed: also the longest such a record stays in it.";
+    };
+    copyHours = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 6;
+      description = "How old the copy may become, in hours, before it is written anew in any case. That asks brain for every record.";
     };
     after = lib.mkOption {
       type = lib.types.listOf lib.types.str;
