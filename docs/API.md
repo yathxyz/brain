@@ -406,7 +406,8 @@ refused, dry_run}`: `unchanged` already read so; `refused` are not the
 caller's to change and are left alone (a record trusted above the caller
 that is not a task; a projected note, whose tags are its file's, §11; a
 line of the memory log, §13).
-With `dry_run` nothing is written and the counts say what would be.
+With `dry_run` nothing is written, the counts say what would be, and what
+the change would be refused for is answered the same way.
 Removing a hiding tag takes owner trust (403).
 
 `/v1/titles` is for choosing a node by name as the name is typed, where
