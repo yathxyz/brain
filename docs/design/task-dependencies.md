@@ -53,6 +53,22 @@ None of them stops a worker that is already running. That part is ours.
   hidden by two different tags, a writer cleared for one could break this
   for a task hidden by the other, and brain could not say so without telling.
 
+## Finished, but not read yet
+
+An agent that finishes leaves a closing record: a note tagged
+`closing-record`, linked `about` its project's task. Until the owner has
+acknowledged it (`brain catchup --ack ID`), that task is blocked, and what waits
+for it is not free, though the task be done. So the next agent does not build
+on work whose outcome the owner has not seen. Any live note with the tag
+and the link does this; one command, or deleting the note, ends it.
+An agent can take the tag or the link off its note too; brain records who did,
+as when it marks a blocker done. The records
+there when this came (0.25) count as acknowledged.
+
+A caller who may not see the record is not blocked by it and not told. Waits
+never meet this case, as one that would is refused; a note may be hidden
+where its task is open.
+
 ## Who may do what
 
 Anyone who works on tasks may set a wait. Taking one away, or letting a

@@ -48,6 +48,8 @@ TOKENS = {
                     "clearance": ["prv"], "trust": "agent", "notes": True},
     "reviews": {"actor": {"kind": "agent", "name": "reviewer@test"}, "clearance": ["prv"], "trust": "agent",
                 "reviews": True},
+    "acknowledge": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv"], "trust": "owner",
+                    "acknowledge": True},
 }
 
 

@@ -186,7 +186,9 @@ def test_reserving_date_list_exhaustion_does_not_trust_legacy_props(cluster, tmp
     }
 
 
-def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path):
+def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path, monkeypatch):
+    # The service of now on tables of then, which have no closing records to ask for (020).
+    monkeypatch.setattr(brain_server, "unread_records", lambda cur, ids: {})
     db = "brain_before_time_ids"
     cluster["psql"](f"CREATE DATABASE {db} OWNER brain")
     cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)
@@ -301,7 +303,8 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
         assert [r["name"] for r in cur.fetchall()] == before + ["012-task-time-ids.sql", "013-memory-log.sql",
                                                                   "014-card-reviews.sql", "015-memory-tree.sql",
                                                                   "016-retry-keys.sql", "017-embeddings.sql",
-                                                                  "018-html-pages.sql", "019-task-waits.sql"]
+                                                                  "018-html-pages.sql", "019-task-waits.sql",
+                                                                  "020-catching-up.sql"]
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None
     listening = dict(brain_server.LISTEN_DATABASE)

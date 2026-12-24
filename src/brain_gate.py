@@ -55,5 +55,4 @@ def refusal(task, tool, given):
             return None
         rest = ("Until then you can read, answer messages, use brain, and commit what you have; do not get round this."
                 " Say that you are blocked and stop.")
-    return (f"{task['title']} {brain_format.waits(task)}. {rest} Only the owner can let it go ahead"
-            f" (brain --owner task go-ahead {brain_format.record_ref(task)} --why ...).")
+    return f"{task['title']} {brain_format.waits(task)}. {rest} {brain_format.freed_by(task)}"

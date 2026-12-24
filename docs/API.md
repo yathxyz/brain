@@ -328,7 +328,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions, then what waits for another task |
 | `GET /v1/tasks/waits` | open tasks that wait for another (§5) |
 | `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
-| `GET /v1/catchup?new=1&kind=&limit=&before=&after=` | what changed, newest first, and what of it is new to the owner (§6) |
+| `GET /v1/catchup?new=1&kind=&tag=&limit=&before=&after=` | what changed, newest first, and what of it is new to the owner (§6) |
 | `POST /v1/catchup/seen` | the owner has caught up to a cursor (§6) |
 | `POST /v1/catchup/acknowledged` | the owner has read an agent's closing record (§6) |
 | `POST /v1/log/lines` | add a line to the memory log (§13) |
@@ -682,15 +682,22 @@ and designed meanwhile, not built). A wait that would close a circle is a
 409 that names the tasks on the way round.
 
 Every full task in an answer carries `waits_for`, a list of `{edge_id, since, id,
-number, title, state, deleted_at, part_of, prepare, why, finished, ahead}`,
+number, title, state, deleted_at, part_of, prepare, why, finished, ahead, unread}`,
 and `may`, computed as it is read: `go`, `prepare` or `wait`. `finished` is true
 when the other task is `done` or, repeating, was completed since the wait was
-set; cancelled or deleted it is not. Skipping one occurrence of a
+set, and its `unread` is empty; cancelled or deleted it is not. Skipping one occurrence of a
 repeating task counts as completing it, as it does for its dates. `part_of` is the title of the task that
 contains it. `GET /v1/tasks/waits` returns `tasks`: every open task that waits
 for another, with these fields.
 
-Making a task `next` while it may only `wait` is a 409 with `waits_for`.
+`unread` (0.25), on the task and on each task it waits for, lists the closing
+records about it that the owner has not acknowledged (§6, Catching up), each
+`{id, title, since}`. While the task's own is not empty, `may` is `wait`; no
+`goes_ahead_of` passes that, only the owner's acknowledgement. It lists what
+the caller may see: a hidden closing record neither shows in it nor holds the
+task for a caller not cleared for it.
+
+Making a task `next` while it may only `wait` is a 409 with `waits_for` and `unread`.
 Any other change to it goes through. The answer to a change that completes a
 task lists in `freed` the open tasks that may start because of it.
 
@@ -834,7 +841,8 @@ catchup`), MCP (`brain_changes`) and any page show this one answer:
 ```
 
 - `new=1` lists only what is new to the owner; `kind=note,task` only those
-  kinds; `limit` is 1 to 200, 50 without it. An answer stops at 64 KiB, so
+  kinds; `tag=NAME` only records that carry this tag now; together, all of
+  them hold. `limit` is 1 to 200, 50 without it. An answer stops at 64 KiB, so
   it can hold fewer entries than `limit`: go by `more`.
 - `cursor` is the newest write the answer accounts for. Ask with `after` that
   cursor for what came since. For the next page back, repeat the request
@@ -886,6 +894,14 @@ the record is new again until acknowledged once more; other changes
 (tags, props) leave it acknowledged. Sending it again changes nothing.
 The records there at the upgrade to 0.25 count as acknowledged, and the
 position begins at the newest write of that moment.
+
+**A closing record holds its project's task.** An agent links its closing
+record to the task with an edge `about`, from the note to the task, for
+example `brain add note "Engine is built" -t closing-record --link
+about:project:engine`. While a live note with the tag and the link is not
+acknowledged, the task may only `wait` and the tasks that wait for it stay
+held, though it be done (§5, Tasks that wait for other tasks). Acknowledging or
+deleting the note frees them.
 
 Neither the position nor an acknowledgement is a write to a record: they
 appear in no list, feed or history. Everything follows the feed's clearance:
