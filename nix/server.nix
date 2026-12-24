@@ -303,8 +303,6 @@ in {
         UMask = "0007";
         MemoryMax = "1500M";
         MemorySwapMax = 0;
-        CPUWeight = 20;
-        Nice = 10;
         CapabilityBoundingSet = [""];
         InaccessiblePaths = ["-/run/postgresql"];
         LockPersonality = true;
