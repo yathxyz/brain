@@ -1,4 +1,4 @@
-# brain API (0.23)
+# brain API (0.25)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -114,8 +114,16 @@ A token declared with `reviews = true` (0.19.1) is for a review client
 membership, nodes, edges, tasks, MCP and CalDAV. Clearance holds as for
 any token: it sees and reviews only the cards its clearance reaches.
 
-A token has at most one of `projector`, `readOnly`, `tasks`, `notes` and
-`reviews`: brain refuses to start with a token that has two, and the
+A token declared with `acknowledge = true` (0.25) is for a button that
+acknowledges closing records (§6) and nothing else: it is good for
+`POST /v1/catchup/acknowledged` and refused (403) on every other route,
+every read, `POST /v1/catchup/seen`, MCP and CalDAV included. It needs
+`trust = "owner"`, without which brain refuses to start, and its `actor` is
+who acknowledged. Any reference but a live closing record within its
+clearance answers the same 404, whether a record is there or not.
+
+A token has at most one of `projector`, `readOnly`, `tasks`, `notes`,
+`reviews` and `acknowledge`: brain refuses to start with a token that has two, and the
 NixOS module refuses to build one.
 
 ### Provider access tokens (0.16)
@@ -320,6 +328,9 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions, then what waits for another task |
 | `GET /v1/tasks/waits` | open tasks that wait for another (§5) |
 | `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
+| `GET /v1/catchup?new=1&kind=&limit=&before=&after=` | what changed, newest first, and what of it is new to the owner (§6) |
+| `POST /v1/catchup/seen` | the owner has caught up to a cursor (§6) |
+| `POST /v1/catchup/acknowledged` | the owner has read an agent's closing record (§6) |
 | `POST /v1/log/lines` | add a line to the memory log (§13) |
 | `GET /v1/log/blocks`, `POST /v1/log/blocks` | the compressions due, the next one's prompt; answer one (§13) |
 | `POST /v1/log/redo` | drop a summary and those above it, to compress them again (§13) |
@@ -802,6 +813,86 @@ first, each node once with its state now, and the cursor to ask from next:
   `011-change-clearance.sql`, only fully cleared readers can replay them:
   no old endpoint tags were saved.
 
+### Catching up (0.25)
+
+The feed above is for programs that keep a copy: oldest first, each node
+once, links included. `GET /v1/catchup` is for a person: newest first, one
+entry for each **write** to a record, each as that write left it, so that a
+task shows as `created` and later as `done`. The command line (`brain
+catchup`), MCP (`brain_changes`) and any page show this one answer:
+
+```json
+{"changes": [{"cursor": "19102", "at": "2026-12-24T14:21:51Z", "op": "changed", "done": true, "new": true,
+              "by": {"actor": "agents@example", "owner": false},
+              "node": {"id": "…", "number": "20261224-142151", "kind": "task", "title": "…",
+                       "tags": ["home"], "state": "done", "excerpt": "…"}},
+             {"cursor": "19100", "at": "…", "op": "created", "done": false, "new": true,
+              "by": {"actor": "agents@example", "owner": false},
+              "node": {"id": "…", "number": null, "kind": "note", "title": "…", "tags": ["closing-record"],
+                       "state": null, "excerpt": "…", "acknowledged": null}}],
+ "cursor": "19102", "more": true, "seen": {"cursor": "19000", "at": "2026-12-23T20:00:00Z"}}
+```
+
+- `new=1` lists only what is new to the owner; `kind=note,task` only those
+  kinds; `limit` is 1 to 200, 50 without it. An answer stops at 64 KiB, so
+  it can hold fewer entries than `limit`: go by `more`.
+- `cursor` is the newest write the answer accounts for. Ask with `after` that
+  cursor for what came since. For the next page back, repeat the request
+  with `before` the last entry's cursor while `more` is true. The `cursor`
+  to keep is the **first** page's.
+- `op` is `created`, `changed`, `deleted` or `restored`. `done` is true for
+  the write that moved a task to the state `done`. Cancelling is a change
+  to the state `cancelled`; completing a repeating task moves its dates and
+  leaves it open, so neither is `done`.
+- `by.owner` is whether the write came with the owner's trust, stored with
+  each write since 0.25. For an older write it is true where its trust
+  follows from the record's (its creation, any change to a record other than
+  a task) and false where it cannot be told. `by.actor` is `null` for an actor
+  hidden from the caller.
+- `title`, `tags`, `state` and `excerpt` (the first 300 characters of the
+  body, `""` without one) are those of that write. A deleted record's entries
+  give what the feed gives, its title and tags as they are now, and no
+  excerpt; so do writes whose version was not kept (notes, 0.4 to 0.10).
+  `tags` is `null` when they are too many to show.
+- Session messages and the memory log are never listed, coding sessions
+  (`brain import`) only with `kind=session`, and brain's own writes (an
+  upgrade that retags records) not at all. An import of notes or tasks one
+  by one looks like any other writing and is listed.
+
+**What is new.** brain keeps one position for the owner: how far they have
+caught up, and when they said so. It is `seen`, `null` until first set. A
+write after it is `new`. Reading never moves it, in any interface.
+`POST /v1/catchup/seen` with `{"cursor": "19102"}` does, and answers
+`{"seen": {"cursor", "at"}}`. Send the `cursor` of the list the owner was
+shown, once they were shown all of it, not a newer one. The position never
+moves back: an older cursor, from a page left open, changes nothing. A cursor
+brain has not reached is refused (400). Moving it takes owner trust and
+clearance for every hiding tag declared but the memory log's (403
+otherwise), since it covers every write, those hidden from a lesser
+token too.
+
+**Closing records.** An agent that finishes leaves a note tagged
+`closing-record`. The owner acknowledges each by itself; the position does
+not. On a live one `node.acknowledged` is `{"at": "…"}` or `null` (the key is
+absent on every other record). While it is `null`, the record's newest write
+is `new`, however old, and its earlier writes are not, so it is listed as new
+once. `POST /v1/catchup/acknowledged` with `{"id": REF}` acknowledges it and
+answers `{"id", "at"}`, nothing more; it takes owner trust (403
+otherwise). Anything but a live closing record within clearance answers 404.
+With `cursor`, that of the list the owner was shown, a record written to
+since is refused (409) and should be shown again.
+An acknowledgement is of the text: when the title or body changes afterwards,
+the record is new again until acknowledged once more; other changes
+(tags, props) leave it acknowledged. Sending it again changes nothing.
+The records there at the upgrade to 0.25 count as acknowledged, and the
+position begins at the newest write of that moment.
+
+Neither the position nor an acknowledgement is a write to a record: they
+appear in no list, feed or history. Everything follows the feed's clearance:
+a write is listed only to a caller cleared for the record now and at that
+write. `seen.cursor` is, for each caller, the last write it can see up to the
+position, so it never tells of a hidden one.
+
 ## 7. MCP
 
 `POST /mcp`, JSON-RPC over Streamable HTTP, JSON answers only. Tools:
@@ -809,7 +900,8 @@ first, each node once with its state now, and the cursor to ask from next:
 `brain_link`, `brain_tasks` (agenda or list), `brain_task` (add or change
 one), `brain_task_batch` (the structured list of §5, not command lines),
 `brain_item`, `brain_journal_add`, `brain_journal_list` (§12), `brain_read_field`,
-and `brain_decks`, `brain_due` and `brain_review` (§14), which answer in JSON.
+`brain_changes` (`GET /v1/catchup` of §6, with `new` a boolean; it reads only, no tool moves the
+owner's position or acknowledges), and `brain_decks`, `brain_due` and `brain_review` (§14); these four answer in JSON.
 The single task tool declares `body`, `state`, `priority`, `due`, `scheduled`,
 `recur` and `waiting_on` as strings. Only the batch tool also accepts `null`
 in its schema for those fields.
