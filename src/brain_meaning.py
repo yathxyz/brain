@@ -38,13 +38,11 @@ NOT_EMBEDDED = ("message", "line", "block")
 TEXT_LIMIT = 100_000
 PART = 1200
 
-QUERY_SECONDS = 3  # how long a search waits for the model
+QUERY_SECONDS = 5  # how long a search waits for the model
 WORK_SECONDS = 60  # how long the worker does
 BREAK_SECONDS = 15  # how long searches leave a model alone that did not answer
 POLL_SECONDS = 15  # how often the worker looks for new and changed records
 POSTPONE_SECONDS = 600  # when it tries a record again that the model broke off on
-RECORDS = 16  # how many records it reads at a time
-TEXTS = 4  # how many parts it sends at a time
 
 
 def searchable_text(node):
@@ -185,8 +183,9 @@ class Worker(threading.Thread):
     """Embeds the records that have no vectors: new ones, those the database
     dropped the vectors of because their text changed, and at first all. The
     last written come first, so what is new is soon found while the rest waits.
-    After each request it rests as long as the request took. All it knows is
-    in the database, so it may stop anywhere."""
+    The model takes texts in turn, and a search has to wait for those before
+    it: so the worker sends one part at a time, and after each it rests as long
+    as that took. All it knows is in the database, so it may stop anywhere."""
 
     def __init__(self, model, transaction):
         """TRANSACTION gives a cursor that sees and writes every record."""
@@ -210,7 +209,7 @@ class Worker(threading.Thread):
                 if not prepared:
                     self.drop_others()
                     prepared = True
-                count = self.step()
+                dealt = self.step()
                 if self.trouble:
                     self.say("the model answers again")
                     self.trouble = None
@@ -220,9 +219,9 @@ class Worker(threading.Thread):
                 if trouble != self.trouble:
                     self.say(f"waiting, {trouble}")
                     self.trouble = trouble
-                count = 0
-            done += count
-            if not count:
+                dealt = False
+            done += dealt
+            if not dealt:
                 if done:
                     self.say(f"embedded {done} records, none waiting")
                     done = 0
@@ -233,7 +232,7 @@ class Worker(threading.Thread):
             cur.execute("DELETE FROM embedding WHERE model <> %s", (MODEL,))
 
     def step(self):
-        """Embed the next few records that wait; how many it dealt with."""
+        """Embed the record written last of those that wait; whether there was one."""
         now = time.monotonic()
         self.postponed = {nid: until for nid, until in self.postponed.items() if until > now}
         with self.transaction() as cur:
@@ -241,40 +240,39 @@ class Worker(threading.Thread):
                 "SELECT n.id, n.kind, n.title, n.body, n.props, n.revision FROM node n"
                 " WHERE n.deleted_at IS NULL AND n.kind <> ALL (%s) AND n.id <> ALL (%s::uuid[])"
                 " AND NOT EXISTS (SELECT FROM embedding e WHERE e.node_id = n.id AND e.model = %s)"
-                " ORDER BY n.updated_at DESC, n.id LIMIT %s",
-                (list(NOT_EMBEDDED), list(self.postponed), MODEL, RECORDS))
-            rows = cur.fetchall()
-        for row in rows:
-            if self.stopped.is_set():
-                break
-            try:
-                vectors = self.vectors(documents(row))
-            except Broken:
-                # This record may be what broke it: the others go first next time.
-                self.postponed[row["id"]] = time.monotonic() + POSTPONE_SECONDS
-                raise
-            self.store(row, vectors)
-        return len(rows)
+                " ORDER BY n.updated_at DESC, n.id LIMIT 1",
+                (list(NOT_EMBEDDED), list(self.postponed), MODEL))
+            row = cur.fetchone()
+        if row is None:
+            return False
+        vectors = []
+        try:
+            for text in documents(row):
+                began = time.monotonic()
+                vectors.append(self.vector(text))
+                self.stopped.wait(time.monotonic() - began)
+                if self.stopped.is_set():
+                    return False
+        except Broken:
+            # This record may be what broke it: the others go first next time.
+            self.postponed[row["id"]] = time.monotonic() + POSTPONE_SECONDS
+            raise
+        if not self.store(row, vectors):
+            # One that is changed again and again must not hold up the others:
+            # they have as long as this took.
+            ended = time.monotonic()
+            self.postponed[row["id"]] = ended + (ended - now)
+        return True
 
-    def vectors(self, texts):
-        out = []
-        for start in range(0, len(texts), TEXTS):
-            began = time.monotonic()
-            some = texts[start:start + TEXTS]
-            try:
-                out += self.model.embed(some, WORK_SECONDS)
-            except Refused:
-                out += [self.shortened(text) for text in some]
-            self.stopped.wait(time.monotonic() - began)
-        return out
-
-    def shortened(self, text):
-        """The vector of as much of TEXT as the model takes: a part in a rare
-        script can be more tokens than fit. None when it takes nothing of it."""
-        while len(text) > 100:
+    def vector(self, text):
+        """The vector of TEXT, or of as much of it as the model takes: a part in
+        a rare script can be more tokens than fit. None when it takes nothing of it."""
+        while True:
             try:
                 return self.model.embed([text], WORK_SECONDS)[0]
             except Refused:
+                if len(text) <= 100:
+                    break
                 text = text[:len(text) // 2]
         try:
             self.model.embed(["text"], WORK_SECONDS)
@@ -283,13 +281,16 @@ class Worker(threading.Thread):
         return None
 
     def store(self, row, vectors):
+        """Whether the record still said what the vectors were made from."""
         with self.transaction() as cur:
             # The lock keeps the text as it was read until the vectors are in;
             # a change that waits for it then drops them (migration 017).
             cur.execute("SELECT FROM node WHERE id = %s AND revision = %s AND deleted_at IS NULL FOR SHARE",
                         (row["id"], row["revision"]))
-            if cur.fetchone() is not None:
-                # A record that says nothing gets one empty row, to be asked about no more.
-                cur.executemany(
-                    "INSERT INTO embedding (node_id, model, part, vec) VALUES (%s, %s, %s, %s::vector)",
-                    [(row["id"], MODEL, part, vector) for part, vector in enumerate(vectors or [None])])
+            if cur.fetchone() is None:
+                return False
+            # A record that says nothing gets one empty row, to be asked about no more.
+            cur.executemany(
+                "INSERT INTO embedding (node_id, model, part, vec) VALUES (%s, %s, %s, %s::vector)",
+                [(row["id"], MODEL, part, vector) for part, vector in enumerate(vectors or [None])])
+        return True
