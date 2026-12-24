@@ -121,6 +121,8 @@ def node(record, history=(), body_limit=None):
     ]
     if record["revision"] > 1:
         lines.append(f"  updated   {record['updated_at']} by {record['updated_by_title']}")
+    if held := waits(record):
+        lines.append(f"  {held}")
     if record.get("occurred_at"):
         lines.append(f"  occurred  {record['occurred_at']}")
     if record.get("deleted_at"):
@@ -354,6 +356,68 @@ def due(out):
     return "\n".join(lines)
 
 
+def wait_label(wait):
+    """What is waited for, a milestone with the task it is part of, and why it will not come if so."""
+    title = wait["title"] or "(untitled)"
+    lost = " (deleted)" if wait["deleted_at"] else " (cancelled)" if wait["state"] == "cancelled" else ""
+    return (f"{wait['part_of']}: {title}" if wait["part_of"] else title) + lost
+
+
+def waits(task):
+    """What a task waits for in words: `waits for X, Y`, or nothing when it is free."""
+    holding = [wait for wait in task.get("waits_for") or () if not wait["finished"] and wait["ahead"] is None]
+    labels = {soft: ", ".join(wait_label(wait) for wait in holding if wait["prepare"] == soft) for soft in (False, True)}
+    parts = [f"waits for {labels[False]}"] if labels[False] else []
+    if labels[True]:
+        parts.append(f"may prepare, not build, until {labels[True]}")
+    return "; ".join(parts)
+
+
+def tree(tasks, only=None):
+    """The waits of TASKS (GET /v1/tasks/waits) as a tree: what hangs below a
+    task becomes free when that is done. ONLY keeps the part around one task id."""
+    known, below, above = {}, {}, {}
+    for task in tasks:
+        known[task["id"]] = task
+        for wait in task["waits_for"]:
+            if not wait["finished"]:
+                known.setdefault(wait["id"], wait)
+                below.setdefault(wait["id"], []).append((task, wait))
+                above.setdefault(task["id"], []).append(wait)
+    keep = set(known)
+    if only is not None:
+        keep, reached = set(), [only]
+        while reached:
+            nid = reached.pop()
+            if nid not in keep:
+                keep.add(nid)
+                reached += [task["id"] for task, _ in below.get(nid, ())] + [wait["id"] for wait in above.get(nid, ())]
+    # A milestone is named with its project wherever it is drawn.
+    labels = {nid: record["title"] or "(untitled)" for nid, record in known.items()}
+    labels.update((wait["id"], wait_label(wait)) for waits_ in above.values() for wait in waits_)
+    lines, drawn = [], set()
+
+    def draw(nid, first, rest, note):
+        repeated = nid in drawn and nid in below
+        lines.append(f"{first}{record_ref(known[nid])}  {labels[nid]}  {note}" + ("  (drawn above)" if repeated else ""))
+        if repeated:
+            return
+        drawn.add(nid)
+        children = below.get(nid, ())
+        for i, (task, wait) in enumerate(children):
+            last = i == len(children) - 1
+            how = (f"goes ahead: {wait['ahead']}" if wait["ahead"] is not None
+                   else "may prepare, not build" if wait["prepare"] else "waits")
+            others = [labels[other["id"]] for other in above[task["id"]] if other["id"] != nid and other["ahead"] is None]
+            draw(task["id"], rest + ("└─ " if last else "├─ "), rest + ("   " if last else "│  "),
+                 how + (f", also for {', '.join(others)}" if others else ""))
+
+    for nid in below:
+        if nid in keep and nid not in above:
+            draw(nid, "", "", known[nid]["state"])
+    return "\n".join(lines)
+
+
 def task_line(task):
     """task:20261201-151207 [A] next   Title  due 2026-10-20  waiting on X  :tag:tag:  by Claude"""
     if task.get("projected"):
@@ -371,8 +435,11 @@ def task_line(task):
         parts.append(f" repeats {props['recur']}")
     if props.get("waiting_on"):
         parts.append(f"  waiting on {props['waiting_on']}")
+    if held := waits(task):
+        parts.append(f"  {held}")
     made_by = f"  by {task['created_by_title']}" if task["trust"] != "owner" and task.get("created_by_title") else ""
-    return " ".join(parts) + tag_list(task) + made_by + warning(task)
+    freed = "".join(f"\n  now free: {record_ref(other)}  {other['title']}" for other in task.get("freed", ()))
+    return " ".join(parts) + tag_list(task) + made_by + warning(task) + freed
 
 
 def task_batch(out):
@@ -408,7 +475,11 @@ def agenda_lines(out):
         yield "Next actions"
         for task in out["next"]:
             yield "  " + task_line(task)
-    if not (out["overdue"] or out["dated"] or out["next"]):
+    if out["waiting"]:
+        yield "Waiting for other tasks"
+        for task in out["waiting"]:
+            yield "  " + task_line(task)
+    if not (out["overdue"] or out["dated"] or out["next"] or out["waiting"]):
         yield f"nothing due or scheduled in the {out['days']} days from {out['from']}"
 
 

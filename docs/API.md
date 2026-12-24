@@ -317,7 +317,8 @@ nothing by omission. A whole list may add a hiding tag.
 | `POST /v1/tasks` | add a task |
 | `PATCH /v1/tasks/{ref}` | change a task |
 | `POST /v1/tasks/batch` | add, change and complete tasks in order, all or none (§5) |
-| `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions |
+| `GET /v1/agenda?from=&days=&tag=&projections=1` | overdue, then by day, then next actions, then what waits for another task |
+| `GET /v1/tasks/waits` | open tasks that wait for another (§5) |
 | `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
 | `POST /v1/log/lines` | add a line to the memory log (§13) |
 | `GET /v1/log/blocks`, `POST /v1/log/blocks` | the compressions due, the next one's prompt; answer one (§13) |
@@ -659,6 +660,46 @@ oversized batches before reading any task body from a file or stdin or sending t
 `--dry-run` and `--client-id PREFIX` set
 the corresponding request fields; `set --base-revision N` requests a merge.
 
+### Tasks that wait for other tasks
+
+An edge `waits_for` from one task to another says that the first may not
+start before the second is done (design/task-dependencies.md). It is set with
+`POST /v1/edges`, or in `links` when a task is made, takes no key, and its
+`props` may hold `why` (one line) and `prepare: true` (it may be researched
+and designed meanwhile, not built). A wait that would close a circle is a
+409 that names the tasks on the way round.
+
+Every full task in an answer carries `waits_for`, a list of `{edge_id, since, id,
+number, title, state, deleted_at, part_of, prepare, why, finished, ahead}`,
+and `may`, computed as it is read: `go`, `prepare` or `wait`. `finished` is true
+when the other task is `done` or, repeating, was completed since the wait was
+set; cancelled or deleted it is not. Skipping one occurrence of a
+repeating task counts as completing it, as it does for its dates. `part_of` is the title of the task that
+contains it. `GET /v1/tasks/waits` returns `tasks`: every open task that waits
+for another, with these fields.
+
+Making a task `next` while it may only `wait` is a 409 with `waits_for`.
+Any other change to it goes through. The answer to a change that completes a
+task lists in `freed` the open tasks that may start because of it.
+
+Any writer sets a wait. Retracting one needs owner trust, except for the session
+(`X-Brain-Session`) that set it, for ten minutes. An edge `goes_ahead_of`
+beside it, which takes owner trust and a `why`, lets the task start while the
+wait stays; `ahead` is then that reason. It counts for the wait it was given
+for, not for one set later. A wait for a deleted task is ended, not passed.
+`last_done` and `wait` in the `props` of these edges are brain's.
+
+Whoever sees a task sees what it waits for. So a wait for a task with a
+hiding tag that the waiting task lacks is refused, and so is a change of tags
+that would lead there: hide the waiting task first, or show it last.
+
+`brain task gate` is a PreToolUse hook for Claude Code. While the task in
+`BRAIN_TASK` waits, it refuses edits, helpers and shell commands other than
+`brain` and saving with git; while it may be prepared, edits to anything but
+documents (`.md`, `.org`, `.txt`, and `.html` and `.svg` in a `docs` folder or
+the temporary one). Without an answer from brain it lets the call through and says so;
+where `BRAIN_TASK` names no task, it lets it through in silence.
+
 ### Task ownership and listing
 
 Who works on a task (0.8). A task is work for the owner or for an agent,
@@ -691,7 +732,8 @@ pages join into one ordered list.
 
 `GET /v1/agenda` returns `overdue` (open tasks due before `from`, or only
 scheduled before it), `dated` (by day: what is due or scheduled, with
-`why`), and `next` (open `next` tasks with no date). `from` defaults to
+`why`), `next` (open `next` tasks with no date), and `waiting` (blocked
+tasks with no date in the window, whatever their open state). `from` defaults to
 today in UTC; `days` defaults to 7 and is limited to 1–366. By default
 only stored dates are returned. With `projections=1`, `dated` also shows
 later occurrences of repeating tasks in the window, even when the stored

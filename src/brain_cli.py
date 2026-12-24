@@ -13,6 +13,8 @@ Configuration (environment):
                           uses without BRAIN_OWNER_TOKEN_FILE
   BRAIN_SESSION           this session's id; otherwise taken from
                           WB_SESSION or CLAUDE_CODE_SESSION_ID when set
+  BRAIN_TASK              the task an agent works on (task:..., project:...): what
+                          `brain task gate` checks
   BRAIN_PROJECT           the project memories are filed under; otherwise
                           the name of the git repository around the current
                           directory
@@ -47,6 +49,7 @@ from pathlib import Path
 
 import brain_bib
 import brain_format
+import brain_gate
 import brain_import
 import brain_login
 import brain_nodes_import
@@ -455,6 +458,69 @@ def task_command(client, args):
     return results if args.action == "done" else results[0]
 
 
+def fetch_task(client, ref):
+    task = client.call("GET", f"/v1/nodes/{client.resolve(ref)}")
+    if task["kind"] != "task":
+        raise BrainError(f"{ref} is a {task['kind']}, not a task")
+    return task
+
+
+def chosen_wait(task, blocker):
+    for wait in task["waits_for"]:
+        if wait["id"] == blocker["id"]:
+            return wait
+    raise BrainError(f"{task['title']} does not wait for {blocker['title']}")
+
+
+def wait_command(client, args):
+    """brain task wait, unwait and go-ahead: the task as it then stands."""
+    task = fetch_task(client, args.ref)
+    others = [fetch_task(client, ref) for ref in args.others or ()]
+    if args.action == "wait":
+        props = {**({"why": args.why} if args.why else {}), **({"prepare": True} if args.may_prepare else {})}
+        if args.until:
+            # A milestone: a task of its own, part of the one waited for, and hidden as that is.
+            if len(others) != 1:
+                raise BrainError("--until names a milestone of one task: give --for once")
+            client.call("POST", "/v1/tasks", body={
+                "title": args.until, "tags": others[0]["tags"],
+                "links": [{"type": "contains", "from": others[0]["id"]},
+                          {"type": "waits_for", "from": task["id"], "props": props}]})
+        else:
+            for other in others:
+                client.call("POST", "/v1/edges", body={"src": task["id"], "type": "waits_for", "dst": other["id"],
+                                                       "props": props})
+    elif args.action == "unwait":
+        for wait in [chosen_wait(task, other) for other in others]:
+            client.call("POST", f"/v1/edges/{wait['edge_id']}/retract")
+    else:
+        waits = [chosen_wait(task, other) for other in others] if others else [
+            wait for wait in task["waits_for"] if not wait["finished"] and wait["ahead"] is None]
+        if not waits:
+            raise BrainError(f"{task['title']} waits for nothing")
+        for wait in waits:
+            client.call("POST", "/v1/edges", body={"src": task["id"], "type": "goes_ahead_of", "dst": wait["id"],
+                                                   "props": {"why": args.why}})
+    return fetch_task(client, task["id"])
+
+
+def gate(owner):
+    """The answer of `brain task gate` to Claude Code. Only a wait stops an
+    agent: where brain gives no answer, the call goes on with a warning."""
+    ref = os.environ.get("BRAIN_TASK")
+    if not ref:
+        return None
+    try:
+        call = json.load(sys.stdin)
+        why = brain_gate.refusal(fetch_task(Client(owner), ref), call["tool_name"], call.get("tool_input") or {})
+    except (BrainError, SystemExit, ValueError, KeyError) as error:
+        if getattr(error, "status", None) == 404:
+            return None  # No such task, so none that waits: a project without a task of its own.
+        return {"systemMessage": f"brain could not say whether {ref} waits for another task, so nothing is held: {error}"}
+    return why and {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": why}}
+
+
 def parse_task_line(parser, raw):
     line, cr, tail = raw.decode("utf-8").partition("\r")
     if cr and tail != "\n":
@@ -473,8 +539,8 @@ def parse_task_line(parser, raw):
             if not error.code:
                 raise BrainError("help is not a batch operation; use brain task <action> --help") from None
             raise BrainError(diagnostic.getvalue().strip()) from None
-    if command.action == "batch":
-        raise BrainError("a batch cannot contain another batch")
+    if command.action not in ("add", "set", "done"):
+        raise BrainError(f"a batch takes add, set and done, not {command.action}")
     return command
 
 
@@ -893,6 +959,26 @@ def command():
     a = actions.add_parser("done", help="mark tasks done (a repeating one moves to its next date)")
     a.add_argument("refs", nargs="+")
     a.add_argument("--cancel", action="store_true", help="cancelled instead of done")
+    a = actions.add_parser("wait", help="let a task wait until another is done")
+    a.add_argument("ref", help="the task that waits")
+    a.add_argument("--for", action="append", dest="others", metavar="REF", required=True,
+                   help="the task it waits for (repeatable: it waits for all)")
+    a.add_argument("--until", metavar="TEXT", help="wait only for this part of it, which becomes a task of its own")
+    a.add_argument("--may-prepare", action="store_true", help="it may be researched and designed, not built")
+    a.add_argument("--why", help="the reason, one line")
+    a = actions.add_parser("unwait", help="end a wait (the owner; or the session that set it, for ten minutes)")
+    a.add_argument("ref", help="the task that waits")
+    a.add_argument("--for", action="append", dest="others", metavar="REF", required=True, help="what it waits for")
+    a = actions.add_parser("go-ahead", help="let a waiting task start all the same (needs --owner)")
+    a.add_argument("ref", help="the task that waits")
+    a.add_argument("--for", action="append", dest="others", metavar="REF", help="only past this one (default: all)")
+    a.add_argument("--why", required=True, help="the reason, one line; it is kept with the wait")
+    a = actions.add_parser("tree", help="which tasks wait for which")
+    a.add_argument("ref", nargs="?", help="only what hangs together with this task")
+    a = actions.add_parser("ready", help="whether a task may start: exit code 0 yes, 3 no, any other no answer")
+    a.add_argument("ref")
+    a.add_argument("--prepare", action="store_true", help="whether it may at least be prepared")
+    actions.add_parser("gate", help="hold an agent whose task ($BRAIN_TASK) waits: a PreToolUse hook of Claude Code")
     a = actions.add_parser("batch", help="apply a file of task commands as one transaction")
     a.add_argument("file", nargs="?", default="-", metavar="FILE",
                    help="one shell-quoted add/set/done per line; - or omitted for stdin")
@@ -970,6 +1056,10 @@ def command():
                 print("BRAIN_AGENT is set here: commands in this environment keep using BRAIN_TOKEN_FILE.", file=sys.stderr)
         return
 
+    if args.command == "task" and args.action == "gate":
+        if answer := gate(args.owner):
+            print(json.dumps(answer))
+        return
     client = Client(args.owner)
     out = None
 
@@ -1258,6 +1348,26 @@ def command():
         out = task_batch(client, args, task_parser)
         if not args.json:
             print(brain_format.task_batch(out))
+    elif args.command == "task" and args.action in ("wait", "unwait", "go-ahead"):
+        out = wait_command(client, args)
+        if not args.json:
+            print(brain_format.task_line(out))
+    elif args.command == "task" and args.action == "tree":
+        only = fetch_task(client, args.ref) if args.ref else None
+        out = client.call("GET", "/v1/tasks/waits")
+        if not args.json:
+            print(brain_format.tree(out["tasks"], only and only["id"])
+                  or (f"{only['title']} waits for nothing, and nothing waits for it" if only
+                      else "no task waits for another"))
+    elif args.command == "task" and args.action == "ready":
+        out = fetch_task(client, args.ref)
+        if args.json:
+            json.dump({key: out[key] for key in ("id", "number", "title", "may", "waits_for")}, sys.stdout, indent=2,
+                      ensure_ascii=False)
+            print()
+        else:
+            print(f"{out['title']} {brain_format.waits(out) or 'may start'}")
+        sys.exit(0 if out["may"] == "go" or out["may"] == "prepare" and args.prepare else 3)
     elif args.command == "task":
         out = task_command(client, args)
         if args.action == "set" and args.delete and out["deleted_at"]:

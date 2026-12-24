@@ -301,7 +301,7 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
         assert [r["name"] for r in cur.fetchall()] == before + ["012-task-time-ids.sql", "013-memory-log.sql",
                                                                   "014-card-reviews.sql", "015-memory-tree.sql",
                                                                   "016-retry-keys.sql", "017-embeddings.sql",
-                                                                  "018-html-pages.sql"]
+                                                                  "018-html-pages.sql", "019-task-waits.sql"]
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None
     listening = dict(brain_server.LISTEN_DATABASE)
