@@ -100,6 +100,15 @@
             adding card reviews, and nothing else (no MCP, no CalDAV).
           '';
         };
+        acknowledge = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = ''
+            Whether the token only acknowledges the closing records of
+            finished agents: good for POST /v1/catchup/acknowledged and
+            nothing else, no reading included. It needs owner trust.
+          '';
+        };
       };
   };
 
@@ -227,8 +236,13 @@ in {
   config = lib.mkIf cfg.enable {
     assertions =
       lib.mapAttrsToList (label: token: {
-        assertion = lib.count lib.id [token.projector token.readOnly token.tasks token.notes token.reviews] <= 1;
-        message = "brain token ${label}: a token has at most one of projector, readOnly, tasks, notes and reviews.";
+        assertion = lib.count lib.id [token.projector token.readOnly token.tasks token.notes token.reviews token.acknowledge] <= 1;
+        message = "brain token ${label}: a token has at most one of projector, readOnly, tasks, notes, reviews and acknowledge.";
+      })
+      cfg.tokens
+      ++ lib.mapAttrsToList (label: token: {
+        assertion = token.acknowledge -> token.trust == "owner";
+        message = "brain token ${label}: only the owner acknowledges, so a token with acknowledge needs owner trust.";
       })
       cfg.tokens;
 

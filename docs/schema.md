@@ -120,6 +120,15 @@ Decisions taken:
    much there is to read, hidden records too. Nothing else about a hidden
    record shows. `searchable_text` is the one place that says what
    text a record has. Messages and the memory log are not embedded.
+8. **What the owner has read is beside the graph** (migration 020). `caught_up`
+   is one row, the owner's position in `change`, and `acknowledged` a row for
+   each closing record they have read, with a digest of the text as it was: a
+   changed title or body no longer matches it, so the record waits again.
+   Neither is a node, so neither shows in the feed or in a history. Both are
+   written with owner trust alone, and a row of `acknowledged` is shown to
+   whoever sees its record and goes with it in a purge. `change.trust` is the
+   trust each write came with, which the record's own does not tell (an agent
+   changes the owner's task); it is null for the writes before the migration.
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,

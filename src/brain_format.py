@@ -9,6 +9,7 @@ was not the owner.
 """
 
 import json
+from datetime import datetime
 
 import brain_location
 
@@ -360,14 +361,34 @@ def wait_label(wait):
     """What is waited for, a milestone with the task it is part of, and why it will not come if so."""
     title = wait["title"] or "(untitled)"
     lost = " (deleted)" if wait["deleted_at"] else " (cancelled)" if wait["state"] == "cancelled" else ""
+    if wait.get("unread"):
+        lost += f" ({unread(wait)})"
     return (f"{wait['part_of']}: {title}" if wait["part_of"] else title) + lost
 
 
+def unread(task):
+    """The closing records about a task that the owner has yet to read, or nothing."""
+    titles = ", ".join(record["title"] or "(untitled)" for record in task.get("unread") or ())
+    return titles and f"finished, not read yet: {titles}"
+
+
+def freed_by(task):
+    """What frees a task that may not start."""
+    ways = [f"The owner frees it with `brain catchup --ack {short_id(record['id'])}`."
+            for record in task.get("unread") or ()]
+    if any(not wait["finished"] and wait["ahead"] is None for wait in task.get("waits_for") or ()):
+        ways.append(f"Only the owner can let it go ahead (brain --owner task go-ahead {record_ref(task)} --why ...).")
+    return " ".join(ways)
+
+
 def waits(task):
-    """What a task waits for in words: `waits for X, Y`, or nothing when it is free."""
+    """What holds a task, in words: `waits for X, Y`, a closing record not
+    read yet, or nothing when it is free."""
     holding = [wait for wait in task.get("waits_for") or () if not wait["finished"] and wait["ahead"] is None]
     labels = {soft: ", ".join(wait_label(wait) for wait in holding if wait["prepare"] == soft) for soft in (False, True)}
-    parts = [f"waits for {labels[False]}"] if labels[False] else []
+    parts = [held] if (held := unread(task)) else []
+    if labels[False]:
+        parts.append(f"waits for {labels[False]}")
     if labels[True]:
         parts.append(f"may prepare, not build, until {labels[True]}")
     return "; ".join(parts)
@@ -493,3 +514,44 @@ def task_order(task):
     when = min((str(props[k]) for k in ("due", "scheduled") if props.get(k)), default="9999")
     return (props.get("state", "todo") in ("done", "cancelled"), props.get("priority") or "B", when,
             task.get("title") or "")
+
+
+def catchup(out, zone=None):
+    """What is new to the owner: the closing records of finished agents first, then by day, a line a record."""
+    finished = [c for c in out["changes"] if "acknowledged" in c["node"]]
+    days = {}
+    for change in out["changes"]:
+        if "acknowledged" not in change["node"]:
+            day = f"{local(change['at'], zone):%Y-%m-%d}"
+            days.setdefault(day, {}).setdefault(change["node"]["id"], []).append(change)
+    lines = []
+    if finished:
+        lines.append("finished agents")
+        for change in finished:
+            node = change["node"]
+            lines.append(f"  {local(change['at'], zone):%Y-%m-%d %H:%M}  {short_id(node['id'])}  "
+                         f"{node['title'] or '(untitled)'}{by(change)}")
+            if node["excerpt"]:
+                lines.append("      " + shortened(node["excerpt"], 200))
+    for day, records in days.items():
+        lines.append(day)
+        for changes in records.values():
+            newest = changes[0]
+            # Newest first, so read backwards: created, then done.
+            did = dict.fromkeys("done" if c["done"] else c["op"] for c in reversed(changes))
+            lines.append(f"  {local(newest['at'], zone):%H:%M}  {', '.join(did):<16} {newest['node']['kind']:<9} "
+                         f"{record_ref(newest['node'])}  {newest['node']['title'] or '(untitled)'}{by(newest)}")
+    return "\n".join(lines) or "nothing new"
+
+
+def local(at, zone=None):
+    return datetime.fromisoformat(at).astimezone(zone)
+
+
+def by(change):
+    return f"  by {change['by']['actor']}" if change["by"]["actor"] else ""
+
+
+def shortened(text, size):
+    text = " ".join(text.split())
+    return text if len(text) <= size else text[:size].rstrip() + " ..."

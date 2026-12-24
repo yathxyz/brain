@@ -439,6 +439,9 @@ def test_startup_refuses_a_token_that_cannot_be_what_it_says(cluster, service, t
         assert "note token" in refused({"clearance": [], "trust": "owner", "notes": True, other: True})
     for other in ("notes", "tasks", "readOnly", "projector"):
         assert "review token" in refused({"clearance": [], "trust": "owner", "reviews": True, other: True})
+    for other in ("reviews", "notes", "tasks", "readOnly", "projector"):
+        assert "acknowledging token" in refused({"clearance": [], "trust": "owner", "acknowledge": True, other: True})
+    assert "owner trust" in refused({"clearance": [], "trust": "agent", "acknowledge": True})
 
 
 def test_titles_finds_by_name(api):

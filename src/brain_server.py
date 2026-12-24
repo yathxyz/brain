@@ -136,7 +136,7 @@ class Fail(Exception):
 
 class Caller:
     def __init__(self, label, actor, clearance, trust, projector=False, read_only=False, tasks=False, notes=False,
-                 reviews=False):
+                 reviews=False, acknowledge=False):
         self.label = label
         self.actor = actor
         self.clearance = clearance
@@ -151,6 +151,8 @@ class Caller:
         self.notes = notes
         # A review token is good for the deck, card and review routes (REVIEW_ROUTES).
         self.reviews = reviews
+        # An acknowledging token is good for POST /v1/catchup/acknowledged and nothing else.
+        self.acknowledge = acknowledge
 
 
 def connect(config, snapshot=False):
@@ -326,9 +328,16 @@ def _configured_caller(cur, config, label, token):
     if token.get("reviews") and any(token.get(other) for other in ("notes", "tasks", "readOnly", "projector")):
         raise SystemExit(f"token {label}: a review token cannot also be for notes, tasks, read-only"
                          " or the projector's")
+    if token.get("acknowledge"):
+        if any(token.get(other) for other in ("reviews", "notes", "tasks", "readOnly", "projector")):
+            raise SystemExit(f"token {label}: an acknowledging token cannot also be for reviews, notes, tasks,"
+                             " read-only or the projector's")
+        if token["trust"] != "owner":
+            raise SystemExit(f"token {label}: only the owner acknowledges, so an acknowledging token needs owner trust")
     return Caller(label, actor, token["clearance"], token["trust"],
                   token.get("projector", False), token.get("readOnly", False),
-                  token.get("tasks", False), token.get("notes", False), token.get("reviews", False))
+                  token.get("tasks", False), token.get("notes", False), token.get("reviews", False),
+                  token.get("acknowledge", False))
 
 
 def load_callers(config):
@@ -3223,17 +3232,40 @@ WAITS = f"""
 """
 
 
-def add_waits(cur, tasks):
-    """Give each task waits_for, what it waits for, and may, what it may do now."""
-    cur.execute(WAITS, ([task["id"] for task in tasks],))
-    waits = {}
+# An agent's last note on its work, which the owner acknowledges by itself
+# (docs/API.md §6). Its text is read when an acknowledgement has the text's digest.
+CLOSING = "n.kind = 'note' AND n.deleted_at IS NULL AND n.tags @> '{closing-record}'"
+READ_TEXT = "k.node_id = n.id AND k.digest = brain_text_digest(n.title, n.body)"
+UNREAD = f"{CLOSING} AND NOT EXISTS (SELECT FROM acknowledged k WHERE {READ_TEXT})"
+
+
+def unread_records(cur, ids):
+    """The closing records about each task that the owner has yet to read, of those the caller sees."""
+    cur.execute("SELECT DISTINCT e.dst, n.created_at AS since, n.id, n.title FROM edge e JOIN node n ON n.id = e.src"
+                f" WHERE e.dst = ANY(%s::uuid[]) AND e.type = 'about' AND e.retracted_at IS NULL AND {UNREAD}"
+                " ORDER BY n.created_at, n.id", (list(ids),))
+    unread = {}
     for row in cur.fetchall():
-        row["finished"] = brain_tasks.finished(row, row.pop("last_done_then"))
+        unread.setdefault(row.pop("dst"), []).append(row)
+    return unread
+
+
+def add_waits(cur, tasks):
+    """Give each task waits_for, what it waits for, unread, its closing records
+    the owner has not read, and may, what it may do now."""
+    cur.execute(WAITS, ([task["id"] for task in tasks],))
+    rows = cur.fetchall()
+    unread = unread_records(cur, {record["id"] for record in (*tasks, *rows)})
+    waits = {}
+    for row in rows:
+        row["unread"] = unread.get(row["id"], [])
+        row["finished"] = brain_tasks.finished(row, row.pop("last_done_then")) and not row["unread"]
         del row["last_done"]
         waits.setdefault(row.pop("src"), []).append(row)
     for task in tasks:
         task["waits_for"] = waits.get(task["id"], [])
-        task["may"] = brain_tasks.may(task["waits_for"])
+        task["unread"] = unread.get(task["id"], [])
+        task["may"] = "wait" if task["unread"] else brain_tasks.may(task["waits_for"])
     return tasks
 
 
@@ -3374,8 +3406,8 @@ def create_task(cur, caller, query, body, *, batch=False, derived_client_id=Fals
 def refuse_next(task):
     """Refuse to make a task the next to do while it may not start."""
     if task["may"] == "wait":
-        raise Fail(409, f"it cannot be next: {task['title']} {brain_format.waits(task)}. It is free when that is done,"
-                   " or when the owner lets it go ahead", {"waits_for": task["waits_for"]})
+        raise Fail(409, f"it cannot be next: {task['title']} {brain_format.waits(task)}. {brain_format.freed_by(task)}",
+                   {"waits_for": task["waits_for"], "unread": task["unread"]})
 
 
 def task_state(row):
@@ -3733,6 +3765,10 @@ TASK_ROUTES = (list_tasks, create_task, update_task, task_batch, agenda, waiting
 
 # --- changes ----------------------------------------------------------------
 
+def kinds_param(query):
+    return [k for k in query.get("kind", [""])[0].split(",") if k]
+
+
 def changes(cur, caller, query, body):
     """Writes after a cursor, oldest first, each node once with its state now
     (migrations/003-tasks-and-changes.sql). With wait=N, an empty answer
@@ -3747,7 +3783,7 @@ def changes(cur, caller, query, body):
         wait = max(0, min(CHANGES_WAIT, int(query.get("wait", ["0"])[0])))
     except ValueError:
         raise Fail(400, "after is a cursor from an earlier answer (or now), wait a number of seconds") from None
-    kinds = [k for k in query.get("kind", [""])[0].split(",") if k]
+    kinds = kinds_param(query)
     limit = limit_param(query, 100)
     listener = None
     if wait:
@@ -3806,6 +3842,155 @@ def changes_after(cur, cursor, kinds, limit):
         (*params, limit),
     )
     return cur.fetchall()
+
+
+# --- catching up --------------------------------------------------------------
+# What changed, for a person (docs/API.md §6): GET /v1/catchup, `brain catchup`
+# and brain_changes are this one list.
+
+EXCERPT = 300
+
+
+def utc(at):
+    return at.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def change_cursor(value, name):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+        return int(value)
+    raise Fail(400, f"{name} is a cursor from an earlier answer")
+
+
+def last_change(cur, before=2**63 - 1):
+    """The newest change the caller sees before one, 0 when there is none."""
+    cur.execute("SELECT coalesce(max(seq), 0) AS seq FROM change WHERE seq < %s", (before,))
+    return cur.fetchone()["seq"]
+
+
+def owners_position(cur, caller):
+    """(seq, as an answer shows it): shown, it is the last change the caller
+    sees up to it, for the bare number could tell of a hidden one. So could
+    the time, which moves with it: only who sees every record is given that."""
+    cur.execute("SELECT seq, at FROM caught_up")
+    row = cur.fetchone()
+    if row is None:
+        return 0, None
+    shown = {"cursor": str(last_change(cur, row["seq"] + 1))}
+    if not set(HIDING) - set(caller.clearance):
+        shown["at"] = utc(row["at"])
+    return row["seq"], shown
+
+
+def catchup(cur, caller, query, body):
+    """Every write to a record, newest first, each as it left the record, and
+    whether it is new to the owner.
+
+    Who sees which is the database's to say, as in changes_after: the policy
+    on `change` (migration 011) wants the record visible now and its version at
+    the write visible too. The version shown comes through the policy on
+    `revision`, so one that is hidden cannot be shown, nor its state told by
+    `done`."""
+    limit, kinds, tag = limit_param(query, 50), kinds_param(query), query.get("tag", [""])[0]
+    before = change_cursor(query["before"][0], "before") if "before" in query else 2**63 - 1
+    after = change_cursor(query["after"][0], "after") if "after" in query else 0
+    # First: a write that commits after this line is left to the next request
+    # rather than passed over by its cursor.
+    head = last_change(cur, before)
+    position, seen = owners_position(cur, caller)
+    cur.execute(f"SELECT c.seq FROM node n JOIN change c ON c.node_id = n.id AND c.revision = n.revision WHERE {UNREAD}")
+    unread = [row["seq"] for row in cur.fetchall()]
+    clauses = [UNLOGGED, "(a.kind IS DISTINCT FROM 'process' OR c.seq = ANY(%(unread)s))"]
+    # A session is written by `brain import` alone, many at a time.
+    clauses.append("n.kind = ANY(%(kinds)s)" if kinds else "n.kind <> 'session'")
+    if tag:
+        clauses.append("n.tags @> %(tags)s::text[]")
+    is_new = f"CASE WHEN {CLOSING} THEN c.seq = ANY(%(unread)s) ELSE c.seq > %(position)s END"
+    if query.get("new", ["0"])[0] in ("1", "true"):
+        clauses += ["(c.seq > %(position)s OR c.seq = ANY(%(unread)s))", is_new]
+    cur.execute(
+        "SELECT c.seq, c.at, c.op, a.title AS actor, n.id, n.kind,"
+        f" {TASK_NUMBER}, {CLOSING} AS closing, k.at AS acknowledged, {is_new} AS new,"
+        " CASE WHEN whole THEN v.title ELSE n.title END AS title,"
+        " CASE WHEN whole THEN v.tags ELSE n.tags END AS tags,"
+        " CASE WHEN whole THEN v.excerpt END AS excerpt,"
+        " CASE WHEN n.kind = 'task' AND v.trust IS NOT NULL THEN coalesce(v.state, 'todo') END AS state,"
+        " n.kind = 'task' AND coalesce(v.state = 'done', false) AND w.node_id IS NOT NULL"
+        "  AND w.props->>'state' IS DISTINCT FROM 'done' AS done,"
+        # Before migration 020 a write's trust was not stored. The record's proves
+        # the owner's, since only the owner writes an owner's record, but for tasks.
+        " coalesce(coalesce(c.trust, CASE WHEN c.op <> 'changed' OR n.kind <> 'task' THEN v.trust END)"
+        "  = 'owner', false) AS owner"
+        " FROM change c JOIN node n ON n.id = c.node_id"
+        " LEFT JOIN node a ON a.id = c.by"
+        " LEFT JOIN LATERAL ("
+        f"  SELECT n.title, n.tags, left(n.body, {EXCERPT}) AS excerpt, n.props->>'state' AS state, n.trust"
+        "   WHERE n.revision = c.revision"
+        f"  UNION ALL SELECT r.title, r.tags, left(r.body, {EXCERPT}), r.props->>'state', r.trust"
+        "   FROM revision r WHERE r.node_id = c.node_id AND r.revision = c.revision) v ON true"
+        " LEFT JOIN LATERAL (SELECT n.deleted_at IS NULL AND v.trust IS NOT NULL AS whole) x ON true"
+        " LEFT JOIN revision w ON w.node_id = c.node_id AND w.revision = c.revision - 1"
+        f" LEFT JOIN acknowledged k ON {CLOSING} AND {READ_TEXT}"
+        f" WHERE c.seq > %(after)s AND c.seq <= %(head)s AND {' AND '.join(clauses)}"
+        " ORDER BY c.seq DESC LIMIT %(limit)s",
+        {"after": after, "head": head, "unread": unread, "position": position, "kinds": kinds,
+         "tags": [brain_query.fold(tag)], "limit": limit + 1},
+    )
+    rows = cur.fetchall()
+    # As for the MCP reads: escaped, with room for the envelope.
+    left, entries = MCP_READ_BYTES - 4096, []
+    for row in rows[:limit]:
+        tags = row["tags"]
+        node = {"id": str(row["id"]), "number": row["number"], "kind": row["kind"], "title": row["title"],
+                "tags": tags if len(tags) <= 128 and len(json.dumps(tags)) <= 8192 else None,
+                "state": row["state"], "excerpt": row["excerpt"] or ""}
+        if row["closing"]:
+            node["acknowledged"] = row["acknowledged"] and {"at": utc(row["acknowledged"])}
+        entry = {"cursor": str(row["seq"]), "at": utc(row["at"]), "op": row["op"], "done": row["done"],
+                 "new": row["new"], "by": {"actor": row["actor"], "owner": row["owner"]}, "node": node}
+        left -= len(json.dumps(json_text(entry)))
+        if entries and left < 0:
+            break
+        entries.append(entry)
+    # Not below AFTER: where the record written there is hidden by now, a lower
+    # cursor would list that write again once it is shown.
+    return {"changes": entries, "cursor": str(max(head, after)), "more": len(rows) > len(entries), "seen": seen}
+
+
+def catch_up(cur, caller, query, body):
+    """The owner has read everything up to a cursor."""
+    if body.keys() != {"cursor"}:
+        raise Fail(400, "send cursor, that of the list the owner was shown")
+    cursor = change_cursor(body["cursor"], "cursor")
+    if caller.trust != "owner":
+        raise Fail(403, "only the owner says how far they have caught up, and this token is not the owner's")
+    if set(HIDING) - {LOG_TAG} - set(caller.clearance):
+        raise Fail(403, "this token may not see every record, and the position covers them all")
+    if cursor > last_change(cur):
+        raise Fail(400, "brain has not reached that cursor: send the one of the list the owner was shown")
+    cur.execute("INSERT INTO caught_up (seq, by) VALUES (%s, brain_actor()) ON CONFLICT (one)"
+                " DO UPDATE SET seq = excluded.seq, at = excluded.at, by = excluded.by"
+                " WHERE caught_up.seq < excluded.seq", (cursor,))
+    return {"seen": owners_position(cur, caller)[1]}
+
+
+def acknowledge(cur, caller, query, body):
+    """The owner has read one closing record. Answers no more than its id and
+    the time: an acknowledging token reads nothing."""
+    if body.keys() != {"id", "cursor"}:
+        raise Fail(400, "send id, a closing record, and cursor, that of the list the owner was shown")
+    cursor = change_cursor(body["cursor"], "cursor")
+    if caller.trust != "owner":
+        raise Fail(403, "only the owner acknowledges a closing record, and this token is not the owner's")
+    nid = find_among(cur, parse_node_ref(body.get("id"), "id"), "closing record", CLOSING)
+    cur.execute("SELECT FROM change WHERE node_id = %s AND seq > %s LIMIT 1", (nid, cursor))
+    if cur.fetchone() is not None:
+        raise Fail(409, "this closing record has changed since that list: show it again")
+    cur.execute("INSERT INTO acknowledged (node_id, digest, by)"
+                " SELECT id, brain_text_digest(title, body), brain_actor() FROM node WHERE id = %s"
+                " ON CONFLICT (node_id) DO UPDATE SET digest = excluded.digest, at = excluded.at, by = excluded.by"
+                " WHERE acknowledged.digest <> excluded.digest", (nid,))
+    cur.execute("SELECT at FROM acknowledged WHERE node_id = %s", (nid,))
+    return {"id": nid, "at": utc(cur.fetchone()["at"])}
 
 
 # --- MCP ------------------------------------------------------------------
@@ -4150,6 +4335,23 @@ def mcp_tools(caller):
             "annotations": {"title": "Apply a batch of brain task operations", **write, "destructiveHint": True},
         },
         {
+            "name": "brain_changes",
+            "description": "What changed in brain, newest first, as JSON: each write to a record with who made it, "
+            "whether it came from the owner, and the record's title and first words as that write left them. Use this "
+            "when the owner asks what happened or what is new. new marks what came after the owner last said they had "
+            "caught up, and the closing records of finished agents they have not acknowledged; only the owner sets "
+            "either, outside this tool.",
+            "inputSchema": {"type": "object", "properties": {
+                "new": {"type": "boolean", "default": False, "description": "Only what is new to the owner."},
+                "kind": {"type": "string", "description": "Only these kinds, with commas, e.g. note,task."},
+                "tag": {"type": "string", "description": "Only records that carry this tag."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 50},
+                "before": {"type": "string", "description": "The last entry's cursor, for the page after it."},
+                "after": {"type": "string", "description": "The cursor of an earlier answer, for what came since."},
+            }},
+            "annotations": {"title": "What changed in brain", **read_only},
+        },
+        {
             "name": "brain_decks",
             "description": "The owner's flashcard decks, as JSON: each deck's id, title, tags and number of cards. "
             "Use this to choose the decks for brain_due.",
@@ -4417,6 +4619,11 @@ def mcp_call(cur, caller, name, args):
             raise Fail(400, "decks is a list of decks")
         return json_text(due(cur, caller, {"deck": decks, **{key: [args[key]] for key in ("limit", "new", "tz")
                                                              if args.get(key) is not None}}, {}))
+    if name == "brain_changes":
+        if not isinstance(args.get("new", False), bool):
+            raise Fail(400, "new is true or false")
+        return json_text(catchup(cur, caller, {**{key: [str(args[key])] for key in ("limit", "before", "after", "kind", "tag")
+                                                  if args.get(key) is not None}, "new": [str(int(args.get("new", False)))]}, {}))
     if name in ("brain_add", "brain_edit"):
         read_page(args)
     cur.execute("SELECT brain_change_lock()")
@@ -4558,6 +4765,9 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("PATCH", "/v1/tasks/{ref}", update_task),
     ("GET", "/v1/agenda", agenda),
     ("GET", "/v1/changes", changes),
+    ("GET", "/v1/catchup", catchup),
+    ("POST", "/v1/catchup/seen", catch_up),
+    ("POST", "/v1/catchup/acknowledged", acknowledge),
     ("POST", "/v1/log/lines", remember),
     ("GET", "/v1/log/blocks", log_blocks),
     ("POST", "/v1/log/blocks", compress),
@@ -4579,7 +4789,16 @@ NOTE_ROUTES = (titles, show, add_node, edit_node)
 # What a review client reads and writes: decks, cards, what is due and the reviews.
 REVIEW_ROUTES = (list_decks, deck_cards, list_cards, list_reviews, add_reviews, due)
 # The reads of several queries that see one snapshot (connect).
-SNAPSHOT_READS = (search, like, wake, zoom, recall, log_blocks, due, show, list_tasks, agenda, waiting_tasks)
+SNAPSHOT_READS = (search, like, wake, zoom, recall, log_blocks, due, show, list_tasks, agenda, waiting_tasks,
+                  catchup)
+
+
+def reads_snapshot(handler, body):
+    """Whether a request is one of those reads, brain_changes over MCP included."""
+    if handler is mcp:
+        params = body.get("params")
+        return isinstance(params, dict) and params.get("name") == "brain_changes"
+    return handler in SNAPSHOT_READS
 
 
 def database_error(error):
@@ -4727,7 +4946,8 @@ class Handler(BaseHTTPRequestHandler):
         """Who is asking, of the route HANDLER answers (None: CalDAV). A
         projector's token is good for the projection route and nothing else,
         and no other token is good for it. A read-only token is good for a
-        route that only reads (READS true), a task, note or review token for its own routes."""
+        route that only reads (READS true), a task, note, review or acknowledging
+        token for its own routes."""
         header = self.headers.get("Authorization", "")
         bearer = header.startswith("Bearer ")
         if bearer:
@@ -4764,6 +4984,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Fail(403, "this token is for notes: it is good for the node finder and held-note writes")
         if caller.reviews and handler not in REVIEW_ROUTES:
             raise Fail(403, "this token is for reviews: it is good for decks, cards and reviews")
+        if caller.acknowledge and handler is not acknowledge:
+            raise Fail(403, "this token acknowledges closing records and does nothing else")
         return caller
 
     def raw_body(self, path=None):
@@ -4906,7 +5128,7 @@ class Handler(BaseHTTPRequestHandler):
             if handler in (add_node, edit_node):
                 read_page(body)
             session = (self.headers.get("X-Brain-Session") or "")[:200]
-            with connect(self.server.config, handler in SNAPSHOT_READS) as conn, conn.transaction(), \
+            with connect(self.server.config, reads_snapshot(handler, body)) as conn, conn.transaction(), \
                     conn.cursor() as cur:
                 set_context(cur, self.server.config, caller.actor, caller.clearance, caller.trust, session)
                 if method != "GET" and handler not in (mcp, task_batch):

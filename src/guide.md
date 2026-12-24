@@ -189,6 +189,11 @@ the task start all the same (`go-ahead A --why ...`); what you set by mistake
 your session can take back for ten minutes. If your task is blocked, say
 so and stop: do not close the other task to get free.
 
+**When you finish a project's work, leave a closing record:** `brain add note
+"What is done" -t closing-record --link about:project:NAME`. The owner reads and
+acknowledges each one (`brain catchup`). Until then its task, and what waits for
+it, is blocked: `finished, not read yet`. Acknowledging is the owner's alone.
+
 A task body links to other records just like a note: write
 `[label](task:20261201-151207)` or `[label](brain:<id>)`. When you change the body,
 brain updates the links within your clearance and trust. A task-only
@@ -316,6 +321,9 @@ contacting a server or reading a token.
     brain task done <task:YYYYMMDD-HHMMSS>... [--cancel]
     brain task batch [FILE|-] [--dry-run] [--client-id PREFIX]
     brain changes [--after CURSOR|now] [--kind K] [--follow]
+    brain catchup [--kind K] [--tag T]      what is new to the owner: finished agents, then day by day
+    brain catchup --seen [CURSOR]           the owner has read the last list shown here
+    brain catchup --ack ID... [--cursor C]  the owner has read these closing records
     brain import -t TAG... [--harness claude|codex|omp] [--dry-run]
     brain kinds      brain whoami      brain --json <command> ...
 

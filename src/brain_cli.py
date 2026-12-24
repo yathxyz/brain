@@ -28,6 +28,7 @@ Configuration (environment):
 
 import argparse
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+import hashlib
 from io import StringIO
 import http.client
 import json
@@ -502,6 +503,82 @@ def wait_command(client, args):
             client.call("POST", "/v1/edges", body={"src": task["id"], "type": "goes_ahead_of", "dst": wait["id"],
                                                    "props": {"why": args.why}})
     return fetch_task(client, task["id"])
+
+
+def last_list(client):
+    """Where the cursor of the last list shown is kept, for --seen to mean that
+    list and not what came since. One for each token: an agent that lists
+    under the same user does not move what the owner was shown."""
+    who = "sign-in" if client.login_config else client.token
+    name = hashlib.sha256(f"{client.url}\n{who}".encode()).hexdigest()[:16]
+    home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return home / "brain" / f"catchup-{name}"
+
+
+def show_closing_records(client, args):
+    """Print the records --ack names when no list was shown here, and say how to
+    acknowledge them as printed."""
+    command = "brain --owner catchup" if args.owner else "brain catchup"
+    if args.json:
+        raise BrainError(f"nothing was listed here yet: run {command} first, or give --cursor, that of the list shown")
+    # First: a record that changes after this line is refused for this cursor.
+    cursor = client.call("GET", "/v1/catchup", {"limit": 1})["cursor"]
+    for ref in args.ack:
+        record = client.call("GET", f"/v1/nodes/{client.resolve(ref)}")
+        if record["kind"] != "note" or "closing-record" not in record["tags"]:
+            raise BrainError(f"{ref} is not a closing record")
+        print(brain_format.node(record), flush=True)
+    raise BrainError("nothing is acknowledged yet, for no list was shown here. When you have read the above:\n"
+                     f"{command} --ack {' '.join(args.ack)} --cursor {cursor}")
+
+
+def catchup_command(client, args):
+    """brain catchup, --seen and --ack. Listing moves nothing in brain."""
+    kept = last_list(client)
+    shown = kept.read_text().strip() if kept.exists() else None
+    try:
+        if args.seen is not None:
+            cursor = args.seen or shown
+            if not cursor:
+                raise BrainError("nothing was listed here yet: run brain catchup first")
+            out = client.call("POST", "/v1/catchup/seen", body={"cursor": cursor})
+            if not args.json:
+                print(f"caught up to {out['seen']['cursor']}")
+            return out
+        if args.ack:
+            cursor = args.cursor or shown
+            if not cursor:
+                show_closing_records(client, args)
+            out = [client.call("POST", "/v1/catchup/acknowledged", body={"id": ref, "cursor": cursor})
+                   for ref in args.ack]
+            if not args.json:
+                print("\n".join(f"{brain_format.short_id(record['id'])} acknowledged" for record in out))
+            return out
+    except BrainError as error:
+        if error.status == 403:
+            raise BrainError(f"{error}\nSign in with `brain login`, or use the owner's token: "
+                             f"brain --owner catchup {'--ack ' + ' '.join(args.ack) if args.ack else '--seen'}") from None
+        raise
+    query = {"new": "1", "kind": args.kind, "tag": args.tag, "limit": 200}
+    out = client.call("GET", "/v1/catchup", query)
+    page = out
+    while page["more"]:
+        page = client.call("GET", "/v1/catchup", {**query, "before": page["changes"][-1]["cursor"]})
+        out["changes"] += page["changes"]
+    out["more"] = False
+    if args.json:
+        return out
+    print(brain_format.catchup(out))
+    if args.kind or args.tag:
+        print("\nThis is a part of what is new, so it does not count for --seen.")
+        return out
+    kept.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    kept.write_text(out["cursor"] + "\n")
+    if out["changes"]:
+        print("\nRead it all? brain catchup --seen", end="")
+        print(";  a finished agent: brain catchup --ack ID" if any(
+            "acknowledged" in change["node"] for change in out["changes"]) else "")
+    return out
 
 
 def gate(owner):
@@ -1006,6 +1083,15 @@ def command():
     p.add_argument("--follow", action="store_true", help="keep printing changes as they come")
     p.add_argument("-n", "--limit", type=int, default=100)
 
+    p = commands.add_parser("catchup", help="what is new to the owner in brain: finished agents, then day by day")
+    p.add_argument("--kind", help="only these kinds, with commas")
+    p.add_argument("--tag", help="only records that carry this tag")
+    what = p.add_mutually_exclusive_group()
+    what.add_argument("--seen", nargs="?", const="", metavar="CURSOR",
+                      help="you have read the last whole list shown here, or up to CURSOR (`cursor` with --json)")
+    what.add_argument("--ack", nargs="+", metavar="ID", help="you have read these closing records")
+    p.add_argument("--cursor", help="with --ack: that of the list you read them in, if not the last one shown here")
+
     p = commands.add_parser("export", help="tasks as an Org file, or references as BibLaTeX (read-only copies)")
     p.add_argument("format", choices=["org", "bib"])
     p.add_argument("--state", default="all", help="tasks: open, closed or all (default)")
@@ -1041,6 +1127,8 @@ def command():
     if at is not None and argv[at] == "tag" and not {"-h", "--help"} & {*argv[at + 1:]}:
         retag, argv = retag_words(argv[at + 1:]), argv[:at + 1]
     args = parser.parse_args(join_cursors(argv))
+    if args.command == "catchup" and args.cursor and not args.ack:
+        parser.error("--cursor goes with --ack")
 
     if args.command == "guide":
         print(GUIDE.read_text())
@@ -1363,7 +1451,7 @@ def command():
     elif args.command == "task" and args.action == "ready":
         out = fetch_task(client, args.ref)
         if args.json:
-            json.dump({key: out[key] for key in ("id", "number", "title", "may", "waits_for")}, sys.stdout, indent=2,
+            json.dump({key: out[key] for key in ("id", "number", "title", "may", "waits_for", "unread")}, sys.stdout, indent=2,
                       ensure_ascii=False)
             print()
         else:
@@ -1411,6 +1499,8 @@ def command():
                 if not args.json:
                     print(f"cursor {cursor}", file=sys.stderr)
                 return
+    elif args.command == "catchup":
+        out = catchup_command(client, args)
     elif args.command == "export":
         if args.format == "bib":
             # The change feed is never pruned, so from the start it holds every reference, each as
