@@ -561,6 +561,11 @@ def test_retag_changes_every_record_a_search_finds(api):
                 {"query": "(tag:bqd", "add": ["x"]}, {"query": "tag:bqd", "add": ["two words"]},
                 {"query": "", "add": ["x"]}):
         assert retag(**bad).status == 400, bad
+    # What the database refuses, a dry run refuses too: here a task would wait for one that is hidden.
+    first, second = (api.ok("POST", "/v1/tasks", body={"title": f"Retag vqz {n}", "tags": ["vqz", n]}) for n in ("first", "second"))
+    api.ok("POST", "/v1/edges", body={"src": second["id"], "type": "waits_for", "dst": first["id"]})
+    tried, done = (retag(token="owner", query="tag:first", add=["prv"], dry_run=dry) for dry in (True, False))
+    assert tried.status == done.status == 400 and tried.json() == done.json()
     # Everything is said with *, and only then.
     assert retag(token="owner", query="*", add=["x"], dry_run=True).json()["matched"] > 6
 

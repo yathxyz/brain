@@ -2823,7 +2823,9 @@ def retag(cur, caller, query, body):
     already reads so is left alone. One the caller may not change is counted
     as refused and left alone too: a record trusted more than the caller that
     is not a task, a note projected from its file, whose tags are the
-    file's, and a line or summary of the memory log, which never changes. With dry_run, nothing is written and the counts say what would be."""
+    file's, and a line or summary of the memory log, which never changes. With
+    dry_run the change is made and undone, so what the database refuses is
+    refused here too."""
     add, remove = tags_field(body, "add") or [], tags_field(body, "remove") or []
     if not add and not remove:
         raise Fail(400, "give tags to add or to remove")
@@ -2846,12 +2848,13 @@ def retag(cur, caller, query, body):
            "unchanged": sum(row["reads_so"] for row in rows),
            "refused": sum(row["refused"] and not row["reads_so"] for row in rows),
            "dry_run": bool(body.get("dry_run"))}
-    if change and not out["dry_run"]:
-        cur.execute(
-            "UPDATE node SET tags = ARRAY(SELECT unnest(tags || %s::text[]) EXCEPT SELECT unnest(%s::text[]))"
-            " WHERE id = ANY(%s::uuid[])",
-            (add, remove, change),
-        )
+    if change:
+        with cur.connection.transaction(force_rollback=out["dry_run"]):
+            cur.execute(
+                "UPDATE node SET tags = ARRAY(SELECT unnest(tags || %s::text[]) EXCEPT SELECT unnest(%s::text[]))"
+                " WHERE id = ANY(%s::uuid[])",
+                (add, remove, change),
+            )
     return out
 
 

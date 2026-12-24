@@ -10,7 +10,7 @@ from conftest import secret
 
 
 @pytest.mark.parametrize("outcome", ["ok", "missing", "internal", "unmatched", "dav"])
-def test_only_the_route_is_logged(api, capfd, monkeypatch, outcome):
+def test_only_the_route_is_logged(api, capsys, monkeypatch, outcome):
     marker = "synthetic-private-log-reference"
     ref = f"https://example.invalid/{marker}/{outcome}"
     path = "/v1/items/" + quote("url:" + ref, safe="")
@@ -27,7 +27,6 @@ def test_only_the_route_is_logged(api, capfd, monkeypatch, outcome):
         path, route = "/v1/unknown/" + marker, "<unmatched>"
     elif outcome == "dav":
         path, route = f"/dav/tasks/{marker}.ics", "/dav/tasks/{ref}"
-    capfd.readouterr()
     address = urlsplit(api.url)
     conn = HTTPConnection(address.hostname, address.port, timeout=5)
     try:
@@ -40,7 +39,7 @@ def test_only_the_route_is_logged(api, capfd, monkeypatch, outcome):
         conn.getresponse().read()
     finally:
         conn.close()
-    out, err = capfd.readouterr()
+    out, err = capsys.readouterr()
     assert marker not in out + err
     assert f"GET {route} {status} " in out
     if outcome == "internal":

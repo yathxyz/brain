@@ -835,7 +835,8 @@ def command():
         if creating:
             visibility.add_argument("--public", action="store_const", const=[], dest="tags",
                                     help="deliberately leave it untagged; a new item part otherwise copies its parents' tags")
-        p.add_argument("--occurred", help="when it happened (timestamp with Z or UTC offset); omitted means undated")
+        p.add_argument("--occurred", help="when it happened, with its time and Z or UTC offset, e.g. 2026-12-24T14:30:00+01:00 "
+                       "(a day alone is not taken); omitted means undated")
 
     p = commands.add_parser("add", help="add a node")
     p.add_argument("kind", help='e.g. note, reference or file; for a file use --prop or --props-json: '
