@@ -26,8 +26,8 @@
       "--host" socket
       "--threads" (toString threads)
       "--threads-batch" (toString threads)
-      # Two requests at once, so that a search need not wait for the worker;
-      # each of up to 2048 tokens, in one batch.
+      # Two requests at once, each of up to 2048 tokens, in one batch. A
+      # search that comes while the worker's text is read is read next.
       "--parallel" "2"
       "--ctx-size" "4096"
       "--batch-size" "2048"

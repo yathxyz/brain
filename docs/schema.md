@@ -295,11 +295,19 @@ cluster-wide, and each item below needs handling.
 - **The model is a unit of its own** (`services.brain.meaning.enable`,
   `brain-embed.service`): llama.cpp's server with a small multilingual model,
   fetched by Nix under a fixed hash. It has a user of its own, no network, no
-  way to PostgreSQL, at most 1.5 GB of memory and a low processor weight. brain
+  way to PostgreSQL, at most 1.5 GB of memory. brain
   reaches it over a Unix socket and does not need it: without it, writes are
   as ever and searches go by words. After each request the worker rests as
   long as the request took, so filling the table uses half of the model's
   threads' time at most.
+- **A search waits for one text at most.** The model takes texts in turn and
+  does not break one off, so the worker sends one part at a time. Measured on
+  a 20-core host full of builds (2026-12-24), 60 searches while the table was
+  being filled: with four parts to a request 20 took over 3 seconds, 9 at the
+  most; with one, 2 did, 3.6 at the most; without the worker none took over
+  0.4. Four threads in place of two were no better, and the processor weight
+  mattered little: the model seldom waited for a processor. A new record is
+  read next, after the one at hand; a very long one can take minutes.
 - **The model was chosen by measuring** (2026-12-23, `tests/meaning/set.json`:
   71 invented records in English, German and Greek, and 62 queries that share
   no word with the record they are after). All at 8 bits, two threads, on a
