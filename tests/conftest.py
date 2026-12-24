@@ -62,8 +62,9 @@ def cluster():
     root = Path(tempfile.mkdtemp(prefix="brain-test-"))
     data, sockets = root / "data", root / "run"
     sockets.mkdir()
+    # C.UTF-8 knows letters and capitals beyond ASCII, as a deployment's locale should; plain C does not.
     subprocess.run(["initdb", "-D", data, "-U", "postgres", "--auth=trust", "-E", "UTF8",
-                    "--locale=C"], check=True, capture_output=True)
+                    "--locale=C.UTF-8"], check=True, capture_output=True)
     subprocess.run(["pg_ctl", "-D", data, "-l", root / "log", "-w", "start", "-o",
                     f"-c listen_addresses='' -c unix_socket_directories={sockets} -c fsync=off"],
                    check=True, capture_output=True)
