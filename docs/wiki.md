@@ -103,7 +103,8 @@ writes the copy anew if a record in it is no longer there or has another
 title, and otherwise when it is six hours old (`copyHours`), for that asks
 brain for every record. **So a record that is hidden or removed can be in the
 copy for up to 15 minutes, and longer while brain is down or the copy fails;
-what was only taken out of a text, for up to six hours.** To be rid of the
+what was only taken out of a text, for up to six hours.** What was written
+since the copy was made is not in it. To be rid of the
 first at once, start `brain-wiki-copy.service`; of the second, delete
 `/var/lib/brain-wiki` before. Leave that folder out of backups: it would keep
 there what was removed here.
