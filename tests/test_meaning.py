@@ -268,16 +268,34 @@ def test_a_change_or_deletion_drops_the_vectors_in_the_same_transaction(home, wo
 
 def test_a_record_that_changes_while_the_model_reads_it_is_read_again(home, model, worker):
     catch_up(worker)
-    nid = add(home, "Bike", "old text")
+    other, nid = add(home, "Other"), add(home, "Bike", "old text")
 
     def change(texts):
         model.before = lambda texts: None
+        time.sleep(0.5)
         home.ok("PATCH", f"/v1/nodes/{nid}", body={"body": "new text"})
     model.before = change
     worker.step()
     assert rows(home, nid) == [], "vectors of the old text were kept"
+    worker.step()
+    assert rows(home, other), "a record that keeps changing holds up the others"
+    worker.postponed.clear()
     catch_up(worker)
     assert rows(home, nid) == [(0, False)] and model.asked[-1] == "title: Bike | text: new text"
+
+
+def test_a_search_and_a_new_record_wait_for_one_text_or_record_only(home, model, worker):
+    """The model takes texts in turn: a request of several would hold up a
+    search until all are read, and a read of several records a new one."""
+    catch_up(worker)
+    sent = []
+    model.before = lambda texts: sent.append(len(texts))
+    old = [add(home, f"Old {i}", "\n\n".join(["word " * 200] * 3)) for i in range(3)]
+    worker.step()
+    new = add(home, "New", "bread")
+    worker.step()
+    assert rows(home, new) and [bool(rows(home, nid)) for nid in old] == [False, False, True]
+    assert sent == [1, 1, 1, 1]
 
 
 def test_a_passage_deep_in_a_long_note_is_found_and_shown(home, worker):
@@ -338,7 +356,7 @@ def test_a_record_the_model_fails_on_holds_up_no_other(home, model, worker, answ
 def test_a_text_too_long_for_the_model_is_read_in_part(home, model, worker):
     model.before = lambda texts: 500 if any(len(text) > 300 for text in texts) else None
     long, never = add(home, "Bike", "wheel " * 150), add(home, "Never", "x" * 50)
-    worker.step()
+    catch_up(worker)
     assert rows(home, long) == [(0, False)]
     home.ok("PATCH", f"/v1/nodes/{never}", body={"body": "y" * 60})
     model.before = lambda texts: 400 if any("Never" in text for text in texts) else None
