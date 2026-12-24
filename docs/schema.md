@@ -252,9 +252,13 @@ cluster-wide, and each item below needs handling.
    every dump for two days, a dump a day for 30). The server's
    (`my.brainBackup.local`) dumps as postgres over the local socket and
    shares a machine with the database. To restore, create the role `brain`
-   and an empty database `brain` it owns, then run `pg_restore -d brain
+   and an empty database `brain` it owns, with the locale of the old one
+   (`CREATE DATABASE brain OWNER brain TEMPLATE template0 LOCALE
+   'en_US.UTF-8'`; `\l` shows it), then run `pg_restore -d brain
    FILE` as a superuser; the dump brings its three extensions, so the
-   server needs pgvector. A whole restore creates the write triggers after
+   server needs pgvector. The restore computes `search` anew, and the locale
+   decides how: under `C` a word keeps the curly quotes around it and an
+   accented capital stays a capital, so neither is found by its plain form. A whole restore creates the write triggers after
    the rows; only a data-only one needs `--disable-triggers`.
 5. **Shared readers.** The backup host's backup role has `pg_read_all_data` on the
    whole cluster, and BYPASSRLS so that pg_dump sees past brain's row-level

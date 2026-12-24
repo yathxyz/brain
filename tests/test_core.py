@@ -565,6 +565,12 @@ def test_retag_changes_every_record_a_search_finds(api):
     assert retag(token="owner", query="*", add=["x"], dry_run=True).json()["matched"] > 6
 
 
+def test_words_beyond_ascii_are_found_by_their_plain_form(api):
+    node = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Élan in Αθήνα", "body": "They call it “qwolth”."})
+    for words in ("élan", "αθήνα", "qwolth"):
+        assert [r["id"] for r in api.ok("GET", "/v1/search?" + urllib.parse.urlencode({"q": words}))["results"]] == [node["id"]], words
+
+
 def test_search_reads_tags_kinds_and_words_together(api):
     for kind, title, tags in (("note", "Query mzt alpha", ["red", "round"]), ("note", "Query mzt beta", ["red"]),
                               ("reference", "Query mzt gamma", ["round"]), ("note", "Query mzt delta", [])):
