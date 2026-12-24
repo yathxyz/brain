@@ -491,6 +491,18 @@ def test_a_record_hidden_while_the_copy_is_written(wiki, brain, add, monkeypatch
     assert not copied_with(program, "Hidden meanwhile") and program.copy_stands()
 
 
+@pytest.mark.parametrize("title", ["", " ", "\u200b"])
+def test_a_hidden_record_with_a_blank_title_leaves_the_copy(wiki, brain, title):
+    note = brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": title, "body": "Words under a blank title"})
+    program = brain_wiki.Wiki(wiki.config)
+    program.write_copy()
+    assert copied_with(program, "Words under a blank title") and program.copy_stands()
+    brain.ok("PATCH", f"/v1/nodes/{note['id']}", body={"tags": ["prv"]})
+    assert not program.copy_stands()
+    program.write_copy()
+    assert not copied_with(program, "Words under a blank title")
+
+
 def test_a_record_hidden_after_its_page_failed(wiki, brain, add, monkeypatch):
     broken, record = add("note", "Broken title"), brain_wiki.Wiki.record
     program = brain_wiki.Wiki(wiki.config)

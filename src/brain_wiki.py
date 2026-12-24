@@ -271,8 +271,9 @@ class Wiki:
 
     def link(self, row):
         """A record by its title: the one way a page names another. The copy
-        notes whom its pages name, but for the untitled, whom brain does not list."""
-        if self.named is not None and row["title"]:
+        notes whom its pages name, but for those without a title (an empty one is
+        one), whom brain does not list."""
+        if self.named is not None and row["title"] is not None:
             self.named.add(row["id"])
         return f'<a href="{e(href(row))}">{e(row["title"] or "Untitled")}</a>'
 

@@ -77,7 +77,8 @@ A page runs as soon as its record is opened; `/text/ID` shows what it says
 without running it. With `askFirst`, off by default, a page that was taken
 from elsewhere runs only after a click. That is one whose record names a
 `source` (`brain add note --html FILE --source URL`): brain knows no other
-sign of it, so a foreign page added without its source runs at once.
+sign of it, so a foreign page added without its source runs at once. A link straight to
+`/run/ID`, in another note or in a mail, runs the page without the question.
 
 ## Files
 
