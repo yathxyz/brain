@@ -56,7 +56,9 @@ def seen(api, cursor=None, token="owner"):
 
 
 def ack(api, record, token="owner", **more):
-    return api("POST", "/v1/catchup/acknowledged", token=token, body={"id": record["id"], **more})
+    """With the cursor of a list shown just now, unless one is given."""
+    body = {"id": record["id"], "cursor": listing(api)["cursor"], **more}
+    return api("POST", "/v1/catchup/acknowledged", token=token, body=body)
 
 
 def tool(api, token="owner", **args):
@@ -146,6 +148,19 @@ def test_hidden_writes_do_not_show_in_the_cursors(api):
     assert listing(api, "chatbots", new=1)["changes"] == []
 
 
+def test_when_the_owner_caught_up_is_told_to_who_sees_every_record(api):
+    """The time moves with writes a caller may not see, though its cursor does not."""
+    make(api, word())
+    assert seen(api).json()["seen"].keys() == {"cursor", "at"}
+    before = {token: listing(api, token)["seen"] for token in ("agents", "chatbots", "laptop")}
+    make(api, word(), token="owner", tags=["own"])
+    assert seen(api).status == 200
+    for token, shown in before.items():
+        assert shown.keys() == {"cursor"} and listing(api, token)["seen"] == shown, token
+        assert json.loads(tool(api, token)[1])["seen"] == shown
+    assert listing(api, "reader")["seen"].keys() == {"cursor", "at"}
+
+
 def test_the_log_messages_and_brains_own_writes_are_not_listed(api):
     line = api.ok("POST", "/v1/log/lines", token="agents", body={"text": word()})
     for query in ({}, {"kind": "line,message,block"}):
@@ -224,6 +239,35 @@ def test_paging_back_with_writes_in_between(api):
     assert len(since["changes"]) == 4 and since["more"] is False
     nothing = listing(api, after=since["cursor"])
     assert nothing["changes"] == [] and nothing["cursor"] == since["cursor"]
+
+
+def test_the_cursor_never_lies_below_the_one_given(api):
+    """A write already listed is not listed again when its record was hidden for a while."""
+    note = make(api, word())
+    mine = listing(api, "chatbots")["cursor"]
+    patch(api, note, add_tags=["own"])
+    hidden = listing(api, "chatbots", after=mine)
+    assert hidden["changes"] == [] and hidden["cursor"] == mine
+    patch(api, note, remove_tags=["own"])
+    since = listing(api, "chatbots", after=hidden["cursor"])
+    assert [c["op"] for c in since["changes"]] == ["changed"] and since["cursor"] > mine
+
+
+@pytest.mark.parametrize("over_mcp", [False, True])
+def test_an_answer_is_of_one_moment(api, monkeypatch, over_mcp):
+    """A record hidden while the answer is made is in it with its cursor, or neither is."""
+    tag = word()
+    note = make(api, "seen for a moment", tags=[tag])
+    position = brain_server.owners_position
+
+    def meanwhile(*args):
+        monkeypatch.setattr(brain_server, "owners_position", position)
+        patch(api, note, add_tags=["own"])
+        return position(*args)
+    monkeypatch.setattr(brain_server, "owners_position", meanwhile)
+    out = json.loads(tool(api, "chatbots", tag=tag)[1]) if over_mcp else listing(api, "chatbots", tag=tag)
+    assert [c["cursor"] for c in out["changes"]] == [out["cursor"]]
+    assert listing(api, "chatbots", tag=tag)["changes"] == []
 
 
 def test_filters_by_kind_and_tag_go_together(api):
@@ -333,6 +377,15 @@ def test_a_record_that_changed_since_the_list_is_not_acknowledged_unread(api):
     assert ack(api, record, cursor=listing(api)["cursor"]).status == 200
 
 
+def test_acknowledging_takes_the_cursor_of_what_was_shown(api):
+    record = make(api, word(), tags=[CLOSING])
+    for token in ("owner", "acknowledge"):
+        assert api("POST", "/v1/catchup/acknowledged", token=token, body={"id": record["id"]}).status == 400
+        for cursor in (None, "", 5, "x"):
+            assert ack(api, record, token, cursor=cursor).status == 400, cursor
+    assert of(api, record, new=1)
+
+
 def test_who_may_acknowledge_and_what(api):
     record, hidden = make(api, word(), tags=[CLOSING]), make(api, word(), token="owner", tags=[CLOSING, "own"])
     for token in ("agents", "chatbots", "tasks", "notes", "reviews", "reader", "projector"):
@@ -438,6 +491,7 @@ def brain(api, cluster, tmp_path):
         done = subprocess.run([sys.executable, "-I", "-c", CLI, *args], capture_output=True, text=True, env=env,
                               cwd=tmp_path)
         assert done.returncode == code, done.stderr
+        run.last = done
         return done.stdout if code in (0, 3) else done.stderr
     return run
 
@@ -469,6 +523,28 @@ def test_the_command_line_lists_marks_and_acknowledges(api, brain):
     assert out["changes"] == [] and out["cursor"] and out["more"] is False
 
 
+def test_acknowledging_unlisted_shows_the_record_first(api, brain):
+    record = make(api, "Never listed here", tags=[CLOSING], body="The result in full.")
+    ref = record["id"][-8:]
+    refused = brain("catchup", "--ack", ref, code=1)
+    assert "nothing is acknowledged yet" in refused and of(api, record, new=1)
+    shown = brain.last.stdout
+    assert "Never listed here" in shown and "The result in full." in shown
+    again = refused.strip().splitlines()[-1].split()[1:]
+    assert again[:3] == ["catchup", "--ack", ref] and again[3] == "--cursor"
+    # Changed after it was shown: to be shown again.
+    patch(api, record, token="agents", body="Another result.")
+    assert "has changed since" in brain(*again, code=1) and of(api, record, new=1)
+    again = brain("catchup", "--ack", ref, code=1).strip().splitlines()[-1].split()[1:]
+    assert "Another result." in brain.last.stdout
+    assert "acknowledged" in brain(*again) and of(api, record, new=1) == []
+    # Showing one record is no list: --seen has nothing to go by.
+    assert "run brain catchup first" in brain("catchup", "--seen", code=1)
+    assert "is not a closing record" in brain("catchup", "--ack", make(api, word())["id"], code=1)
+    assert "--cursor" in brain("--json", "catchup", "--ack", ref, code=1)
+    assert "--cursor goes with --ack" in brain("catchup", "--cursor", "1", code=2)
+
+
 def test_a_part_of_the_list_is_not_what_seen_means(api, brain):
     brain("catchup")
     make(api, "Not in this part", tags=["elsewhere"])
@@ -492,6 +568,7 @@ def test_ready_answers_blocked_and_names_the_record(api, brain):
     assert brain("task", "ready", task["number"], token="agents", code=3).strip() == (
         "Built thing finished, not read yet: The thing is built")
     assert json.loads(brain("--json", "task", "ready", task["number"], token="agents", code=3))["unread"]
+    brain("catchup")
     brain("catchup", "--ack", record["id"])
     assert brain("task", "ready", task["number"], token="agents").strip() == "Built thing may start"
 
@@ -514,11 +591,14 @@ def test_the_upgrade_leaves_nothing_new_and_nothing_held(cluster, service_config
         brain_server.set_context(cur, config, SYSTEM, list(HIDING), "owner", "test")
         cur.execute("INSERT INTO node (kind, title, tags, trust) VALUES ('task', 'old task', '{}', 'agent') RETURNING id")
         task = cur.fetchone()["id"]
-        for tags in (["closing-record"], ["closing-record", "prv"]):
-            cur.execute("INSERT INTO node (kind, title, tags, trust) VALUES ('note', 'old record', %s, 'agent')"
-                        " RETURNING id", (tags,))
+        for title, tags in (("old record", ["closing-record"]), ("old record", ["closing-record", "prv"]),
+                            ("deleted record", ["closing-record"])):
+            cur.execute("INSERT INTO node (kind, title, tags, trust) VALUES ('note', %s, %s, 'agent')"
+                        " RETURNING id", (title, tags))
             cur.execute("INSERT INTO edge (src, dst, type, method, trust) VALUES (%s, %s, 'about', 'manual', 'agent')",
                         (cur.fetchone()["id"], task))
+        cur.execute("UPDATE node SET deleted_at = now() WHERE title = 'deleted record' RETURNING id")
+        deleted = {"id": cur.fetchone()["id"]}
     config["migrations"] = str(SRC / "migrations")
     brain_server.migrate(config)
     listening = dict(brain_server.LISTEN_DATABASE)
@@ -530,6 +610,9 @@ def test_the_upgrade_leaves_nothing_new_and_nothing_held(cluster, service_config
             assert held["may"] == "go" and held["unread"] == []
             closing(api, held)
             assert look(api, held)["may"] == "wait" and len(listing(api, new=1)["changes"]) == 1
+            # One that was deleted then was not there to be read.
+            patch(api, deleted, deleted=False)
+            assert [u["title"] for u in look(api, held)["unread"]][:1] == ["deleted record"]
     finally:
         brain_server.LISTEN_DATABASE.clear()
         brain_server.LISTEN_DATABASE.update(listening)

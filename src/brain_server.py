@@ -3867,14 +3867,18 @@ def last_change(cur, before=2**63 - 1):
     return cur.fetchone()["seq"]
 
 
-def owners_position(cur):
+def owners_position(cur, caller):
     """(seq, as an answer shows it): shown, it is the last change the caller
-    sees up to it, for the bare number could tell of a hidden one."""
+    sees up to it, for the bare number could tell of a hidden one. So could
+    the time, which moves with it: only who sees every record is given that."""
     cur.execute("SELECT seq, at FROM caught_up")
     row = cur.fetchone()
     if row is None:
         return 0, None
-    return row["seq"], {"cursor": str(last_change(cur, row["seq"] + 1)), "at": utc(row["at"])}
+    shown = {"cursor": str(last_change(cur, row["seq"] + 1))}
+    if not set(HIDING) - set(caller.clearance):
+        shown["at"] = utc(row["at"])
+    return row["seq"], shown
 
 
 def catchup(cur, caller, query, body):
@@ -3892,7 +3896,7 @@ def catchup(cur, caller, query, body):
     # First: a write that commits after this line is left to the next request
     # rather than passed over by its cursor.
     head = last_change(cur, before)
-    position, seen = owners_position(cur)
+    position, seen = owners_position(cur, caller)
     cur.execute(f"SELECT c.seq FROM node n JOIN change c ON c.node_id = n.id AND c.revision = n.revision WHERE {UNREAD}")
     unread = [row["seq"] for row in cur.fetchall()]
     clauses = [UNLOGGED, "(a.kind IS DISTINCT FROM 'process' OR c.seq = ANY(%(unread)s))"]
@@ -3947,7 +3951,9 @@ def catchup(cur, caller, query, body):
         if entries and left < 0:
             break
         entries.append(entry)
-    return {"changes": entries, "cursor": str(head), "more": len(rows) > len(entries), "seen": seen}
+    # Not below AFTER: where the record written there is hidden by now, a lower
+    # cursor would list that write again once it is shown.
+    return {"changes": entries, "cursor": str(max(head, after)), "more": len(rows) > len(entries), "seen": seen}
 
 
 def catch_up(cur, caller, query, body):
@@ -3964,22 +3970,21 @@ def catch_up(cur, caller, query, body):
     cur.execute("INSERT INTO caught_up (seq, by) VALUES (%s, brain_actor()) ON CONFLICT (one)"
                 " DO UPDATE SET seq = excluded.seq, at = excluded.at, by = excluded.by"
                 " WHERE caught_up.seq < excluded.seq", (cursor,))
-    return {"seen": owners_position(cur)[1]}
+    return {"seen": owners_position(cur, caller)[1]}
 
 
 def acknowledge(cur, caller, query, body):
     """The owner has read one closing record. Answers no more than its id and
     the time: an acknowledging token reads nothing."""
-    if body.keys() - {"id", "cursor"}:
+    if body.keys() != {"id", "cursor"}:
         raise Fail(400, "send id, a closing record, and cursor, that of the list the owner was shown")
+    cursor = change_cursor(body["cursor"], "cursor")
     if caller.trust != "owner":
         raise Fail(403, "only the owner acknowledges a closing record, and this token is not the owner's")
     nid = find_among(cur, parse_node_ref(body.get("id"), "id"), "closing record", CLOSING)
-    if body.get("cursor") is not None:
-        cur.execute("SELECT FROM change WHERE node_id = %s AND seq > %s LIMIT 1",
-                    (nid, change_cursor(body["cursor"], "cursor")))
-        if cur.fetchone() is not None:
-            raise Fail(409, "this closing record has changed since that list: show it again")
+    cur.execute("SELECT FROM change WHERE node_id = %s AND seq > %s LIMIT 1", (nid, cursor))
+    if cur.fetchone() is not None:
+        raise Fail(409, "this closing record has changed since that list: show it again")
     cur.execute("INSERT INTO acknowledged (node_id, digest, by)"
                 " SELECT id, brain_text_digest(title, body), brain_actor() FROM node WHERE id = %s"
                 " ON CONFLICT (node_id) DO UPDATE SET digest = excluded.digest, at = excluded.at, by = excluded.by"
@@ -4788,6 +4793,14 @@ SNAPSHOT_READS = (search, like, wake, zoom, recall, log_blocks, due, show, list_
                   catchup)
 
 
+def reads_snapshot(handler, body):
+    """Whether a request is one of those reads, brain_changes over MCP included."""
+    if handler is mcp:
+        params = body.get("params")
+        return isinstance(params, dict) and params.get("name") == "brain_changes"
+    return handler in SNAPSHOT_READS
+
+
 def database_error(error):
     message = (error.diag.message_primary or str(error)).strip()
     if isinstance(error, errors.InsufficientPrivilege):
@@ -5115,7 +5128,7 @@ class Handler(BaseHTTPRequestHandler):
             if handler in (add_node, edit_node):
                 read_page(body)
             session = (self.headers.get("X-Brain-Session") or "")[:200]
-            with connect(self.server.config, handler in SNAPSHOT_READS) as conn, conn.transaction(), \
+            with connect(self.server.config, reads_snapshot(handler, body)) as conn, conn.transaction(), \
                     conn.cursor() as cur:
                 set_context(cur, self.server.config, caller.actor, caller.clearance, caller.trust, session)
                 if method != "GET" and handler not in (mcp, task_batch):

@@ -844,7 +844,8 @@ catchup`), MCP (`brain_changes`) and any page show this one answer:
   kinds; `tag=NAME` only records that carry this tag now; together, all of
   them hold. `limit` is 1 to 200, 50 without it. An answer stops at 64 KiB, so
   it can hold fewer entries than `limit`: go by `more`.
-- `cursor` is the newest write the answer accounts for. Ask with `after` that
+- `cursor` is the newest write the answer accounts for, never below the `after`
+  you gave. Ask with `after` that
   cursor for what came since. For the next page back, repeat the request
   with `before` the last entry's cursor while `more` is true. The `cursor`
   to keep is the **first** page's.
@@ -871,8 +872,12 @@ catchup`), MCP (`brain_changes`) and any page show this one answer:
 caught up, and when they said so. It is `seen`, `null` until first set. A
 write after it is `new`. Reading never moves it, in any interface.
 `POST /v1/catchup/seen` with `{"cursor": "19102"}` does, and answers
-`{"seen": {"cursor", "at"}}`. Send the `cursor` of the list the owner was
-shown, once they were shown all of it, not a newer one. The position never
+`{"seen": {"cursor", "at"}}`. `at` is given only to a caller cleared for every
+hiding tag, the memory log's included: for others the key is absent, as the time
+would tell of writes they cannot see. Send only the `cursor` of a list
+without `kind` or `tag`, its first page's, once the owner was shown every page of it.
+brain cannot tell such a cursor from another, and a filtered or half-read
+list's would pass over writes that nobody saw. The position never
 moves back: an older cursor, from a page left open, changes nothing. A cursor
 brain has not reached is refused (400). Moving it takes owner trust and
 clearance for every hiding tag declared but the memory log's (403
@@ -884,15 +889,17 @@ token too.
 not. On a live one `node.acknowledged` is `{"at": "…"}` or `null` (the key is
 absent on every other record). While it is `null`, the record's newest write
 is `new`, however old, and its earlier writes are not, so it is listed as new
-once. `POST /v1/catchup/acknowledged` with `{"id": REF}` acknowledges it and
+once. `POST /v1/catchup/acknowledged` with `{"id": REF, "cursor": "19102"}` acknowledges it and
 answers `{"id", "at"}`, nothing more; it takes owner trust (403
 otherwise). Anything but a live closing record within clearance answers 404.
-With `cursor`, that of the list the owner was shown, a record written to
-since is refused (409) and should be shown again.
+`cursor` is that of the list the owner read it in. It is required, so that no
+text is acknowledged unseen: a record written to since is refused (409) and
+should be shown again.
 An acknowledgement is of the text: when the title or body changes afterwards,
 the record is new again until acknowledged once more; other changes
 (tags, props) leave it acknowledged. Sending it again changes nothing.
-The records there at the upgrade to 0.25 count as acknowledged, and the
+The records there at the upgrade to 0.25 count as acknowledged (not deleted ones,
+which are new when restored), and the
 position begins at the newest write of that moment.
 
 **A closing record holds its project's task.** An agent links its closing

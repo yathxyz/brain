@@ -71,8 +71,8 @@ CREATE POLICY changed ON acknowledged FOR UPDATE
     USING (brain_trust() = 'owner' AND EXISTS (SELECT FROM node WHERE id = node_id));
 
 -- The owner does not begin with a pile, nor is a task held by an old record:
--- all there is counts as read.
+-- all there is counts as read. A deleted record is not there: restored, it is new.
 INSERT INTO caught_up (seq, by) SELECT max(seq), brain_actor() FROM change HAVING max(seq) IS NOT NULL;
 INSERT INTO acknowledged (node_id, digest, by)
 SELECT id, brain_text_digest(title, body), brain_actor() FROM node
-WHERE kind = 'note' AND tags @> '{closing-record}';
+WHERE kind = 'note' AND deleted_at IS NULL AND tags @> '{closing-record}';

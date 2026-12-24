@@ -323,7 +323,7 @@ contacting a server or reading a token.
     brain changes [--after CURSOR|now] [--kind K] [--follow]
     brain catchup [--kind K] [--tag T]      what is new to the owner: finished agents, then day by day
     brain catchup --seen [CURSOR]           the owner has read the last list shown here
-    brain catchup --ack ID...               the owner has read these closing records
+    brain catchup --ack ID... [--cursor C]  the owner has read these closing records
     brain import -t TAG... [--harness claude|codex|omp] [--dry-run]
     brain kinds      brain whoami      brain --json <command> ...
 

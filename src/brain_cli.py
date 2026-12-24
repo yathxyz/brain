@@ -515,6 +515,23 @@ def last_list(client):
     return home / "brain" / f"catchup-{name}"
 
 
+def show_closing_records(client, args):
+    """Print the records --ack names when no list was shown here, and say how to
+    acknowledge them as printed."""
+    command = "brain --owner catchup" if args.owner else "brain catchup"
+    if args.json:
+        raise BrainError(f"nothing was listed here yet: run {command} first, or give --cursor, that of the list shown")
+    # First: a record that changes after this line is refused for this cursor.
+    cursor = client.call("GET", "/v1/catchup", {"limit": 1})["cursor"]
+    for ref in args.ack:
+        record = client.call("GET", f"/v1/nodes/{client.resolve(ref)}")
+        if record["kind"] != "note" or "closing-record" not in record["tags"]:
+            raise BrainError(f"{ref} is not a closing record")
+        print(brain_format.node(record), flush=True)
+    raise BrainError("nothing is acknowledged yet, for no list was shown here. When you have read the above:\n"
+                     f"{command} --ack {' '.join(args.ack)} --cursor {cursor}")
+
+
 def catchup_command(client, args):
     """brain catchup, --seen and --ack. Listing moves nothing in brain."""
     kept = last_list(client)
@@ -529,8 +546,11 @@ def catchup_command(client, args):
                 print(f"caught up to {out['seen']['cursor']}")
             return out
         if args.ack:
-            out = [client.call("POST", "/v1/catchup/acknowledged",
-                               body={"id": ref, **({"cursor": shown} if shown else {})}) for ref in args.ack]
+            cursor = args.cursor or shown
+            if not cursor:
+                show_closing_records(client, args)
+            out = [client.call("POST", "/v1/catchup/acknowledged", body={"id": ref, "cursor": cursor})
+                   for ref in args.ack]
             if not args.json:
                 print("\n".join(f"{brain_format.short_id(record['id'])} acknowledged" for record in out))
             return out
@@ -1070,6 +1090,7 @@ def command():
     what.add_argument("--seen", nargs="?", const="", metavar="CURSOR",
                       help="you have read the last whole list shown here, or up to CURSOR (`cursor` with --json)")
     what.add_argument("--ack", nargs="+", metavar="ID", help="you have read these closing records")
+    p.add_argument("--cursor", help="with --ack: that of the list you read them in, if not the last one shown here")
 
     p = commands.add_parser("export", help="tasks as an Org file, or references as BibLaTeX (read-only copies)")
     p.add_argument("format", choices=["org", "bib"])
@@ -1106,6 +1127,8 @@ def command():
     if at is not None and argv[at] == "tag" and not {"-h", "--help"} & {*argv[at + 1:]}:
         retag, argv = retag_words(argv[at + 1:]), argv[:at + 1]
     args = parser.parse_args(join_cursors(argv))
+    if args.command == "catchup" and args.cursor and not args.ack:
+        parser.error("--cursor goes with --ack")
 
     if args.command == "guide":
         print(GUIDE.read_text())
