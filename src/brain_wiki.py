@@ -118,14 +118,16 @@ class Brain:
             raise Missing
         return node
 
-    def every(self, kind, **query):
-        """Every record of a KIND, by name."""
-        rows, after = [], ""
-        while found := self.get("/v1/titles", kind=kind, limit=BRAIN_PAGE, after=after, **query)["results"]:
-            if found[-1]["id"] <= after:
-                raise RuntimeError("brain gave the same titles again")  # one from before `after`
-            rows += found
-            after = found[-1]["id"]
+    def every(self, kinds, **query):
+        """Every record of some KINDS, by name."""
+        rows = []
+        for kind in kinds:
+            after = ""
+            while found := self.get("/v1/titles", kind=kind, limit=BRAIN_PAGE, after=after, **query)["results"]:
+                if found[-1]["id"] <= after:
+                    raise RuntimeError("brain gave the same titles again")  # one from before `after`
+                rows += found
+                after = found[-1]["id"]
         return rows
 
 
@@ -144,10 +146,6 @@ def name(row):
 
 def href(row):
     return "/r/" + quote(name(row), safe=":")
-
-
-def link(row):
-    return f'<a href="{e(href(row))}">{e(row["title"] or "Untitled")}</a>'
 
 
 def html_page(node):
@@ -266,9 +264,17 @@ class Wiki:
         self.zone, self.host = ZoneInfo(config.get("zone", "UTC")), config.get("host")
         self.roots = [os.path.realpath(root) for root in config.get("files", [])]
         self.folder, self.copy_hours = Path(config["copy"]) if config.get("copy") else None, config.get("copyHours", 24)
-        self.notice = ""
+        self.ask_first = config.get("askFirst", False)
+        self.notice, self.named = "", None
 
     # Where the words of a page come together.
+
+    def link(self, row):
+        """A record by its title: the one way a page names another. The copy
+        notes whom its pages name, but for the untitled, whom brain does not list."""
+        if self.named is not None and row["title"]:
+            self.named.add(row["id"])
+        return f'<a href="{e(href(row))}">{e(row["title"] or "Untitled")}</a>'
 
     def page(self, title, main, *, foot="", words="", status=200):
         notice = f'<p class="notice">{e(self.notice)}</p>' if self.notice else ""
@@ -323,7 +329,7 @@ class Wiki:
 
     def rows(self, rows, dated=None, late=()):
         """A list of records, each with its kind and the date DATED gives it; those in LATE are overdue."""
-        lines = [f'<li>{self.when(dated(row), short=True) if dated else ""} {link(row)} <small>{e(row["kind"])}'
+        lines = [f'<li>{self.when(dated(row), short=True) if dated else ""} {self.link(row)} <small>{e(row["kind"])}'
                  f'{", <span class=late>overdue</span>" if row in late else ""}</small></li>' for row in rows]
         return f'<ul class="list">{"".join(lines)}</ul>'
 
@@ -363,16 +369,16 @@ class Wiki:
         if path == "/search":
             return self.search(query.get("q", "").strip(), query.get("kind"))
         if section == "all" and (not rest or rest in LISTED):
-            return self.all(rest)
+            return self.all(rest, self.brain.every([rest] if rest else LISTED))
         if section == "tag" and rest:
-            return self.tag(rest)
+            return self.tag(rest, self.brain.every(LISTED, tag=rest))
         if section == "r" and rest:
             node = self.brain.node(rest)
             return self.record(node) if rest == name(node) else Answer(302, b"", headers={"Location": href(node)})
-        if section in ("raw", "text") and UUID.fullmatch(rest):
+        if section in ("raw", "run", "text") and UUID.fullmatch(rest):
             node = self.brain.node(rest)
             if html_page(node):
-                return self.raw(node) if section == "raw" else self.as_text(node)
+                return {"raw": self.raw, "run": self.running, "text": self.as_text}[section](node)
         if section == "file" and UUID.fullmatch(rest):
             return self.file(self.file_path(self.brain.node(rest)))
         raise Missing
@@ -395,7 +401,14 @@ class Wiki:
             lambda row: datetime.fromisoformat(row["updated_at"]).astimezone(self.zone).date().isoformat())
         return self.page(title, main)
 
-    def record(self, node):
+    def asks(self, node):
+        """Whether an HTML note waits for a click: it says it was taken from elsewhere, and the settings want that."""
+        return self.ask_first and bool((html_page(node) or {}).get("source"))
+
+    def running(self, node):
+        return self.record(node, run=True)
+
+    def record(self, node, run=False):
         props, kind = node["props"], node["kind"]
         interactive = html_page(node)
         meta = [f'{kind.capitalize()}{", an HTML page" if interactive else ""}, changed {self.day(node["updated_at"])},'
@@ -407,7 +420,10 @@ class Wiki:
         main = [f'<h1>{e(node["title"] or "Untitled")}</h1><p class="meta">{"<br>".join(meta)}</p>']
         if fields:
             main.append(f'<dl>{"".join(fields)}</dl>')
-        if interactive:
+        if interactive and self.asks(node) and not run:
+            main.append('<p class="links"><span>This page was taken from elsewhere, and runs a program of its own.</span> '
+                        f'<a href="/run/{node["id"]}">Run it</a> <a href="/text/{node["id"]}">Its text</a></p>')
+        elif interactive:
             main.append(f"""<div id="page">
 <p class="links"><span>Below is a page from the notes, not the wiki itself. Never type a password into it.</span>
 <a href="/text/{node["id"]}">Its text</a> <a href="#page">Fill the window</a> <a href="#top">Back to the note</a></p>
@@ -435,10 +451,10 @@ class Wiki:
             found = {}
             for row in links:
                 if row["forward"] == forward and row["kind"] in KINDS:
-                    found.setdefault(row["id"], (row, []))[1].append(row["rel"].replace("_", " "))
+                    found.setdefault(row["id"], (row, set()))[1].update({row["rel"].replace("_", " ")} - {"links to", "linked from"})
             groups = []
             for kind, plural in KINDS.items():
-                lines = [f"<li>{link(row)} <small>{e(', '.join(sorted({*rels} - {'links to', 'linked from'})))}</small></li>"
+                lines = [f"<li>{self.link(row)} <small>{e(', '.join(sorted(rels)))}</small></li>"
                          for row, rels in found.values() if row["kind"] == kind]
                 if lines:
                     groups.append(f'<dt>{plural}</dt><dd><ul class="list">{"".join(lines)}</ul></dd>')
@@ -450,7 +466,7 @@ class Wiki:
 
     def task_fields(self, node):
         props = node["props"]
-        waits = ", ".join(link({**task, "kind": "task"}) for task in node.get("waits_for", ())
+        waits = ", ".join(self.link({**task, "kind": "task"}) for task in node.get("waits_for", ())
                           if not (task["finished"] or task["ahead"] or task["deleted_at"]))
         may = {"wait": "not yet", "prepare": "not yet, only be prepared"}.get(node.get("may"))
         return [("State", e(props.get("state") or "todo")),
@@ -508,12 +524,11 @@ class Wiki:
                 f'<nav class="links" aria-label="Kind">{nav}</nav>' if nav else ""]
         for row in rows:
             snippet = re.sub(r"«([^«»]*)»", r"<mark>\1</mark>", e(excerpt(row.get("snippet") or "")))
-            main.append(f'<h2>{link(row)}</h2><p><small>{e(row["kind"])}, {self.day(row["updated_at"])}'
+            main.append(f'<h2>{self.link(row)}</h2><p><small>{e(row["kind"])}, {self.day(row["updated_at"])}'
                         f'{", near in meaning" if row.get("by") == "meaning" else ""}</small><br>{snippet}</p>')
         return "\n".join(main)
 
-    def all(self, kind):
-        rows = [row for one in ([kind] if kind else LISTED) for row in self.brain.every(one)]
+    def all(self, kind, rows):
         nav = "".join(f'<a href="/all{"/" + k if k else ""}"{" aria-current=page" if k == kind else ""}>{label}</a>'
                       for k, label in {"": "All", **{k: KINDS[k] for k in LISTED}}.items())
         letters = {}
@@ -525,8 +540,7 @@ class Wiki:
         return self.page("All pages", f'<h1>{KINDS.get(kind, "All pages")}</h1><nav class="links" aria-label="Kind">{nav}'
                          f'</nav><nav class="links letters" aria-label="First letter">{jump}</nav>{parts}')
 
-    def tag(self, tag):
-        rows = [row for kind in LISTED for row in self.brain.every(kind, tag=tag)]
+    def tag(self, tag, rows):
         if not rows:
             raise Missing
         parts = [f"<h2>{KINDS[kind]}</h2>{self.rows(some)}" for kind in LISTED
@@ -599,7 +613,7 @@ class Wiki:
             return {"Content-Security-Policy": RAW_POLICY, "Connection-Allowlist": "()"}
         if section == "file":
             return {"Content-Security-Policy": FILE_POLICY}
-        frame = f"; frame-src WIKI/raw/{rest}" if section == "r" and UUID.fullmatch(rest) else ""
+        frame = f"; frame-src WIKI/raw/{rest}" if section in ("r", "run") and UUID.fullmatch(rest) else ""
         return {"Content-Security-Policy": (PAGE_POLICY + frame).replace("WIKI", self.origin),
                 "Cross-Origin-Opener-Policy": "same-origin"}
 
@@ -611,15 +625,15 @@ class Wiki:
 
     def copy_stands(self):
         """Whether the last copy will do: it is not old, and brain still
-        shows every record in it. That takes brain a few questions, and the
-        copy at least one for each record."""
+        shows every record a page of it names. That takes brain a few
+        questions, and the copy at least one for each record."""
         try:
             index = json.loads((self.folder / "current" / "index.json").read_text())
         except (OSError, ValueError):
             return False
-        shown = {row["id"] for kind in LISTED for row in self.brain.every(kind)}
+        shown = {row["id"] for row in self.brain.every(KINDS)}
         return 0 <= time.time() - index["at"] < self.copy_hours * 3600 \
-            and all(row["id"] in shown for row in index["rows"])
+            and shown.issuperset(index["named"])
 
     def write_copy(self):
         """Every page but the cards' in a new folder, which then takes the old one's place.
@@ -636,15 +650,15 @@ class Wiki:
 
         try:
             new.mkdir(parents=True)
-            began = time.time()
-            rows = [row for kind in LISTED for row in self.brain.every(kind)]
+            began, self.named = time.time(), set()
+            rows = self.brain.every(LISTED)
             index, files, failed = [], {}, []
-            for path in ["/", "/all", *(f"/all/{kind}" for kind in LISTED),
-                         *(f"/tag/{quote(tag, safe='')}" for tag in sorted({t for row in rows for t in row["tags"]}))]:
-                try:
-                    keep(path, self.answer(path, {}))
-                except Missing:
-                    pass  # a tag gone since
+            keep("/", self.start())
+            keep("/all", self.all("", rows))
+            for kind in LISTED:
+                keep(f"/all/{kind}", self.all(kind, [row for row in rows if row["kind"] == kind]))
+            for tag in {tag for row in rows for tag in row["tags"]}:
+                keep(f"/tag/{quote(tag, safe='')}", self.tag(tag, [row for row in rows if tag in row["tags"]]))
             for row in rows:
                 try:
                     node = self.brain.node(row["id"])
@@ -653,6 +667,8 @@ class Wiki:
                     if html_page(node):
                         keep(f'/raw/{node["id"]}', self.raw(node))
                         keep(f'/text/{node["id"]}', self.as_text(node))
+                        if self.asks(node):
+                            keep(f'/run/{node["id"]}', self.running(node))
                     if node["kind"] == "file":
                         files[node["id"]] = self.file_path(node)
                 except Missing:
@@ -661,7 +677,8 @@ class Wiki:
                     raise
                 except Exception:  # noqa: BLE001 - reported by main
                     failed.append(row["id"])
-            (new / "index.json").write_text(json.dumps({"at": began, "notice": self.notice, "rows": index, "files": files}))
+            (new / "index.json").write_text(json.dumps({"at": began, "named": sorted(self.named), "notice": self.notice,
+                                                        "rows": index, "files": files}))
             link_new = self.folder / "next"
             link_new.unlink(missing_ok=True)
             link_new.symlink_to(new.name)
@@ -669,6 +686,8 @@ class Wiki:
         except BaseException:
             shutil.rmtree(new, ignore_errors=True)
             raise
+        finally:
+            self.named = None
         for old in self.folder.iterdir():
             if old.is_dir() and not old.is_symlink() and old != new:
                 shutil.rmtree(old, ignore_errors=True)

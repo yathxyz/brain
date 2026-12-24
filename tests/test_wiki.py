@@ -226,6 +226,26 @@ def test_kinds_without_a_page(wiki, brain):
 # --- HTML notes
 
 
+def test_a_page_from_elsewhere_can_wait_for_a_click(wiki, brain, monkeypatch):
+    foreign, own = (brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": title, "html": HOSTILE, **more}) for title, more in
+                    (("Foreign page", {"source": {"url": "https://pages.example/tide"}}), ("Own page", {})))
+    assert "<iframe" in wiki.ask(f"/r/{foreign['id']}").text
+    monkeypatch.setattr(wiki.server.wiki, "ask_first", True)
+    asks = wiki.ask(f"/r/{foreign['id']}")
+    assert "<iframe" not in asks.text and f'href="/run/{foreign["id"]}"' in asks.text
+    runs = wiki.ask(f"/run/{foreign['id']}")
+    assert f'src="/raw/{foreign["id"]}"' in runs.text and "Never type a password" in runs.text
+    assert runs.headers["Content-Security-Policy"].endswith(f"frame-src https://wiki.example/raw/{foreign['id']}")
+    # Opened by itself, the page leads to the question, not past it.
+    assert wiki.ask(f"/raw/{foreign['id']}", Sec_Fetch_Dest="document").headers["Location"] == f"/r/{foreign['id']}"
+    assert "<iframe" in wiki.ask(f"/r/{own['id']}").text
+    # The copy asks too.
+    program = brain_wiki.Wiki({**wiki.config, "askFirst": True})
+    program.write_copy()
+    held = {path: (program.folder / "current" / program.copied(f"/{path}/{foreign['id']}")).read_text() for path in ("r", "run")}
+    assert "<iframe" not in held["r"] and "<iframe" in held["run"]
+
+
 def test_an_html_note_is_shown_in_a_locked_frame(wiki, brain):
     note = brain.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Tide table", "html": HOSTILE})
     holder = wiki.ask(f"/r/{note['id']}")
@@ -447,6 +467,11 @@ def test_the_copy_stands_in_while_brain_is_down(wiki, brain, add, held, monkeypa
     assert os.readlink(folder / "current") == before and len(list(folder.iterdir())) == 2
 
 
+def copied_with(program, words):
+    """The files of the copy that hold some WORDS."""
+    return [path for path in (program.folder / "current").iterdir() if words.encode() in path.read_bytes()]
+
+
 def test_a_record_hidden_while_the_copy_is_written(wiki, brain, add, monkeypatch):
     note, node = add("note", "Hidden meanwhile"), brain_wiki.Brain.node
 
@@ -455,9 +480,43 @@ def test_a_record_hidden_while_the_copy_is_written(wiki, brain, add, monkeypatch
             brain.ok("PATCH", f"/v1/nodes/{ref}", body={"tags": ["prv"]})
         return node(self, ref)
 
-    monkeypatch.setattr(brain_wiki.Brain, "node", late)
-    brain_wiki.Wiki(wiki.config).write_copy()
-    assert "Hidden meanwhile" not in (wiki.server.wiki.folder / "current" / "index.json").read_text()
+    program = brain_wiki.Wiki(wiki.config)
+    with monkeypatch.context() as patched:
+        patched.setattr(brain_wiki.Brain, "node", late)
+        program.write_copy()
+    assert "Hidden meanwhile" not in (program.folder / "current" / "index.json").read_text()
+    # The lists were written before, so the next look must find it.
+    assert copied_with(program, "Hidden meanwhile") and not program.copy_stands()
+    program.write_copy()
+    assert not copied_with(program, "Hidden meanwhile") and program.copy_stands()
+
+
+def test_a_record_hidden_after_its_page_failed(wiki, brain, add, monkeypatch):
+    broken, record = add("note", "Broken title"), brain_wiki.Wiki.record
+    program = brain_wiki.Wiki(wiki.config)
+    with monkeypatch.context() as patched:
+        patched.setattr(brain_wiki.Wiki, "record", lambda self, node: record(self, node) if node["id"] != broken["id"] else 1 / 0)
+        assert program.write_copy()[1] == [broken["id"]]
+    assert copied_with(program, "Broken title") and program.copy_stands()
+    brain.ok("PATCH", f"/v1/nodes/{broken['id']}", body={"tags": ["prv"]})
+    assert not program.copy_stands()
+
+
+@pytest.mark.parametrize("change", [{"tags": ["prv"]}, {"deleted": True}])
+def test_the_copy_names_no_card_that_was_hidden(wiki, brain, add, change):
+    program, deck = brain_wiki.Wiki(wiki.config), add("note", "Deck of the marsh")
+    card = brain.ok("POST", "/v1/nodes", body={"kind": "flashcard", "title": "Card of the deck", "props": {"front": "a", "back": "b"}})
+    # Neither an untitled neighbour nor a finished one makes the copy look old.
+    untitled = brain.ok("POST", "/v1/nodes", body={"kind": "note", "body": "Words without a title."})
+    done = add("task", "Done beside the deck", state="done")
+    for other in (card, untitled, done):
+        brain.ok("POST", "/v1/edges", body={"src": other["id"], "type": "about", "dst": deck["id"]})
+    program.write_copy()
+    assert copied_with(program, "Card of the deck") and program.copy_stands()
+    brain.ok("PATCH", f"/v1/nodes/{card['id']}", body=change)
+    assert not program.copy_stands()
+    program.write_copy()
+    assert not copied_with(program, "Card of the deck") and program.copy_stands()
 
 
 def test_when_the_copy_is_written_anew(wiki, brain, add, monkeypatch):

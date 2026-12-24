@@ -18,7 +18,7 @@
       tokenFile = "/run/credentials/${unit}.service/token";
       proxySecretFile = "/run/credentials/${unit}.service/proxy-secret";
       copy = "/var/lib/brain-wiki";
-      copyHours = cfg.copyHours;
+      inherit (cfg) copyHours askFirst;
     });
   confined = {
     User = "brain-wiki";
@@ -121,10 +121,15 @@ in {
       default = [];
       description = "The folders whose files the wiki may hand out, where a file record names them. The user brain-wiki must be able to read them.";
     };
+    askFirst = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether an HTML note that names a source elsewhere waits for a click before it runs. A note without one runs at once either way.";
+    };
     copyEvery = lib.mkOption {
       type = lib.types.str;
       default = "15min";
-      description = "How often the copy is looked at, and written anew when a record in it was hidden or removed: also the longest such a record stays in it.";
+      description = "How often the copy is looked at, and written anew when a record it names was hidden or removed: also the longest such a record stays in it.";
     };
     copyHours = lib.mkOption {
       type = lib.types.ints.positive;

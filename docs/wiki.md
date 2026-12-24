@@ -17,6 +17,7 @@ own but the copy below. Its pages have no script.
 | `/tag/TAG` | the records with a tag |
 | `/search?q=&kind=` | brain's search, the first 50; a record found by meaning alone is marked |
 | `/text/ID` | the text brain reads in an HTML note |
+| `/run/ID` | the page of an HTML note with the frame in it, where `/r/ID` asks first (`askFirst`) |
 | `/raw/ID` | an HTML note itself, for the frame in its page only |
 | `/file/ID` | the bytes of a file record |
 
@@ -69,9 +70,14 @@ This was tried with hostile pages in Chromium 159, Firefox 162 and WebKitGTK
 2.54. What remains: in some browsers a page can still send out **its own**
 contents, or what is typed into it, by means these policies do not govern; it
 can draw a false sign-in; after a click in it, it can overwrite the clipboard;
-and a page in an endless loop can hang its tab. It runs as soon as its record
-is opened; `/text/ID` shows what it says without running it. The line above the frame says therefore whose page it is. Keep secrets out of
-HTML notes, and type none into them.
+and a page in an endless loop can hang its tab. The line above the frame says therefore whose page it is. Keep secrets
+out of HTML notes, and type none into them.
+
+A page runs as soon as its record is opened; `/text/ID` shows what it says
+without running it. With `askFirst`, off by default, a page that was taken
+from elsewhere runs only after a click. That is one whose record names a
+`source` (`brain add note --html FILE --source URL`): brain knows no other
+sign of it, so a foreign page added without its source runs at once.
 
 ## Files
 
@@ -99,8 +105,8 @@ says so and from when it is, only while brain cannot be reached or fails
 still read from their folder.
 
 Every 15 minutes (`copyEvery`) the job reads brain's lists of titles. It
-writes the copy anew when a record in it is no longer there, and otherwise
-once a day (`copyHours`), for that asks brain for every record: 3,000 took
+writes the copy anew when a record that a page of it names is no longer there, and otherwise
+once a day (`copyHours`), for that asks it for every record: 3,000 took
 5,800 requests and 9 minutes on a busy machine, the lists 20 requests and a
 second. **So a record that is hidden or removed can be in the copy for up to
 15 minutes and the time of writing, and longer while brain is down or the
