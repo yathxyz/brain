@@ -15,7 +15,7 @@ own but the copy below. Its pages have no script.
 | `/r/REF` | a record: its text, fields, tags, links and what links to it |
 | `/all`, `/all/KIND` | every note, task, reference, file and memory by title |
 | `/tag/TAG` | the records with a tag |
-| `/search?q=&kind=` | brain's search, the first 50 |
+| `/search?q=&kind=` | brain's search, the first 50; a record found by meaning alone is marked |
 | `/text/ID` | the text brain reads in an HTML note |
 | `/raw/ID` | an HTML note itself, for the frame in its page only |
 | `/file/ID` | the bytes of a file record |
@@ -68,8 +68,9 @@ An HTML note is a program by whoever wrote it. Its page holds it in a frame:
 This was tried with hostile pages in Chromium 159, Firefox 162 and WebKitGTK
 2.54. What remains: in some browsers a page can still send out **its own**
 contents, or what is typed into it, by means these policies do not govern; it
-can draw a false sign-in; and a page in an endless loop can hang its tab. The
-line above the frame says therefore whose page it is. Keep secrets out of
+can draw a false sign-in; after a click in it, it can overwrite the clipboard;
+and a page in an endless loop can hang its tab. It runs as soon as its record
+is opened; `/text/ID` shows what it says without running it. The line above the frame says therefore whose page it is. Keep secrets out of
 HTML notes, and type none into them.
 
 ## Files
@@ -79,7 +80,8 @@ folder named in `files`. What counts is where the opened file is, after
 every link. Pictures, sound and film are recognised by their first bytes, not
 by what the record says, and served under a policy that runs nothing;
 everything else, PDF and HTML included, is a download. Parts of a file can be
-asked for, so a film can be wound forward.
+asked for, so a film can be wound forward. An SVG picture is shown, and its
+scripts do not run.
 
 brain's backup holds the records, not these files: the folders need a backup
 of their own. There is no limit on size; 200 MB a file is a sensible most.
