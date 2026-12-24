@@ -98,16 +98,17 @@ says so and from when it is, only while brain cannot be reached or fails
 (5xx), never when brain refuses. Search then finds titles only; files are
 still read from their folder.
 
-Every 15 minutes (`copyEvery`) the job reads brain's lists of titles and
-writes the copy anew if a record in it is no longer there or has another
-title, and otherwise when it is six hours old (`copyHours`), for that asks
-brain for every record. **So a record that is hidden or removed can be in the
-copy for up to 15 minutes, and longer while brain is down or the copy fails;
-what was only taken out of a text, for up to six hours.** What was written
-since the copy was made is not in it. To be rid of the
-first at once, start `brain-wiki-copy.service`; of the second, delete
-`/var/lib/brain-wiki` before. Leave that folder out of backups: it would keep
-there what was removed here.
+Every 15 minutes (`copyEvery`) the job reads brain's lists of titles. It
+writes the copy anew when a record in it is no longer there, and otherwise
+once a day (`copyHours`), for that asks brain for every record: 3,000 took
+5,800 requests and 9 minutes on a busy machine, the lists 20 requests and a
+second. **So a record that is hidden or removed can be in the copy for up to
+15 minutes and the time of writing, and longer while brain is down or the
+copy fails; what was only taken out of a text or title, for a day.** What was
+written since is not in it. To be rid of the first at once, start
+`brain-wiki-copy.service`; of the second, delete `/var/lib/brain-wiki`
+before. Leave that folder out of backups: it would keep there what was
+removed here.
 
 ## Settings
 

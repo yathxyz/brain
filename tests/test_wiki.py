@@ -473,13 +473,11 @@ def test_when_the_copy_is_written_anew(wiki, brain, add, monkeypatch):
     with monkeypatch.context() as patched:
         patched.setattr(program, "copy_hours", 0)
         assert not program.copy_stands()
-    for change in ({"title": "Renamed note"}, {"tags": ["prv"]}):
-        brain.ok("PATCH", f"/v1/nodes/{note['id']}", body=change)
+    for node, change in ((note, {"tags": ["prv"]}), (other, {"deleted": True})):
+        brain.ok("PATCH", f"/v1/nodes/{node['id']}", body=change)
         assert not program.copy_stands()
         program.write_copy()
         assert program.copy_stands()
-    brain.ok("PATCH", f"/v1/nodes/{other['id']}", body={"deleted": True})
-    assert not program.copy_stands()
 
 
 def test_a_task_that_waits(wiki, brain, add):

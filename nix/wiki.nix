@@ -124,12 +124,12 @@ in {
     copyEvery = lib.mkOption {
       type = lib.types.str;
       default = "15min";
-      description = "How often the copy is looked at, and written anew when a record in it was hidden, removed or renamed: also the longest such a record stays in it.";
+      description = "How often the copy is looked at, and written anew when a record in it was hidden or removed: also the longest such a record stays in it.";
     };
     copyHours = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 6;
-      description = "How old the copy may become, in hours, before it is written anew in any case. That asks brain for every record.";
+      default = 24;
+      description = "How old the copy may become, in hours, before it is written anew in any case. That asks brain for every record, one by one.";
     };
     after = lib.mkOption {
       type = lib.types.listOf lib.types.str;
@@ -178,7 +178,7 @@ in {
           ExecStart = "${cfg.package}/bin/brain-wiki copy ${settings "brain-wiki-copy"}";
           LoadCredential = ["token:${cfg.tokenFile}"];
           IPAddressAllow = cfg.peers;
-          TimeoutStartSec = "10min";
+          TimeoutStartSec = "1h"; # 3,000 records took 9 minutes on a busy machine
         };
     };
     systemd.timers.brain-wiki-copy = {

@@ -265,7 +265,7 @@ class Wiki:
         self.origin, self.start_id = config["origin"].rstrip("/"), config.get("start")
         self.zone, self.host = ZoneInfo(config.get("zone", "UTC")), config.get("host")
         self.roots = [os.path.realpath(root) for root in config.get("files", [])]
-        self.folder, self.copy_hours = Path(config["copy"]) if config.get("copy") else None, config.get("copyHours", 6)
+        self.folder, self.copy_hours = Path(config["copy"]) if config.get("copy") else None, config.get("copyHours", 24)
         self.notice = ""
 
     # Where the words of a page come together.
@@ -611,15 +611,15 @@ class Wiki:
 
     def copy_stands(self):
         """Whether the last copy will do: it is not old, and brain still
-        shows every record in it under the same title. That takes brain a
-        few questions, and the copy one for each record."""
+        shows every record in it. That takes brain a few questions, and the
+        copy at least one for each record."""
         try:
             index = json.loads((self.folder / "current" / "index.json").read_text())
         except (OSError, ValueError):
             return False
-        shown = {(row["id"], row["title"]) for kind in LISTED for row in self.brain.every(kind)}
+        shown = {row["id"] for kind in LISTED for row in self.brain.every(kind)}
         return 0 <= time.time() - index["at"] < self.copy_hours * 3600 \
-            and all((row["id"], row["title"]) in shown for row in index["rows"])
+            and all(row["id"] in shown for row in index["rows"])
 
     def write_copy(self):
         """Every page but the cards' in a new folder, which then takes the old one's place.
