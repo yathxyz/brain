@@ -9,7 +9,7 @@ the database enforces them with row-level security and triggers
 (migrations/006-tags.sql). The service applies pending migrations and creates
 its tokens' actors at startup.
 
-Configuration is one JSON file (argv[1]), written by modules/brain.nix.
+Configuration is one JSON file (argv[1]), written by nix/server.nix.
 """
 
 import base64
@@ -350,7 +350,10 @@ def load_callers(config):
     with connect(config) as conn, conn.transaction(), conn.cursor() as cur:
         set_context(cur, config, SYSTEM_ACTOR, hiding_tags(config), "owner", "brain-startup")
         for label, token in config["tokens"].items():
-            secret = Path(token["file"]).read_text().strip()
+            try:
+                secret = Path(token["file"]).read_text().strip()
+            except OSError as error:
+                raise SystemExit(f"token {label}: cannot read {token['file']}: {error.strerror}") from None
             if len(secret) < 32:
                 raise SystemExit(f"token {label}: shorter than 32 characters")
             digest = hashlib.sha256(secret.encode()).digest()

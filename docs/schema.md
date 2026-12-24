@@ -7,12 +7,14 @@ on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
 in 0.11, note tokens in 0.14, UTC creation-time task IDs (with numeric
 aliases) in 0.15, the memory log in 0.18, decks and card reviews in 0.19,
 the memory log's tree in 0.20, the flashcards' schedule in 0.22, and search by meaning in 0.23 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
-which the service (`../nix/server.nix`, deployed by computer's
-`modules/brain.nix`) applies at startup. The service is the only writer;
+which the service (`../nix/server.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
-the agent-facing manual. `../tests` runs against a throwaway PostgreSQL;
-computer's PostgreSQL cluster test runs the service on the server's exact
-build next to Lemonguard's database.
+the agent-facing manual. `../tests` runs against a throwaway PostgreSQL.
+
+This text was written for the author's own machines. "The server", "the
+backup host", Lemonguard, `secrets/` and the files under `modules/` are
+theirs, kept in another repository called computer; `../README.md` says how
+to set brain up without them.
 
 ## Goal
 
@@ -233,6 +235,9 @@ replaces it:
 - a reference in `portable/dot_config/emacs/init.el`
 
 ## Placement: a separate database in the server's cluster
+
+How the author's server holds it. Elsewhere `../nix/server.nix` does all that
+is needed, and the README has a backup and a restore.
 
 brain is its own database next to `lemonguard` in the one PostgreSQL 18
 cluster on the server. The two databases share no tables, schemas or data, and

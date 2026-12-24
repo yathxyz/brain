@@ -71,12 +71,17 @@ in {
     tokenFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "A file holding this host's agent token. Takes precedence over a stored sign-in.";
+      description = ''
+        A file holding the token `brain` uses: the agents', where the owner
+        has one of their own (ownerTokenFile). Whoever runs `brain` must be
+        able to read it. A stored sign-in (login) comes before it, except
+        under BRAIN_AGENT.
+      '';
     };
     ownerTokenFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "A file holding the owner's token, for `brain --owner`.";
+      description = "A file holding the owner's token, for `brain --owner`. The owner must be able to read it.";
     };
     login = lib.mkOption {
       default = null;

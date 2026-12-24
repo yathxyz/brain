@@ -10,7 +10,9 @@ version; the client and server can be checked independently.
 
 brain replaces org-roam, org-agenda, CalDAV and agent memory. Edwin is the
 editor and uses brain where it used org-roam; Workbench is the richer
-interface around Edwin, and its task handling is a view onto brain.
+interface around Edwin, and its task handling is a view onto brain. Both are
+the author's; brain needs neither. "The server" and "the public gateway" are
+the author's machines, and computer is the repository that configures them.
 
 ## 1. Who writes what
 
@@ -1053,8 +1055,9 @@ Apple Reminders, Thunderbird) at `/dav/`, and their dates to calendar apps.
   collection's `getctag` changes), `MKCALENDAR`, `MOVE`, writing an event,
   and a `time-range` in a `calendar-query` (every member is returned).
 
-The service listens on the server's private network address. The phone
-reaches it through a reverse proxy on the public gateway host.
+The author's service listens on the server's private network address, and the
+phone reaches it through a reverse proxy on the public gateway host. The
+module's default is `127.0.0.1:7676`, which no phone reaches.
 
 ## 10. Changes from the 2026-10-15 proposal
 

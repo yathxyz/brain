@@ -32,7 +32,10 @@
         config.allowUnfreePredicate = p: nixpkgs.lib.getName p == "claude-code";
       };
     in
-      {tests = pkgs.callPackage ./nix/tests.nix {};}
+      {
+        tests = pkgs.callPackage ./nix/tests.nix {};
+        install = pkgs.callPackage ./nix/install-check.nix {};
+      }
       // pkgs.callPackages ./nix/client-checks.nix {
         inherit (unfree) claude-code;
         brain = self.packages.${system}.default;

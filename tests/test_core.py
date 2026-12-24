@@ -606,3 +606,12 @@ def test_search_reads_tags_kinds_and_words_together(api):
     for bad in ("", "(mzt", "mzt)", "mzt+or", "and+mzt", "not", "()"):
         refused = api("GET", f"/v1/search?q={bad}")
         assert refused.status == 400 and refused.json()["error"].startswith("query: "), bad
+
+
+def test_startup_names_the_token_file_it_cannot_read(cluster, service, tmp_path):
+    missing = tmp_path / "missing.token"
+    config = {"database": f"host={cluster['sockets']} dbname=brain user=brain", "hiding": {},
+              "tokens": {"me": {"file": str(missing), "actor": {"kind": "person", "name": "Yanni"},
+                                "clearance": [], "trust": "owner"}}}
+    with pytest.raises(SystemExit, match=f"token me: cannot read {missing}: No such file or directory"):
+        brain_server.load_callers(config)
