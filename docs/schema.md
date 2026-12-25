@@ -132,7 +132,7 @@ Decisions taken:
    whoever sees its record and goes with it in a purge. `change.trust` is the
    trust each write came with, which the record's own does not tell (an agent
    changes the owner's task); it is null for the writes before the migration.
-9. **Kept files are beside the database** (migration 023). The bytes are in
+9. **Kept files are beside the database** (migration 024). The bytes are in
    one folder (`services.brain.files`), one file for each content, named by its
    SHA-256. `held_file` says which content a `file` record is, with its size
    and type; the record's props repeat that for readers, and prove nothing. A

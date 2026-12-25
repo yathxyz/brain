@@ -3,6 +3,7 @@ out found (0.25.0), and what their repairs must keep. Every log, card, key and
 password here is invented."""
 
 import json
+import os
 import re
 import threading
 import time
@@ -558,7 +559,7 @@ def test_a_lost_answer_loses_no_tool_call(logs, api):
 def test_a_very_long_run_of_tool_calls_fits_in_requests(tmp_path):
     bodies = sent(tmp_path, *[ran(f"v{n}", f"{n} " + "x" * 300) for n in range(12000)])
     assert sum(body.count("\n") + 1 for body in bodies) == 12000
-    assert max(map(len, bodies)) < 1_000_000
+    assert max(map(len, bodies)) < 2_000_000
 
 
 def test_a_line_that_is_not_json_is_named(tmp_path, capsys):
@@ -569,11 +570,12 @@ def test_a_line_that_is_not_json_is_named(tmp_path, capsys):
     assert capsys.readouterr().err.count("line 2 is not JSON") == 1
 
 
-def test_a_worktree_is_filed_under_its_repository(tmp_path):
+@pytest.mark.parametrize("before", ["{0}", ".."], ids=["absolute", "relative"])
+def test_a_worktree_is_filed_under_its_repository(tmp_path, before):
     (tmp_path / "Fern Atlas" / ".git" / "worktrees" / "fix-index").mkdir(parents=True)
     tree = tmp_path / "fix-index" / "src"
     tree.mkdir(parents=True)
-    (tree.parent / ".git").write_text(f"gitdir: {tmp_path}/Fern Atlas/.git/worktrees/fix-index\n")
+    (tree.parent / ".git").write_text(f"gitdir: {before.format(tmp_path)}/Fern Atlas/.git/worktrees/fix-index\n")
     assert brain_import.project_of(str(tree)) == "fern-atlas"
 
 
@@ -583,9 +585,33 @@ def test_a_password_on_the_line_after_its_name_is_masked():
     assert brain_secrets.redact(prose) == prose
 
 
-def test_words_between_two_key_lines_stay():
-    text = "Between -----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY----- stands the key itself."
-    assert " and -----END" in brain_secrets.redact(text)
+def test_a_key_in_short_lines_is_masked():
+    text = "-----BEGIN PRIVATE KEY-----\naW52ZW50ZWRp\nbnZlbnRlZGlu\n-----END PRIVATE KEY-----"
+    assert brain_secrets.redact(text) == "[redacted]"
+
+
+@pytest.mark.parametrize("text", [
+    r'{"password": "abc\"only-ferns-and-moss"}', r"password='12345678\'ferns-and-moss'",
+    r'password="ab,\\ferns"', r'password="ab,ferns\"', r"password='ab,\\ferns'",
+])
+def test_a_password_with_a_backslash_in_it_is_masked_whole(text):
+    assert "ferns" not in brain_secrets.redact(text)
+
+
+def test_a_pipe_named_as_a_repository_stops_no_import(tmp_path):
+    os.mkfifo(tmp_path / ".git")
+    assert brain_import.project_of(str(tmp_path))
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_a_reference_with_its_doi_only_as_an_identifier_is_found(save, api, deleted):  # noqa: F811
+    doi = f"10.5555/FERN.ONLY.{deleted}"
+    kept = api.ok("POST", "/v1/nodes", body={"kind": "reference", "title": f"Ferns by name {deleted}",
+                                             "identifiers": [{"scheme": "doi", "value": doi}]})
+    if deleted:
+        api.ok("PATCH", f"/v1/nodes/{kept['id']}", body={"deleted": True})
+    out = save({"itemType": "journalArticle", "title": f"Ferns by name {deleted}", "DOI": doi.lower()})
+    assert out.status == 409 if deleted else out.json()["items"][0]["id"] == kept["id"]
 
 
 def test_a_deleted_reference_is_found_by_its_doi_in_any_case(save, api):  # noqa: F811
@@ -599,3 +625,29 @@ def test_a_deleted_reference_is_found_by_its_doi_in_any_case(save, api):  # noqa
 
 def test_a_memory_with_empty_links_can_be_added(api):
     api.ok("POST", "/v1/nodes", body={"kind": "memory", "title": "Zanzibar ferns prefer invented limestone", "links": {}})
+
+
+def test_a_reference_deleted_with_a_doi_in_capitals_is_found(save, api):  # noqa: F811
+    kept = api.ok("POST", "/v1/nodes", body={"kind": "reference", "title": "Ferns in capitals",
+                                             "props": {"DOI": "10.5555/FERN.CAPS"},
+                                             "identifiers": [{"scheme": "doi", "value": "10.5555/FERN.CAPS"}]})
+    paper = {"itemType": "journalArticle", "title": "Ferns in capitals", "DOI": "10.5555/fern.caps"}
+    assert save(paper).json()["items"][0]["id"] == kept["id"]
+    api.ok("PATCH", f"/v1/nodes/{kept['id']}", body={"deleted": True})
+    assert save(paper).status == 409
+
+
+def test_every_boundary_of_an_import_is_kept(tmp_path, monkeypatch):
+    """Else a message split because it grew too long would be cut elsewhere at the next import, and sent twice."""
+    monkeypatch.setattr(brain_import, "TOOLS_BYTES", 100)
+    log = tmp_path / "grown.jsonl"
+    held, boundaries = {}, []
+    for n in range(12):
+        with log.open("a") as file:
+            file.write(json.dumps(ran(f"g{n}", f"invented step {n}")) + "\n")
+        if n in (0, 4, 5, 9, 11):
+            session = brain_import.claude(log, boundaries)
+            boundaries.append(session.last_tool)
+            held |= {m["id"]: m["body"] for m in session.messages if m["id"] not in held}
+    lines = "\n".join(held.values()).splitlines()
+    assert sorted(lines) == sorted(f"Bash: invented step {n}" for n in range(12))

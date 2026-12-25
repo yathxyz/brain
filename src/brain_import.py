@@ -46,7 +46,7 @@ COMMAND = re.compile(r"\s*<command-(?:name|message)>")
 # Private-use characters: the icons omp puts in its titles.
 ICONS = re.compile("[-\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
 BODY_CHARS = 100_000
-TOOLS_CHARS = 400_000  # of one message of tool calls; the service takes 2 MiB a request
+TOOLS_BYTES = 1_500_000  # of one message of tool calls; the service takes 2 MiB a request
 BATCH_BYTES = 512 * 1024
 BATCH_MESSAGES = 200  # each request holds the change lock until it ends
 
@@ -72,8 +72,9 @@ class Session:
         self.started = None
         self.messages = []
         self.tools = None
+        self.tools_bytes = 0
         self.last_tool = None  # the call that ends the log, if one does
-        self.sent_to = sent_to  # the call that ended it at the last import, and at each since that got no answer
+        self.sent_to = frozenset(sent_to)  # each call that ended it at an import: a message brain may hold ends there
         self.ids = {}
 
     def new_id(self, mid, content):
@@ -107,9 +108,12 @@ class Session:
         mid = self.new_id(mid, ("tools", line))
         if mid is None:
             return
-        if self.tools is None or self.last_tool in self.sent_to or len(self.tools["body"]) > TOOLS_CHARS:
+        size = len(json.dumps(line, ensure_ascii=False).encode())
+        if self.tools is None or self.last_tool in self.sent_to or self.tools_bytes + size > TOOLS_BYTES:
+            self.tools_bytes = 0
             self.tools = {"id": mid, "role": "tools", "occurred_at": when, "body": ""}
             self.messages.append(self.tools)
+        self.tools_bytes += size
         self.tools["body"] = (self.tools["body"] + "\n" + line).strip()
         self.last_tool = mid
 
@@ -135,9 +139,12 @@ def project_of(cwd):
         return None
     path = Path(cwd)
     top = next((p for p in (path, *path.parents) if (p / ".git").exists()), path)
-    if (top / ".git").is_file():  # a linked worktree is its repository, as for `brain remember`
-        shared = re.fullmatch(r"gitdir: (/.+)/\.git/worktrees/[^/]+\s*", (top / ".git").read_text(errors="replace"))
-        top = Path(shared[1]) if shared else top
+    try:  # a linked worktree is its repository, as for `brain remember`
+        pointer = (top / ".git").read_text(errors="replace") if (top / ".git").is_file() else ""
+        shared = re.fullmatch(r"gitdir: (.+)/\.git/worktrees/[^/]+\s*", pointer)
+        top = Path(os.path.normpath(top / shared[1])) if shared else top
+    except OSError:  # gone since, or not to be read
+        pass
     return re.sub(r"[^a-z0-9_-]+", "-", top.name.lower()).strip("-") or None
 
 
@@ -307,8 +314,10 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
                 failed += 1
                 print(f"brain import: {path}: cannot be read: {type(error).__name__}: {error}", file=sys.stderr)
                 continue
-            if session and session.last_tool:
-                seen.append(session.last_tool)
+            boundaries = held[2:]
+            if session and session.last_tool and session.last_tool not in boundaries:
+                boundaries = [*boundaries, session.last_tool]
+            seen += boundaries
             if session is None or not session.messages:
                 state[str(path)] = seen
                 continue
@@ -317,9 +326,9 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
                 print(f"{harness} {session.id} {len(session.messages):>4} messages  "
                       f"{body['title'] or ''}"[:160])
                 continue
-            if session.last_tool and session.last_tool not in held[2:]:
+            if boundaries != held[2:]:
                 # If the answer gets lost, the calls made until the next import must not join a message brain holds.
-                note(path, [None, None, *held[2:], session.last_tool])
+                note(path, [None, None, *boundaries])
             try:
                 for messages in batches(session.messages):
                     request = {**body, "tags": list(tags), "messages": messages}

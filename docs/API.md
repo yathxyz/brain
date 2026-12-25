@@ -54,6 +54,10 @@ like any other tag, and a new level of privacy is a line of configuration
 and no change to brain. A hidden record answers 404, as one that does not
 exist. `GET /v1/whoami` returns the hiding tags the token is cleared for
 (`hiding`: tag to who sees one); a token is told of no tag it cannot use.
+What brain answers is the same with hidden records and without
+(`tests/test_twins.py`), but for an identifier one of them holds (§3). How
+long it takes is not: most lists and searches grow slower with all records
+there are, so who can compare can tell many hidden ones from none.
 
 Records no longer have a `scope`: a request that carries one, in its body or
 its query, is refused (400), so a client written for the scopes fails
