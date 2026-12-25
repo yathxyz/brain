@@ -4562,6 +4562,8 @@ def answer_artifact(cur, caller, query, body):
     Answers no more than acknowledge does, whose token is good for this too."""
     if body.keys() - {"id", "cursor", "answer"} or not {"id", "cursor"} <= body.keys():
         raise Fail(400, "send id, an artifact that waits, cursor, that of the list it was shown in, and maybe answer")
+    if caller.trust != "owner":
+        raise Fail(403, "only the owner says that a question is answered; tell of the artifact as current instead")
     if (answer := body.get("answer", "answered")) not in brain_artifacts.ANSWERS:
         raise Fail(400, f"answer is {' or '.join(brain_artifacts.ANSWERS)}")
     cursor = change_cursor(body["cursor"], "cursor")
@@ -4569,9 +4571,7 @@ def answer_artifact(cur, caller, query, body):
     as_shown(cur, nid, cursor, "artifact")
     current = fetch_node(cur, nid)
     update_node(cur, caller, {}, {"props": brain_artifacts.answered(current["props"], answer, current["revision"] + 1)}, nid)
-    if caller.trust == "owner":  # Their own press is no news to them.
-        return {"id": nid, "at": see_artifact(cur, nid, last_change(cur))}
-    return {"id": nid, "at": utc(utc_now(cur))}
+    return {"id": nid, "at": see_artifact(cur, nid, last_change(cur))}  # Their own press is no news to them.
 
 
 # --- MCP ------------------------------------------------------------------

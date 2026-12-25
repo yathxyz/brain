@@ -366,7 +366,7 @@ def test_a_hidden_artifact_is_nowhere(api):
     for token, status in (("chatbots", 404), ("acknowledge", 200)):
         if token == "chatbots":
             assert refused(api, 404, token, id=made["id"], about="x")
-            assert answer(api, made, token=token).status == 404
+            assert answer(api, made, token="laptop").status == 404
         else:
             assert answer(api, made, token=token).status == status
     # Hidden from the button's token: the answer is that of a record that is not there.
@@ -411,7 +411,7 @@ def test_tokens_that_may_not(api):
     made = tell(api, url=address(), title="Tokens", state="waits", question="?")
     for token in ("reader", "tasks", "notes", "reviews", "acknowledge"):
         assert api("POST", "/v1/artifacts", token=token, body={"id": made["id"], "about": "x"}).status == 403, token
-    for token in ("reader", "tasks", "notes", "reviews"):
+    for token in ("reader", "tasks", "notes", "reviews", "agents", "chatbots"):
         assert answer(api, made, token=token).status == 403, token
     for token in ("tasks", "notes", "reviews", "acknowledge"):
         assert api("GET", "/v1/artifacts", token=token).status == 403, token

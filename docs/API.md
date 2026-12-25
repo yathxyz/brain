@@ -2081,7 +2081,7 @@ and clears what was found of the earlier one.
 what waits: `answer` is `answered` (without it) or `not needed`, and `cursor`
 that of the list shown. The artifact is then `current` and its `why` has the question. It
 does not carry the answer, which goes where the question came from. It gives `{"id", "at"}`
-and nothing more; 409 when the record was written to since that list, 404
+and nothing more. It takes owner trust (403 otherwise): an agent that has the answer tells the artifact `current`. 409 when the record was written to since that list, 404
 for anything but an artifact that waits, within clearance. An acknowledging token is good for it.
 
 ### Listing
