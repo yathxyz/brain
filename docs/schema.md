@@ -343,6 +343,19 @@ cluster-wide, and each item below needs handling.
   their record first in 79 % and among ten in 94 %; by words alone, in none.
   Queries by the record's own words keep it first in all. Of 15 pairs of
   records judged related, `like` lists 12 among its ten.
+- **Half of the words will do when nothing else is found** (2026-12-25,
+  `tests/meaning/store.json`: 494 invented records and 321 questions as
+  people type them; settings were chosen on 60 % of them). A question has
+  more words than its answer: a search by words found the right record among
+  ten for 31 % of the questions while it had to hold all of them, and for
+  59 % when half of three or more will do. Beside hits by meaning half did
+  harm, most of all where the answer is in another language, and three in
+  four made no difference that could be told from chance: so this is left to
+  searches that find nothing by meaning. Other constants of the fusion, how
+  rare a word is, shorter parts and more of a reference in what is embedded
+  made no difference either. At a floor of 0.63 `like` loses one of its
+  related records, so the floor stayed: a question that nothing answers
+  still gets nearly nine records of ten.
 - **A record is opened on purpose.** The service keeps a hiding tag that a
   whole list of tags leaves out, so a client that sends a record back
   without its tags opens nothing; the tag goes when a write names it to be
