@@ -18,8 +18,8 @@ KEYWORDS = {"TODO": "todo", "NEXT": "next", "WAITING": "waiting", "HOLD": "hold"
             "DONE": "done", "CANCELLED": "cancelled", "CANCELED": "cancelled"}
 HEADING = re.compile(r"^(\*+)\s+(?:(" + "|".join(KEYWORDS) + r")\s+)?(?:\[#([A-C])\]\s+)?(.*?)"
                      r"(?:\s+(:[\w@#%:.-]+:))?\s*$")
-STAMP = re.compile(r"[<\[](\d{4}-\d{2}-\d{2})(?:\s+[A-Za-z]{2,3}\.?)?(?:\s+(\d{1,2}:\d{2}))?"
-                   r"(?:-\d{1,2}:\d{2})?((?:\s+(?:\.\+|\+\+|\+)\d+[hdwmy])?)(?:\s+-+\d+[hdwmy])?[>\]]")
+STAMP = re.compile(r"[<\[](\d{4}-\d{2}-\d{2})(?:\s+[^\W\d_]+\.?)?(?:\s+(\d{1,2}:\d{2}))?"
+                   r"(?:-\d{1,2}:\d{2})?((?:\s+(?:\.\+|\+\+|\+)\d+[hdwmy])?)(?:/\d+[hdwmy])?(?:\s+-+\d+[hdwmy])?[>\]]")
 PLANNING = re.compile(r"\b(SCHEDULED|DEADLINE|CLOSED):\s*([<\[][^>\]]*[>\]])")
 PROPERTY = re.compile(r"^\s*:([\w-]+):\s*(.*?)\s*$")
 
@@ -58,7 +58,7 @@ def tasks(path, text=None):
                     "title": title.strip() or "(untitled)", "state": KEYWORDS.get(keyword, "todo"),
                     "priority": priority, "tags": [t for t in (tags or "").split(":") if t] or None,
                     "outline": outline[:-1], "line": number, "body": [], "org_id": None,
-                    "due": None, "scheduled": None, "recur": None, "closed": None, "level": level,
+                    "due": None, "scheduled": None, "recur": None, "closed": None, "unread": None, "level": level,
                 }
                 if under_inbox and not keyword:
                     current["tags"] = sorted({*(current["tags"] or []), "inbox"})
@@ -89,6 +89,8 @@ def tasks(path, text=None):
             drawer_line = number + 1
             for word, stamp in planning:
                 value, repeater = parse_stamp(stamp)
+                if value is None:
+                    current["unread"] = stamp
                 if word == "DEADLINE":
                     current["due"] = value
                 elif word == "SCHEDULED":

@@ -284,7 +284,7 @@ def parse_path(path):
 
 
 def task_path(task):
-    return COLLECTION_PATH + quote(name_of(task))
+    return COLLECTION_PATH + quote(name_of(task), safe="")
 
 
 def event_path(task, which):
@@ -422,6 +422,26 @@ def check_occurrence(cur, existing, todo, if_match, revision):
                "no match for the current occurrence; fetch the task again before completing it")
 
 
+def base_of(cur, existing, revision):
+    """The task as the client last fetched it."""
+    if revision is None or revision == existing["revision"]:
+        return existing
+    cur.execute("SELECT title, body, tags, props FROM revision WHERE node_id = %s AND revision = %s",
+                (existing["id"], revision))
+    row = cur.fetchone()
+    return row and {**existing, **row}
+
+
+def fields_served(base, todo, stored_list):
+    """BASE as it reads after the way to the client and back, without brain's lines that the client dropped."""
+    try:
+        lines = [line for line in brain_ical.unfold(brain_ical.calendar(base, uid_of(base)))
+                 if not line.startswith("X-BRAIN-") or line.split(":", 1)[0] in todo.first]
+        return brain_ical.VTodo("\n".join(lines)).fields(stored_list=stored_list, had=base["props"])
+    except ValueError:
+        return {}  # an old version that brain can no longer serve: compare with what is stored
+
+
 def put(cur, caller, path, body, headers):
     kind, name = parse_path(path)
     if kind in ("calendar", "event"):
@@ -442,10 +462,17 @@ def put(cur, caller, path, body, headers):
                 raise Fail(409, f"{name} names a {existing['kind']}, not a task")
             if headers.get("If-None-Match") == "*" and not existing["deleted_at"]:
                 raise Fail(412, f"{name} exists")
+            if existing["deleted_at"] and if_match is not None:
+                raise Fail(412, f"{name} was deleted")
+            if not existing["deleted_at"] and find_by_name(cur, name) != existing["id"]:
+                raise Fail(403, f"the UID is in use by {task_path(existing)}")
             recur = existing["props"].get("recur")
             if recur and not brain_tasks.RECUR.fullmatch(recur):
                 stored_list = existing["props"]
-        fields = todo.fields(stored_list=stored_list)
+        base = existing and base_of(cur, existing, revision)
+        fields = todo.fields(stored_list=stored_list, had=base and base["props"])
+        if existing and todo.detached and (existing["props"].get("recur") or fields.get("recur")):
+            raise Fail(403, "brain keeps no exception of one occurrence (RECURRENCE-ID)")
         if stored_list is not None:
             check_occurrence(cur, existing, todo, if_match, revision)
     except (brain_ical.Invalid, UnicodeDecodeError) as error:
@@ -465,26 +492,25 @@ def put(cur, caller, path, body, headers):
         return 201, b"", {}
 
     current = existing["props"]
-    if write["state"] == "todo" and current.get("state", "todo") in brain_tasks.OPEN and \
+    served = fields_served(base, todo, stored_list) if base else {}
+    write = {k: v for k, v in write.items() if k not in served or v != served[k]}
+    for key, line in (("scheduled", "DTSTART"), ("due", "DUE")):
+        # The same moment, written in the app's own zone, is no change.
+        if key in write and (served.get(key) or "").endswith("Z") and \
+                todo.moment_of(line) == brain_tasks.parse_when(served[key]):
+            del write[key]
+    if write.get("state") == "todo" and current.get("state", "todo") in brain_tasks.OPEN and \
             todo.text_of("X-BRAIN-STATE") is None:
         # NEEDS-ACTION says open, not which open state: keep waiting, hold, ...
-        write["state"] = current.get("state", "todo")
-    request = {**write, "set_props": extra}
-    legacy = current.get("ical_extra")
-    if write["body"] != existing["body"] or fields["extra"] != legacy:
-        # A GET is a projection, not a request to normalise the stored body
-        # or discard legacy extras. An exact echo should not bump the revision.
-        if text == brain_ical.calendar(existing, uid_of(existing)):
-            request = {}
-        elif legacy is not None and (not isinstance(legacy, str) or
-                                     stored_list is not None and brain_ical.list_fragment(legacy) is None):
-            # GET could not show this fragment. Its absence is not a deletion.
-            del request["set_props"]
+        del write["state"]
+    # A list task's stored extras may hold recurrence lines from before it had its list: tidied with another change.
+    tidy = write and base is existing and stored_list is not None and brain_ical.list_fragment(current.get("ical_extra"))
+    request = write if served and served["extra"] == fields["extra"] and not tidy else {**write, "set_props": extra}
     if existing["deleted_at"]:
         request["deleted"] = False
     if revision is not None:
         request["base_revision"] = revision
-    task = core.update_task(cur, caller, {}, request, existing["id"])
+    task = core.update_task(cur, caller, {}, request, existing["id"], occurrence_checked=stored_list is not None)
     if name != name_of(existing) and existing.get("href_name") is None and name != f"{fields['uid']}.ics":
         core.add_identifiers(cur, existing["id"], [{"scheme": "ical-href", "value": name}])
     return 204, b"", {"X-Brain-Warning": task["warning"]} if task.get("warning") else {}

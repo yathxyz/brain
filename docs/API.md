@@ -483,6 +483,8 @@ than 24 hours, `+` and `++` leave a date-only `due` or `scheduled` unchanged.
 `.+` sets it to the UTC day of completion, even if the next timed occurrence
 falls on the next day. `++` advances a timed field strictly past completion;
 `.+` counts hours from the completion time, not the old clock time.
+brain knows no time zone of yours: past completion is measured in UTC, also
+for a time written without an offset.
 
 For weekdays, list one or more of `mon,tue,wed,thu,fri,sat,sun`, each at
 most once, in any order. `scheduled` must be a listed day without a time.
@@ -589,6 +591,9 @@ other props, `deleted`, and integer revision checks:
   field it changed is written. Where both changed the same field, the write
   wins and the answer lists it under `clashes`
   (`{field, was, base, now}`); the old value stays in the history.
+  `add_tags` and `remove_tags` apply to the tags of today. Closing a
+  repeating task whose occurrence was completed or skipped since N does
+  not close the next one: `state` is left out and the rest is written.
 
 Answers are the task's node with `number`. In 0.15, `number` keeps its
 field name but is now a string such as `"20261201-151207"`, without the
@@ -695,7 +700,7 @@ for another, with these fields.
 
 `unread` (0.25), on the task and on each task it waits for, lists the closing
 records about it that the owner has not acknowledged (§6, Catching up), each
-`{id, title, since}`. While the task's own is not empty, `may` is `wait`; no
+`{id, title, since}` (`id` and `title` are `null` for a token for tasks, which reads no note). While the task's own is not empty, `may` is `wait`; no
 `goes_ahead_of` passes that, only the owner's acknowledgement. It lists what
 the caller may see: a hidden closing record neither shows in it nor holds the
 task for a caller not cleared for it.
@@ -991,11 +996,11 @@ Apple Reminders, Thunderbird) at `/dav/`, and their dates to calendar apps.
   | `SUMMARY`, `DESCRIPTION` | title, body |
   | `STATUS` | `NEEDS-ACTION` an open state (kept as it was if open), `IN-PROCESS` next, `COMPLETED` done, `CANCELLED` cancelled |
   | `PRIORITY` | 1-4 A, 5 B, 6-9 C, 0 none |
-  | `DUE`, `DTSTART` | due, scheduled; a `TZID` is dropped and the time read as local |
+  | `DUE`, `DTSTART` | due, scheduled; a `TZID` is dropped and the time read as local, unless it is the very moment that was served |
   | `RRULE` | plain `FREQ` and `INTERVAL` as `+N`; weekly `BYDAY` is output only |
   | `RDATE;VALUE=DATE` | remaining scheduled dates of a published list |
   | `CATEGORIES` | tags |
-  | `COMPLETED` | closed |
+  | `COMPLETED` | closed, for a task that the `PUT` makes |
   | `X-BRAIN-STATE`, `X-BRAIN-RECUR`, `X-BRAIN-WAITING-ON`, `X-BRAIN-TASK` | the exact state, repeater, waiting_on, task ID |
   | anything else (a client's alarms, `RELATED-TO` subtasks, its X- lines) | kept as written in `ical_extra`, up to 20,000 characters |
 
@@ -1025,8 +1030,13 @@ Apple Reminders, Thunderbird) at `/dav/`, and their dates to calendar apps.
   task from an older brain gets the alarm when the task next changes.
 
 - ETags are the task's revision. A `PUT` with an older `If-Match` normally
-  merges as a `base_revision` write (§5). A successful `PUT` carries no ETag,
-  so fetch what brain stored.
+  merges as a `base_revision` write (§5). What the client sends is compared
+  with what it was served at that revision: what reads the same is not
+  written, and an `X-BRAIN-` line that is missing changes nothing.
+  A successful `PUT` carries no ETag, so fetch what brain stored.
+- Refused: an `If-Match` for a task that was deleted since (412); a `UID`
+  that a task under another name has (403); a moved single occurrence
+  (`RECURRENCE-ID`) of a repeating task (403), which brain has no place for.
   A `DELETE` with an older `If-Match` is refused (412): fetch, then delete.
 - The calendar (0.10). A calendar app shows events and no tasks, so
   `/dav/calendar/` holds an event for each date of each open task the token
