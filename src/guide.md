@@ -215,7 +215,8 @@ it is finished, with what it is made of and its state:
 The address names the thing: tell the same one again to change its record, never make a
 second one. `--from` names the files or the subfolder it is made of, not the whole repository:
 when those change, `brain artifacts --check` finds it out of date. Ask one
-question at a time with `--waits`, and say `--current` once you have the answer.
+question at a time with `--waits`. When it is out of date, ask anew or take it back with
+`--current`: the news says that you did, and what it was.
 `brain artifacts` lists them all. Leave out pages about private matters, titles included,
 unless a hiding tag (`-t`) covers them. Only the owner says `--answered`.
 

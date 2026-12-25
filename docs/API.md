@@ -280,7 +280,8 @@ Identifier schemes in use:
 | `client` | a client's id for a create, so a retry is not a second create | any client (`client_id`) |
 | `claude-session`, `codex-session`, `omp-session`, `…-message` | coding sessions | `brain import` |
 
-An identifier's value takes 2048 bytes of UTF-8 at most.
+An identifier's value takes 2048 bytes of UTF-8 at most. A web address (`url`) is kept and looked up with its
+scheme and host in small letters and without the usual port (since 0.28); the rest counts as written.
 Every identifier but `client:KEY` is unique across the whole store, so a
 write that gives one a hidden record holds answers 409, which tells the
 caller that it is in use. Reading a hidden identifier gives 404, as for a
@@ -1254,7 +1255,8 @@ them, instead of Markdown. A write gives `html` in place of `body`:
   are for a new one. A page that was changed in brain since its last import,
   or that was last imported from another URL,
   is not written over (409) without `force: true`, nor is a deleted note
-  brought back (409). `PATCH` with `source` tells it later.
+  brought back (409). Nor is a page sent with a hiding tag that the note lacks, or that it would take from an
+  item it is sent as a part of (409, also with `force`): the note would open it. `PATCH` with `source` tells it later.
 - Every write of a page answers with `warnings`: what of the page will not
   work, or not be found, away from where it was made. Known are the functions
   of claude.ai (`window.claude`, `window.storage`), ChatGPT
@@ -2021,7 +2023,7 @@ can keep it true, as with a task: it is stored with agent trust at most.
 
 | Field | |
 |---|---|
-| `url`, or `host` and `path` | where it is. With `id`, where it is **now**: the old address goes on naming the record, and moves nothing back |
+| `url`, or `host` and `path` | where it is. With `id`, where it is **now**: the old address goes on naming the record, and moves nothing back. A `version`, `provider` or page from it is refused (409) |
 | `id` | a record instead of an address: an artifact, or a note that is an HTML page, which becomes one |
 | `title` | what it is called; needed for a new one |
 | `about` | what it is, in one line |
@@ -2038,11 +2040,12 @@ can keep it true, as with a task: it is stored with agent trust at most.
 A note that holds an HTML page and is told of keeps its id, page, text, tags,
 links and history, and its kind becomes `artifact`; an owner's note only at the
 owner's word. When the page is brought in anew (§11), the artifact's version
-goes with it; a page sent with a hiding tag that the artifact lacks is refused (409), so that it is not
-opened by the record it lands on. An artifact may be an item's parent or document (§12) as a note may. A new artifact sent without `tags` takes those of what it
+goes with it. An artifact may be an item's parent or document (§12) as a note may. A new artifact sent without `tags` takes those of what it
 replaces (`inherited_tags` in the answer), so a hidden one is not opened by
 a forgotten tag. 409: the address names a deleted record, one that is no
-artifact and no page, or another than `id`; or the artifacts would replace each other in a circle; or what `moved` found is of an earlier commit.
+artifact and no page, or another than `id`; or the artifacts would replace each other in a circle; or what `moved` found
+is of an earlier revision; or the note that is to become one has a prop `artifact` of its own (give it another name first).
+A record hidden from the caller holds its address too, so a 409 tells that an address is taken, as for any identifier (§3).
 
 All this is kept under `artifact` in the record's props, beside those a note had. Read the entry, not the props.
 
@@ -2069,16 +2072,19 @@ shown. A teller cannot say `replaced`; it names the older one in `replaces`.
 
 `moved` tells a fact, which the record keeps beside what it says of itself:
 
-- `{"commit": ID, "at": "YYYY-MM-DD", "since": NOTED}`, the **first** commit since the noted
-  one that touched `source.paths`, and its day; `{"commit": null, "since": NOTED}` when nothing
-  of them differs after all. `since` is the noted commit it was compared with; 409 when another is noted by now. Sending the first one makes each later check say
+- `{"commit": ID, "at": "YYYY-MM-DD", "revision": N}`, the **first** commit since the noted
+  one that touched `source.paths`, and its day; `{"commit": null, "revision": N}` when nothing
+  of them differs after all. Sending the first one makes each later check say
   the same, so it is news once. Of a whole repository this makes no state, only a `remark`: notes and tests
   change there too.
-- `{"version": V}`, the version found at the address; another than the noted
+- `{"version": V, "revision": N}`, the version found at the address; another than the noted
   one makes it `outdated`, the same one clears that.
 
+`revision` is that of the entry it was compared with; 409 when the record was changed since.
+
 A record told by an agent can so make `--check` (below) note the id and day of a commit in any
-folder of the machine it runs on that its user may read; never what is in it.
+folder of the machine it runs on that its user owns; never what is in it. It starts no program that the folder's
+own settings name, and fetches nothing.
 
 Telling a new version, commit or address ends `outdated`, whoever said it,
 and clears what was found of the earlier one.
@@ -2088,7 +2094,9 @@ what waits: `answer` is `answered` (without it) or `not needed`, and `cursor`
 that of the list shown. The artifact is then `current` and its `why` has the question; one whose
 source or version has moved on is `outdated`, as it is, with the question in `remark`. It
 does not carry the answer, which goes where the question came from. It gives `{"id", "at"}`
-and nothing more. It takes owner trust (403 otherwise): an agent that has the answer tells the artifact `current`. 409 when the record was written to since that list, 404
+and nothing more. It takes owner trust (403 otherwise). An agent may withdraw a question or reword it, for questions
+get out of date: it tells the artifact `current`, or `waits` with another question. That is never an answer: while it is news to the owner, `remark`
+says who did it and what the question was. 409 when the record was written to since that list, 404
 for anything but an artifact in the state `waits`, within clearance. An acknowledging token is good for it.
 
 ### Listing
@@ -2096,7 +2104,7 @@ for anything but an artifact in the state `waits`, within clearance. An acknowle
 `GET /v1/artifacts`:
 
 ```json
-{"results": [{"id": "…", "title": "Tide board", "about": "High and low water", "type": "page",
+{"results": [{"id": "…", "revision": 4, "title": "Tide board", "about": "High and low water", "type": "page",
               "state": "outdated", "question": null, "why": "commits to page since 2026-12-24", "remark": null,
               "state_at": "2026-12-24", "state_by": null,
               "replaced_by": null, "replaces": [{"id": "…", "title": "Tide table"}], "project": "tides",
@@ -2124,10 +2132,13 @@ for anything but an artifact in the state `waits`, within clearance. An acknowle
 - `news` is `new`, `changed`, `replaced` or `null`, `news_at` when. It
   counts from the owner's position (§6), and from when they marked this one as seen:
   `POST /v1/catchup/acknowledged` with its `id` and the list's `cursor`. A write
-  after that is news again. A replaced one has no news while the one in its place has.
+  after that is news again. A replaced one has no news while the one in its place has and is in the same list.
 
 A record, successor or project hidden from the caller is in no list, count,
 name or state it gets: what a hidden artifact replaced shows to it as it was before.
+A circle of replacements can therefore be closed by someone who does not see all of it. Of a circle that a caller sees,
+the newest link does not count, so that one of them is not replaced.
+`cursor` is a position in the feed (§6): gaps in its numbers tell that something was written, as everywhere, and not what.
 
 Over MCP, `brain_artifacts` is this list and `brain_artifact` the telling, both in JSON. On the command line:
 
@@ -2140,7 +2151,8 @@ Over MCP, `brain_artifacts` is this list and `brain_artifact` the telling, both 
 
 A path is on this machine, `HOST:/path` on another. `--from` notes the machine,
 the paths and the commit that is out there. `--check` looks, for each artifact
-made on this machine, whether its source differs from that commit, and tells brain.
+made on this machine, whether its source differs from that commit, and tells brain. What is checked out must be
+that commit or one after it; otherwise it says "not checked".
 
 ## Known limits
 

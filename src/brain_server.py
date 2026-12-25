@@ -526,6 +526,7 @@ HOLDER_ORDER = "i.created_by = brain_actor() DESC, i.created_at, i.node_id"
 def identified(cur, scheme, value, condition="true"):
     """The id of the record an identifier names among those the caller sees
     that meet CONDITION (on n), or None."""
+    value = brain_location.one_spelling(value) if scheme == "url" else value
     cur.execute("SELECT n.id FROM identifier i JOIN node n ON n.id = i.node_id"
                 f" WHERE i.scheme = %s AND i.value = %s AND {condition} ORDER BY {HOLDER_ORDER} LIMIT 1",
                 (scheme, value))
@@ -926,6 +927,8 @@ def identifier_fields(identifiers):
             raise Fail(400, f"{scheme}: identifiers are assigned by brain, not written")
         if scheme == "client":
             check_explicit_client_id(value, "client identifier")
+        if scheme == "url":
+            value = brain_location.one_spelling(value)
         yield scheme, value, text_field(ident, "content_hash", 128)
 
 
@@ -1263,7 +1266,7 @@ def page_source(body):
         return None
     if source.keys() - {"url", "provider", "version"}:
         raise Fail(400, "source takes url, provider and version")
-    url = text_field(source, "url", 2048, True)
+    url = brain_location.one_spelling(text_field(source, "url", 2048, True))
     check_identifier_size(url, "source.url")
     try:
         host = urlsplit(url).hostname if re.fullmatch(r"https?://[^\s#]+", url) else None
@@ -1323,7 +1326,9 @@ def add_page(cur, caller, query, body):
         if source:
             named = body.get("identifiers") or []
             own = {"scheme": "url", "value": source["url"]}
-            if isinstance(named, list) and own not in named:
+            if isinstance(named, list) and not any(
+                    isinstance(name, dict) and name.get("scheme") == "url" and isinstance(name.get("value"), str)
+                    and brain_location.one_spelling(name["value"]) == source["url"] for name in named):
                 body = {**body, "identifiers": [*named, own]}
         fields, held = page_fields(body, page, source)
         fields["props"] = {**(object_field(body, "props") or {}), "page": held}
@@ -1337,16 +1342,21 @@ def add_page(cur, caller, query, body):
         raise Fail(409, f"url:{source['url']} already names {current['kind']} {nid}, which is not an HTML page")
     if current["deleted_at"]:
         raise Fail(409, f"note {nid}, which holds this page, was deleted: restore it to import the page again")
-    if current["kind"] == "artifact" and (closed := HIDING.keys() & set(tags_field(body) or ()) - set(current["tags"])):
-        raise Fail(409, f"artifact {nid} is open to who may not see {', '.join(sorted(closed))}: "
+    tags = tags_field(body)
+    if "tags" not in body:  # As a new one it would take them from the item it is part of.
+        links = list(link_fields(body.get("links") or [], batch=False))
+        tags = part_parent_tags("note", links, live_edge_ends(cur, (ref for _, ref, _ in links), with_tags=True))
+    if closed := HIDING.keys() & set(tags or ()) - set(current["tags"]):
+        raise Fail(409, f"{current['kind']} {nid} is open to who may not see {', '.join(sorted(closed))}: "
                    "give it that tag first, then send the page")
+    check_place(current, {"kind": "url", "url": source["url"]})
     last = held.get("source") or {} if held else source
     if held and page.sha256 == held["sha256"]:
         props = current["props"]
         if current["kind"] == "artifact" and "version" in source:
             props = artifact_props(cur, current, {"version": source["version"]}, held=True)
         update_node(cur, caller, query, {"props": {**props, "page": {**held, "source": source}}}, nid)
-    elif (last.get("url") != source["url"] or last.get("edited")) and body.get("force") is not True:
+    elif (brain_location.one_spelling(last.get("url", "")) != source["url"] or last.get("edited")) and body.get("force") is not True:
         raise Fail(409, f"note {nid} was changed here since this page was last imported, or came from another "
                    "address: send it with force to write over that (its versions are kept)")
     else:
@@ -1521,6 +1531,8 @@ def edit_page(cur, current, body, written):
     body, now = page_fields(body, page, source, held)
     if source and str(identified(cur, "url", source["url"])) != str(current["id"]):
         body["identifiers"] = [*(body.get("identifiers") or []), {"scheme": "url", "value": source["url"]}]
+    if source:
+        check_place(current, {"kind": "url", "url": source["url"]})
     if current["kind"] == "artifact":
         # The page takes the place of the line on what it is, and the version there is the thing's.
         told = {**({} if held else {"about": " ".join((current["body"] or "").split())[:1000]}),
@@ -2502,6 +2514,8 @@ def save_zotero_item(cur, caller, query, body):
         if value:
             if scheme == "doi":
                 value = value.lower()
+            else:
+                value = brain_location.one_spelling(value)
             holder = claimed(scheme, value)
             existing = holder
             if holder and holder["kind"] != "reference" or scheme == "doi" and not holder:
@@ -2648,6 +2662,8 @@ def link_identifier(name):
     value = value.strip()
     if scheme == "brain":
         value = value.lower()
+    if scheme == "url":
+        value = brain_location.one_spelling(value)
     if not colon or not value or not re.fullmatch(r"[a-z][a-z0-9-]*", scheme):
         return None
     return f"{scheme}:{value}"
@@ -4327,23 +4343,26 @@ ARTIFACTS_ARE_TOLD = ("an artifact is told of with POST /v1/artifacts (brain art
                       "which keeps one record for one address")
 
 
-def artifact_entries(cur, caller, only=None, tag=""):
+def artifact_entries(cur, caller, only=None, tag="", project=""):
     """Every artifact the caller sees, each with its state and its news, in
-    the order of the list; with ONLY, that one's, with TAG, those that carry it. What is hidden from the caller, a successor or a
-    project's task, is not there for the state either: the database leaves it out."""
-    cur.execute(f"SELECT n.id, n.title, left(n.body, 1000) AS body, n.props, {MCP_TAGS}, n.trust::text AS trust,"
+    the order of the list; with ONLY, that one's, with TAG or PROJECT, those
+    of it. What is hidden from the caller, a successor or a project's task,
+    is not there for the state either: the database leaves it out."""
+    cur.execute(f"SELECT n.id, n.revision, n.title, left(n.body, 1000) AS body, n.props, {MCP_TAGS}, n.trust::text AS trust,"
                 " coalesce(n.occurred_at, n.created_at) AS changed_at, n.deleted_at IS NULL AS live, n.tags @> %s::text[] AS wanted"
                 " FROM node n WHERE n.kind = 'artifact'", ([brain_query.fold(tag)] if tag else [],))
     records = {row["id"]: row for row in cur.fetchall()}
     live = {nid for nid, row in records.items() if row["live"]}
+    listed = {nid for nid in live if records[nid]["wanted"]
+              and (not project or artifact_told(records[nid]).get("project") == project)} if only is None else {only}
     # Who linked two and when stands on that write, which may have been hidden though the two are not now.
     cur.execute("SELECT e.id, e.src, e.dst, c.at, coalesce(c.trust, e.trust) = 'owner' AS owner, a.title AS actor FROM edge e"
                 " JOIN node s ON s.id = e.src JOIN node d ON d.id = e.dst"
                 " LEFT JOIN change c ON c.edge_id = e.id AND c.op = 'linked' LEFT JOIN node a ON a.id = c.by"
                 " WHERE e.type = 'supersedes' AND e.retracted_at IS NULL AND s.kind = 'artifact' AND d.kind = 'artifact'"
-                " ORDER BY e.created_at DESC, e.id DESC")
+                " ORDER BY e.created_at, e.id")
     replaced_by, replaces = {}, {}
-    for edge in cur.fetchall():
+    for edge in reversed(brain_artifacts.without_circles(cur.fetchall())):
         replaced_by.setdefault(edge["dst"], []).append(edge)
         if edge["dst"] in live:
             replaces.setdefault(edge["src"], []).append(edge["dst"])
@@ -4357,13 +4376,18 @@ def artifact_entries(cur, caller, only=None, tag=""):
                 " JOIN change c ON c.node_id = n.id AND c.revision = (n.props->'artifact'->'judged'->>'revision')::int"
                 f"  AND c.op IN ('created', 'changed') LEFT JOIN node a ON a.id = c.by WHERE {ARTIFACT}")
     judges = {row["node_id"]: row for row in cur.fetchall()}
+    # The question that the last judgement ended without the owner's answer, where the caller may see that revision.
+    cur.execute("SELECT n.id, r.props->'artifact'->'judged'->>'question' AS question FROM node n JOIN revision r"
+                " ON r.node_id = n.id AND r.revision = (n.props->'artifact'->'judged'->>'withdrew')::int"
+                f" WHERE {ARTIFACT}")
+    withdrawn = {row["id"]: row["question"] for row in cur.fetchall()}
     news = artifact_news(cur, successors)
 
     def named(nid):
         return {"id": str(nid), "title": records[nid]["title"][:200]}
 
     entries = []
-    for nid in [nid for nid in live if records[nid]["wanted"]] if only is None else [only]:
+    for nid in listed:
         row, props = records[nid], artifact_told(records[nid])
         newest, edge = successors.get(nid, (None, None))
         state = brain_artifacts.state(props, projects.get(props.get("project")), newest and named(newest)["title"])
@@ -4373,14 +4397,20 @@ def artifact_entries(cur, caller, only=None, tag=""):
         elif state["told"] and nid in judges:
             by, at = judges[nid], utc(judges[nid]["at"])
         op, news_at = news.get(nid, (None, None))
-        if newest in news:
+        if newest in news and newest in listed:
             op, news_at = None, None  # The one line is its successor's.
+        remark = state["remark"]
+        if op and withdrawn.get(nid):
+            who = nid in judges and judges[nid]["actor"]
+            remark = "; ".join(filter(None, (
+                f"question {'reworded' if state['state'] == 'waits' else 'withdrawn'}{f' by {who}' if who else ''},"
+                f" not answered: {withdrawn[nid]}", remark)))
         place, held = props.get("location") or {}, held_page(row | {"kind": "artifact"})
         source = props.get("source")
         entries.append({
-            "id": str(nid), "title": row["title"], "about": props.get("about") if held else row["body"],
+            "id": str(nid), "revision": row["revision"], "title": row["title"], "about": props.get("about") if held else row["body"],
             "type": props.get("type"), "state": state["state"], "question": state["question"], "why": state["why"],
-            "remark": state["remark"], "state_at": at, "state_by": by and {"actor": by["actor"], "owner": by["owner"]},
+            "remark": remark, "state_at": at, "state_by": by and {"actor": by["actor"], "owner": by["owner"]},
             "replaced_by": newest and named(newest), "replaces": [named(old) for old in replaces.get(nid, ())[:20]],
             "project": props.get("project"),
             "source": source and {"host": source["host"], "paths": source["paths"], "commit": source.get("commit"),
@@ -4397,6 +4427,15 @@ def artifact_entries(cur, caller, only=None, tag=""):
 def artifact_told(node):
     """What is told of an artifact (brain_artifacts), in its props."""
     return node["props"].get("artifact") or {}
+
+
+def check_place(node, place):
+    """Refuse what was found at PLACE for an artifact that is elsewhere now: that address names it still, but what
+    is there is an earlier one."""
+    now = artifact_told(node).get("location") if node["kind"] == "artifact" else None
+    if now and now != place:
+        raise Fail(409, f"artifact {node['id']} is at {now.get('url') or now['host'] + ':' + now['path']} now, and this is"
+                   " of an address it had before. If it is there again, tell brain so first, with its id and that address")
 
 
 def artifact_title(body):
@@ -4450,7 +4489,7 @@ def list_artifacts(cur, caller, query, body):
     limit = page_limit(query, default=100, maximum=MAX_LIMIT)
     offset = page_limit(query, default=0, maximum=10**9, name="offset", minimum=0)
     head = last_change(cur)
-    entries = [entry for entry in artifact_entries(cur, caller, tag=tag) if not project or entry["project"] == project]
+    entries = artifact_entries(cur, caller, tag=tag, project=project)
     counts = {state: 0 for state in brain_artifacts.STATES}
     for entry in entries:
         counts[entry["state"]] += 1
@@ -4529,12 +4568,19 @@ def tell_artifact(cur, caller, query, body):
                 raise Fail(409, f"this names {current['kind']} {nid}, which is no artifact and no HTML page")
             if "closing-record" in current["tags"]:
                 raise Fail(409, f"note {nid} is a closing record: it stays a note")
+            if "artifact" in current["props"]:
+                raise Fail(409, f"note {nid} has a prop named artifact, where brain keeps what is told of one:"
+                           " give that prop another name first")
+            if "title" not in body and not (current["title"] or "").strip():
+                raise Fail(400, f"note {nid} has no title: say what it is called")
             source = held.get("source") or {}
             if not name and "url" in source:
                 body = {**body, "url": source["url"]}
             body = {**{key: source[key] for key in ("version", "provider") if key in source}, **body}
         elif "id" not in body:
             # An address names the thing, also one it had before: it says where it is now only with id.
+            if body.keys() & {"version", "provider"}:
+                check_place(current, location)
             body = {key: value for key, value in body.items() if key not in ("url", "host", "path")}
         fresh = current["kind"] != "artifact"
         props = artifact_props(cur, current, body, held=bool(held), fresh=fresh)
@@ -4547,7 +4593,7 @@ def tell_artifact(cur, caller, query, body):
                 change["trust"] = "agent"
             if not current["occurred_at"]:
                 change["occurred_at"] = utc(current["updated_at"])
-        if changed_at or brain_artifacts.made_anew(artifact_told(current), artifact_told({"props": props})) and "changed_at" not in body:
+        if changed_at or brain_artifacts.made_anew({} if fresh else artifact_told(current), props["artifact"]) and "changed_at" not in body:
             change["occurred_at"] = body["changed_at"] if changed_at else utc(utc_now(cur))
         node = update_node(cur, caller, {}, {**change, "props": props, "identifiers": identifiers}, nid)
         told = "unchanged" if node["revision"] == current["revision"] else "updated"
@@ -4585,7 +4631,7 @@ def answer_artifact(cur, caller, query, body):
     if body.keys() - {"id", "cursor", "answer"} or not {"id", "cursor"} <= body.keys():
         raise Fail(400, "send id, an artifact that waits, cursor, that of the list it was shown in, and maybe answer")
     if caller.trust != "owner":
-        raise Fail(403, "only the owner says that a question is answered; tell of the artifact as current instead")
+        raise Fail(403, "only the owner says that a question is answered; you may withdraw it: tell of the artifact as current")
     if (answer := body.get("answer", "answered")) not in brain_artifacts.ANSWERS:
         raise Fail(400, f"answer is {' or '.join(brain_artifacts.ANSWERS)}")
     cursor = change_cursor(body["cursor"], "cursor")
@@ -4995,11 +5041,12 @@ def mcp_tools(caller):
                 "version": {"type": "string", "description": "Its version at that address."},
                 "source": {"type": "object", "description": "What it is made of: {host, paths: [the files or the subfolder "
                            "it is made of], commit}; whole: true if that is a whole repository."},
-                "moved": {"type": "object", "description": "What you found there now: {version}. Another than the noted "
-                          "one makes it out of date."},
+                "moved": {"type": "object", "description": "What you found there now: {version, revision}, revision that "
+                          "of the entry you compared with. Another version than the noted one makes it out of date."},
                 "state": {"type": ["string", "null"], "enum": [*brain_artifacts.TOLD, "unjudged", None],
                           "description": "A new one is current unless you say otherwise. waits needs question, outdated why."},
-                "question": {"type": "string", "description": "The one thing the owner is asked."},
+                "question": {"type": "string", "description": "The one thing the owner is asked. You may reword or "
+                             "withdraw one that is out of date; the news says that you did, not that it is answered."},
                 "why": {"type": "string"},
                 "changed_at": {"type": "string", "description": "When the thing last changed, if not now: ISO, with offset."},
                 "replaces": {"type": "array", "items": ref, "description": "The older artifacts this one takes the place of."},

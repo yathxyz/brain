@@ -5,6 +5,7 @@ import shutil
 from datetime import timezone
 
 import brain_format
+import brain_location
 import brain_server
 import psycopg
 import pytest
@@ -259,6 +260,10 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path,
 
 
 
+ADDRESSES = ("HTTPS://Me@Old.Example:443/Page?To=A@b:443#c", "http://Old.example:80", "http://Old.example:443/x",
+             "https://Old.example:/a", "https://old.example/plain", "https://[2001:DB8::1]:443/", "mailto:Me@Old.example")
+
+
 def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_config, tmp_path):
     """The deployed database's path: 001-010 and 011-change-clearance, its
     tasks numbered by the sequence of 003, then the service started on the
@@ -282,6 +287,12 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
         # A link written before 011: its feed event has no endpoint tags.
         cur.execute("INSERT INTO edge (src, dst, type, method) VALUES (%s, %s, 'links_to', 'asserted')",
                     (note_id, hidden_id))
+        # Addresses in other spellings; the last two would get one name, and the first writer's has it.
+        cur.executemany("INSERT INTO identifier (scheme, value, node_id) VALUES ('url', %s, %s)",
+                        [(value, note_id) for value in ADDRESSES] + [("https://Twice.example/", note_id)])
+        conn.commit()
+        brain_server.set_context(cur, config, SYSTEM, list(HIDING), "owner", "test")
+        cur.execute("INSERT INTO identifier (scheme, value, node_id) VALUES ('url', 'https://TWICE.example/', %s)", (open_id,))
     shutil.copy(migrations / "011-change-clearance.sql", tmp_path)
     brain_server.migrate(config)
     with brain_server.connect(config) as conn, conn.cursor() as cur:
@@ -307,6 +318,12 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
                                                                   "020-catching-up.sql", "021-log-block-clearance.sql",
                                                                   "022-search-names.sql", "023-wait-rule-after-all.sql",
                                                                   "024-held-files.sql", "025-artifacts.sql"]
+        brain_server.set_context(cur, config, SYSTEM, list(HIDING), "owner", "test")
+        cur.execute("SELECT value, node_id FROM identifier WHERE scheme = 'url'")
+        held = {r["value"]: r["node_id"] for r in cur.fetchall()}
+        assert {*ADDRESSES, *map(brain_location.one_spelling, ADDRESSES)} <= held.keys()
+        assert "https://Me@old.example/Page?To=A@b:443#c" in held and "http://old.example:443/x" in held
+        assert held["https://twice.example/"] == note_id and held["https://TWICE.example/"] == open_id
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None
     with brain_server.make_server(config) as server, serving(server) as url:

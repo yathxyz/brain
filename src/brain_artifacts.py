@@ -37,6 +37,7 @@ def line(body, name, limit=1000):
 
 
 def web_address(value, name="url"):
+    value = brain_location.one_spelling(value) if isinstance(value, str) else value
     try:
         good = (isinstance(value, str) and len(value.encode()) <= 2048 and value.isprintable()
                 and re.fullmatch(r"https?://[^\s#]+", value) and urlsplit(value).hostname)
@@ -93,24 +94,26 @@ def made_from(value):
     return {**source, **({"whole": True} if value.get("whole") else {})}
 
 
-def moved_on(value, props, now):
+def moved_on(value, props, now, revision):
     """What was found to have moved on, beside what the record notes: `commit`, the first that touched
-    the source since the noted one, with its time, and `version`, the one now at the address. null for nothing."""
-    if not isinstance(value, dict) or not value or value.keys() - {"commit", "since", "at", "version"}:
-        raise Invalid("moved takes commit with since and at, and version")
+    the source since the noted one, with its time, and `version`, the one now at the address. null for nothing. REVISION is the record's now."""
+    if not isinstance(value, dict) or not value or value.keys() - {"commit", "at", "version", "revision"}:
+        raise Invalid("moved takes commit with at, and version, and the revision of the entry you compared with")
+    if type(value.get("revision")) is not int:
+        raise Invalid("moved needs revision, that of the entry you compared with")
+    if value["revision"] != revision:
+        raise Stale(f"the record is at revision {revision}, not {value['revision']}: compare again with what it notes now")
     moved = dict(props.get("moved") or {})
     if "commit" in value:
         if "commit" not in (props.get("source") or {}):
             raise Invalid("no commit is noted that the source could have moved on from")
-        if value.get("since") != props["source"]["commit"]:
-            raise Stale("moved.since is not the commit noted now: the thing was made anew since you looked")
         moved.pop("commit", None)
         if value["commit"] is not None:
             if not isinstance(value.get("at"), str) or not re.fullmatch(r"\d{4}-\d\d-\d\d", value["at"]):
                 raise Invalid("moved.at is the day of that commit, YYYY-MM-DD")
             moved["commit"] = {"id": commit_id(value["commit"], "moved.commit"), "at": value["at"]}
-    elif value.keys() & {"at", "since"}:
-        raise Invalid("moved.at and moved.since go with moved.commit")
+    elif "at" in value:
+        raise Invalid("moved.at goes with moved.commit")
     if "version" in value:
         found, before = line(value, "version", 200), moved.pop("version", None)
         if found and "version" not in props:
@@ -166,12 +169,15 @@ def told(props, body, revision, today, held=False, fresh=False):
     if new.get("source") != props.get("source"):
         moved.pop("commit", None)
     new = {key: value for key, value in new.items() if value is not None}
-    new["moved"] = moved_on(body["moved"], {**new, "moved": moved}, today) if "moved" in body else moved
+    new["moved"] = moved_on(body["moved"], {**new, "moved": moved}, today, revision - 1) if "moved" in body else moved
     if "state" in body:
-        judged = judgement(body, revision)
-        before = props.get("judged") or {}
-        if judged and {**before, "revision": 0} == {**judged, "revision": 0}:
+        judged, before = judgement(body, revision), props.get("judged") or {}
+        now, asked = judged or {"state": "unjudged"}, before.get("question") if before.get("state") == "waits" else None
+        if now | {"revision": 0} == {key: before[key] for key in before if key != "withdrew"} | {"revision": 0}:
             judged = before
+        elif asked and now.get("question") != asked:
+            # Withdrawn or reworded, which is not answered. Its words stay in that revision, for who may see it.
+            judged = {**now, "revision": revision, "withdrew": before["revision"]}
         new["judged"] = judged
     elif "why" in body or "question" in body:
         raise Invalid("why and question go with state")
@@ -252,6 +258,22 @@ def answered(props, how, revision):
     """PROPS once the owner has dealt with the question, which stays beside HOW."""
     return {**props, "judged": {"state": "current", "question": props["judged"]["question"], "answer": how,
                                 "revision": revision}}
+
+
+def without_circles(edges):
+    """EDGES, oldest first, without each that closes a circle, so that of any circle one is not replaced. A caller
+    may see one that nobody could refuse: whoever closed it did not see all of it."""
+    kept, newer = [], {}
+    for edge in edges:
+        ahead, seen = [edge["src"]], set()
+        while ahead and edge["dst"] not in seen:
+            if (nid := ahead.pop()) not in seen:
+                seen.add(nid)
+                ahead += newer.get(nid, ())
+        if edge["dst"] not in seen:
+            kept.append(edge)
+            newer.setdefault(edge["dst"], []).append(edge["src"])
+    return kept
 
 
 def successors(replaced_by, live):

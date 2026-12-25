@@ -643,7 +643,8 @@ class Run:
         fields = {"project": rng.choice(names)} if names and rng.random() < .7 else {}
         return {**fields, **rng.choice(({}, {}, {"state": "waits", "question": self.words(hidden)}, {"state": "parked"},
                                         {"state": "outdated", "why": self.words(hidden)}, {"state": "current"},
-                                        {"state": None}, {"version": rng.choice("123")}))}
+                                        {"state": None}, {"version": rng.choice("123")},
+                                        {"moved": {"version": rng.choice("123"), "revision": rng.randint(1, 4)}}))}
 
     def task_fields(self):
         rng, fields = self.rng, {}

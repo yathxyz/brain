@@ -766,10 +766,18 @@ def this_host():
     return socket.gethostname().partition(".")[0].lower()
 
 
+# A record can name any folder here. So git looks only into one that this user owns, whatever else the user
+# allows it (the empty safe.directory), and starts none of the programs that a folder's own settings can name.
+GIT = ("git", "--no-pager", "--literal-pathspecs", "-c", "safe.directory=", "-c", "safe.bareRepository=explicit",
+       "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0"}
+
+
 def git(folder, *words):
     """What git says in FOLDER, or None where it refuses or there is no repository."""
     try:
-        done = subprocess.run(["git", "-C", str(folder), *words], capture_output=True, text=True, timeout=60)
+        done = subprocess.run([*GIT, "-C", str(folder), *words], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, **GIT_ENV})
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
@@ -800,14 +808,15 @@ def made_of(names):
 def moved_since(source):
     """(id, day) of the first commit here that changed what SOURCE names since its commit; None when it is as it
     was, False when that cannot be told here."""
-    top = git(folder_of(Path(source["paths"][0])), "rev-parse", "--show-toplevel")
-    if not top or git(top, "cat-file", "-e", source["commit"] + "^{commit}") is None:
+    if not all(Path(path).is_absolute() for path in source["paths"]):
         return False
-    # The content first: the same change can stand there as another commit, after a squash or a rebase.
-    if git(top, "diff", "--quiet", "--no-ext-diff", "--no-textconv", source["commit"], "HEAD", "--",
+    top = git(folder_of(Path(source["paths"][0])), "rev-parse", "--show-toplevel")
+    # What is out here says something of that commit only when it came after it.
+    if not top or git(top, "merge-base", "--is-ancestor", source["commit"], "HEAD") is None:
+        return False
+    if git(top, "diff-tree", "--quiet", "--no-ext-diff", "--no-textconv", source["commit"], "HEAD", "--",
            *source["paths"]) is not None:
         return None
-    # Nothing when git failed, or what is out here is older than that commit.
     since = git(top, "rev-list", "--reverse", "--timestamp", f"{source['commit']}..HEAD", "--", *source["paths"])
     if not since:
         return False
@@ -824,17 +833,17 @@ def check_sources(client, args):
             continue
         moved = moved_since(source)
         if moved is False:
-            say(f"{brain_format.short_id(entry['id'])}  not checked, its source or a commit after it is not here: {entry['title']}",
+            say(f"{brain_format.short_id(entry['id'])}  not checked: its source is not here, not this user's, or not at that commit or after it: {entry['title']}",
                 file=sys.stderr)
             continue
         found = {"commit": moved[0], "at": moved[1]} if moved else {"commit": None}
         try:
             told = client.call("POST", "/v1/artifacts", body={
-                "id": entry["id"], "moved": {**found, "since": source["commit"]}})
+                "id": entry["id"], "moved": {**found, "revision": entry["revision"]}})
         except BrainError as error:
             if error.status != 409:
                 raise
-            say(f"{brain_format.short_id(entry['id'])}  {error}", file=sys.stderr)  # Made anew while this looked.
+            say(f"{brain_format.short_id(entry['id'])}  {error}", file=sys.stderr)  # Changed while this looked.
             continue
         out.append(told)
         if not args.json and told["told"] != "unchanged":
@@ -846,7 +855,7 @@ def check_sources(client, args):
 
 def artifact_address(name):
     """How NAME, as given on the command line, names an artifact: the fields of a request."""
-    if re.match(r"https?://", name):
+    if re.match(r"https?://", name, re.IGNORECASE):
         return {"url": name}
     if name.startswith(("url:", "path:")):
         return {"id": name}

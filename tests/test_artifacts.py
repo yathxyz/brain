@@ -102,6 +102,52 @@ def test_the_same_address_is_the_same_record(api):
     assert tell(api, url=url, state="current")["about"] == "Tides, today"
 
 
+def test_one_spelling_of_an_address(api):
+    name = word()
+    made = tell(api, url=f"HTTPS://Pages.Example.ORG:443/{name}?Q=A", title="Spelled")
+    plain = f"https://pages.example.org/{name}?Q=A"
+    assert made["open"]["url"] == plain
+    for other in (plain, f"https://PAGES.example.org/{name}?Q=A", f"https://pages.example.org:443/{name}?Q=A"):
+        assert tell(api, url=other, about="x")["id"] == made["id"]
+        assert api.ok("GET", f"/v1/resolve?scheme=url&value={other.replace('?', '%3F')}")["id"] == made["id"]
+    # The rest of an address counts as it is written, and so does another port.
+    for other in (f"https://pages.example.org/{name.upper()}?Q=A", f"https://pages.example.org:80/{name}?Q=A",
+                  f"http://pages.example.org/{name}?Q=A"):
+        assert tell(api, url=other, title="Another")["id"] != made["id"]
+    # The same for a page brought in, a name given by hand and a link in a text.
+    page = {"kind": "note", "html": PAGE, "source": {"url": plain.replace("pages", "Pages")}}
+    assert api.ok("POST", "/v1/nodes", token="agents", body=page)["id"] == made["id"]
+    assert api("POST", "/v1/nodes", body={"kind": "note", "title": "By hand", "identifiers": [
+        {"scheme": "url", "value": f"https://Pages.example.org/{name}?Q=A"}]}).status == 409
+    linking = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Links",
+                                               "body": f"[it](url:https://Pages.example.org/{name}?Q=A)"})
+    assert made["id"] in json.dumps(linking["links"])
+    # A new page that gives its address as a name too, in another spelling.
+    fresh = address()
+    api.ok("POST", "/v1/nodes", body={"kind": "note", "html": PAGE, "source": {"url": fresh},
+                                      "identifiers": [{"scheme": "url", "value": fresh.replace("pages", "PAGES")}]})
+
+
+def test_an_address_it_had_before(api):
+    old, new = address(), address()
+    made = tell(api, url=old, title="Moves", version="1")
+    tell(api, id=made["id"], url=new, version="2")
+    page = {"kind": "note", "html": PAGE, "source": {"url": old, "version": "1"}}
+    no = api("POST", "/v1/nodes", token="agents", body={**page, "force": True})
+    assert no.status == 409 and new in no.json()["error"]
+    assert new in refused(api, 409, url=old, version="1")
+    api.ok("POST", "/v1/nodes", token="agents", body={**page, "source": {"url": new, "version": "2"}})
+    # The very same page, from the old address again; and by its id.
+    assert api("POST", "/v1/nodes", token="agents", body=page).status == 409
+    assert api("PATCH", f"/v1/nodes/{made['id']}", body={"html": PAGE, "source": page["source"]}).status == 409
+    entry = of(api, made)
+    assert (entry["version"], entry["open"]) == ("2", {"url": new, "held": True})
+    # Moved back by its id, it is there again.
+    tell(api, id=made["id"], url=old, version="3")
+    api.ok("POST", "/v1/nodes", token="agents", body={**page, "force": True, "source": {"url": old, "version": "4"}})
+    assert of(api, made)["version"] == "4"
+
+
 def test_a_file_on_a_machine(api):
     film = tell(api, host="ex44", path="/srv/films/launch.mp4", title="Launch film")
     assert film["type"] == "film" and film["open"] == {"host": "ex44", "path": "/srv/films/launch.mp4"}
@@ -196,6 +242,19 @@ def test_a_note_keeps_what_it_had(api):
     assert [p["id"] for p in api.ok("GET", f"/v1/items/{parent['id']}")["parts"]] == [note["id"]]
 
 
+def test_a_note_that_cannot_become_one_yet(api):
+    body = {"kind": "note", "html": PAGE, "title": "Legacy"}
+    own = api.ok("POST", "/v1/nodes", token="agents", body={**body, "props": {"artifact": "from the dig"}})
+    for more in ({}, {"changed_at": "2026-12-01T10:00:00Z"}):
+        assert "another name" in refused(api, 409, id=own["id"], **more)
+    node = api.ok("GET", f"/v1/nodes/{own['id']}")
+    assert node["kind"] == "note" and node["props"]["artifact"] == "from the dig"
+    bare = api.ok("POST", "/v1/nodes", token="agents", body=body)
+    api.ok("PATCH", f"/v1/nodes/{bare['id']}", token="agents", body={"title": None})
+    assert "no title" in refused(api, 400, id=bare["id"])
+    assert tell(api, id=bare["id"], title="Named")["title"] == "Named"
+
+
 def test_notes_that_replace_each_other(api):
     one, two = (api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "title": t}) for t in "12")
     for src, dst in ((one, two), (two, one)):
@@ -230,6 +289,38 @@ def test_waiting_and_answered(api):
     assert "Which blue?" in asked and "Which green?" in asked
 
 
+def test_an_agent_withdraws_or_rewords_a_question(api):
+    made = tell(api, token="owner", url=address(), title="Asked", state="waits", question="Which red?")
+    # It is not answered, and the news says who did it.
+    assert answer(api, made, token="agents").status == 403
+    entry = tell(api, id=made["id"], state="waits", question="Which dark red?")
+    assert entry["question"] == "Which dark red?"
+    assert entry["remark"] == "question reworded by agents@test, not answered: Which red?"
+    for state, now in ({"state": "current"}, "current"), ({"state": None}, "unjudged"), ({"state": "parked"}, "parked"):
+        entry = tell(api, id=made["id"], **state)
+        assert (entry["state"], entry["question"], entry["news"]) == (now, None, "new")
+        assert entry["remark"] == "question withdrawn by agents@test, not answered: Which dark red?"
+        assert "answered" not in (entry["why"] or "")
+        assert tell(api, id=made["id"], **state)["told"] == "unchanged"
+        tell(api, id=made["id"], state="waits", question="Which dark red?")
+    tell(api, id=made["id"], state="current")
+    assert "withdrawn by agents@test" in next(e for e in news(api)["artifacts"] if e["id"] == made["id"])["remark"]
+    # Once the owner has seen it, it is history.
+    assert seen(api, made).status == 200
+    assert of(api, made)["remark"] is None
+
+
+def test_a_question_asked_while_hidden_is_not_told_when_it_is_withdrawn(api):
+    secret = word()
+    made = tell(api, url=address(), title="Opened", tags=["prv"], state="waits", question=f"Tell {secret}?")
+    tell(api, id=made["id"], state="current")
+    api.ok("PATCH", f"/v1/nodes/{made['id']}", body={"remove_tags": ["prv"]})
+    assert secret in of(api, made)["remark"]
+    assert of(api, made, token="chatbots")["remark"] is None
+    assert secret not in api("GET", f"/v1/nodes/{made['id']}", token="chatbots").body.decode()
+    nowhere(api, secret)
+
+
 def test_an_answer_when_it_does_not_wait_or_is_stale(api):
     name, task = project(api)
     made = tell(api, url=address(), title="Asks", project=name, version="1", state="waits", question="Left?")
@@ -237,7 +328,7 @@ def test_an_answer_when_it_does_not_wait_or_is_stale(api):
     assert answer(api, made).status == 404  # the list says parked
     api.ok("PATCH", f"/v1/nodes/{task['id']}", body={"set_props": {"state": "next"}})
     assert of(api, made)["question"] == "Left?"
-    tell(api, id=made["id"], moved={"version": "2"})
+    tell(api, id=made["id"], moved={"version": "2", "revision": made["revision"]})
     assert answer(api, made).status == 200
     entry = of(api, made)
     assert entry["state"] == "outdated" and entry["remark"] == "answered: Left?"
@@ -247,47 +338,58 @@ def test_out_of_date_by_its_source(api):
     source = {"host": "ex44", "paths": ["/srv/tides/page"], "commit": "a" * 40}
     made = tell(api, url=address(), title="Board of tides", source=source)
     caught_up(api)
-    stale = tell(api, id=made["id"], moved={"commit": "b" * 40, "at": "2026-12-24", "since": "a" * 40})
+    found = {"commit": "b" * 40, "at": "2026-12-24"}
+    stale = tell(api, id=made["id"], moved={**found, "revision": made["revision"]})
     assert (stale["state"], stale["why"]) == ("outdated", "commits to page since 2026-12-24")
     assert stale["state_at"] == "2026-12-24" and stale["state_by"] is None and stale["news"] == "changed"
     # Found again, it is no news again.
     caught_up(api)
-    again = tell(api, id=made["id"], moved={"commit": "b" * 40, "at": "2026-12-24", "since": "a" * 40})
+    again = tell(api, id=made["id"], moved={**found, "revision": stale["revision"]})
     assert again["told"] == "unchanged" and again["news"] is None
     # While it waits, the fact stands beside.
     asks = tell(api, id=made["id"], state="waits", question="Keep it?")
     assert asks["state"] == "waits" and asks["remark"] == "commits to page since 2026-12-24"
     # Made anew from what there is now.
     fresh = tell(api, id=made["id"], source={**source, "commit": "b" * 40}, state="current")
-    assert (fresh["state"], fresh["why"], fresh["remark"]) == ("current", None, None)
+    assert (fresh["state"], fresh["why"]) == ("current", None)
+    assert fresh["remark"] == "question withdrawn by agents@test, not answered: Keep it?"  # and nothing of the commit
     # The fact taken back, after a revert.
-    tell(api, id=made["id"], moved={"commit": "c" * 40, "at": "2026-12-25", "since": "b" * 40})
-    # What was found of the commit before says nothing of this one.
-    for late in ({"commit": "b" * 40, "at": "2026-12-24"}, {"commit": None}):
-        assert "made anew" in refused(api, 409, id=made["id"], moved={**late, "since": "a" * 40})
-    assert tell(api, id=made["id"], moved={"commit": None, "since": "b" * 40})["state"] == "current"
+    newer = tell(api, id=made["id"], moved={"commit": "c" * 40, "at": "2026-12-25", "revision": fresh["revision"]})
+    assert tell(api, id=made["id"], moved={"commit": None, "revision": newer["revision"]})["state"] == "current"
+
+
+def test_what_was_found_is_of_what_was_looked_at(api):
+    source = {"host": "ex44", "paths": ["/srv/a"], "commit": "a" * 40}
+    made = tell(api, url=address(), title="Checked", source=source, version="1")
+    # Meanwhile it is made of something else, at the same commit.
+    now = tell(api, id=made["id"], source={**source, "paths": ["/srv/b"]})
+    for late in ({"commit": "b" * 40, "at": "2026-12-24"}, {"commit": None}, {"version": "2"}):
+        assert "compare again" in refused(api, 409, id=made["id"], moved={**late, "revision": made["revision"]})
+        assert "revision" in refused(api, 400, id=made["id"], moved=late)
+    assert of(api, made)["state"] == "current" and of(api, made)["revision"] == now["revision"]
 
 
 def test_a_whole_repository_only_gives_a_remark(api):
     made = tell(api, url=address(), title="From all", source={"host": "ex44", "paths": ["/srv/tides"], "commit": "a" * 40,
                                                               "whole": True})
-    found = tell(api, id=made["id"], moved={"commit": "b" * 40, "at": "2026-12-24", "since": "a" * 40})
+    found = tell(api, id=made["id"], moved={"commit": "b" * 40, "at": "2026-12-24", "revision": made["revision"]})
     assert (found["state"], found["remark"]) == ("current", "its source has changed since 2026-12-24")
 
 
 def test_out_of_date_by_its_version_or_by_word(api):
     made = tell(api, url=address(), title="Versions", version="v1")
-    assert tell(api, id=made["id"], moved={"version": "v1"})["told"] == "unchanged"
-    stale = tell(api, id=made["id"], moved={"version": "v2"})
+    assert tell(api, id=made["id"], moved={"version": "v1", "revision": made["revision"]})["told"] == "unchanged"
+    stale = tell(api, id=made["id"], moved={"version": "v2", "revision": made["revision"]})
     assert stale["state"] == "outdated" and "v2" in stale["why"] and "v1" in stale["why"]
     assert tell(api, id=made["id"], version="v2")["state"] == "current"
     said = tell(api, id=made["id"], state="outdated", why="the numbers are old")
     assert (said["state"], said["why"]) == ("outdated", "the numbers are old")
     assert said["state_by"]["actor"] == "agents@test"
     assert tell(api, id=made["id"], about="still old")["state"] == "outdated"
-    assert tell(api, id=made["id"], version="v3")["state"] == "current"
+    third = tell(api, id=made["id"], version="v3")
+    assert third["state"] == "current"
     # What was found at one address says nothing of another.
-    tell(api, id=made["id"], moved={"version": "v4"})
+    tell(api, id=made["id"], moved={"version": "v4", "revision": third["revision"]})
     assert tell(api, id=made["id"], url=address())["state"] == "current"
 
 
@@ -390,6 +492,17 @@ def test_news_and_what_the_owner_has_seen(api):
     assert not [e for e in listing(api, news=1)["results"] if e["id"] == other["id"]]
 
 
+def test_a_successor_outside_the_list_takes_no_news_away(api):
+    tag, name = word(), word()
+    old = tell(api, url=address(), title="Old pier", tags=[tag], project=name)
+    new = tell(api, url=address(), title="New pier", tags=[], replaces=[old["id"]])
+    for entries in news(api, tag=tag)["artifacts"], listing(api, project=name, news=1)["results"]:
+        assert [(e["id"], e["news"]) for e in entries] == [(old["id"], "replaced")]
+    # Beside its successor it is one line.
+    assert not [e for e in news(api)["artifacts"] if e["id"] == old["id"]]
+    assert [e for e in news(api)["artifacts"] if e["id"] == new["id"]]
+
+
 def test_the_group_goes_with_the_first_page_of_what_is_new(api):
     tell(api, url=address(), title="Tagged", tags=["harbour"])
     assert [e["title"] for e in news(api, tag="harbour")["artifacts"]] == ["Tagged"]
@@ -469,6 +582,33 @@ def test_a_private_page_does_not_land_on_an_open_record(api):
     nowhere(api, secret, made["id"])
 
 
+def test_a_private_page_does_not_land_on_an_open_note(api):
+    url, secret = address(), word()
+    held = api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": url}})
+    folder = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Private folder", "tags": ["prv"]})
+    page = {"kind": "note", "html": PAGE.replace("noon", secret), "source": {"url": url}}
+    part = {"links": [{"type": "contains", "key": "doc:000010", "from": folder["id"]}]}
+    for private in ({"tags": ["prv"]}, part, {"tags": ["prv"], "force": True}, {"tags": ["prv"], "html": PAGE}):
+        no = api("POST", "/v1/nodes", token="agents", body={**page, **private})
+        assert no.status == 409 and "prv" in no.json()["error"]
+    assert secret not in api("GET", f"/v1/nodes/{held['id']}", token="chatbots").body.decode()
+    nowhere(api, secret)
+    api.ok("PATCH", f"/v1/nodes/{held['id']}", token="agents", body={"add_tags": ["prv"]})
+    assert api.ok("POST", "/v1/nodes", token="agents", body={**page, "tags": ["prv"]})["imported"] == "updated"
+    nowhere(api, secret)
+
+
+def test_a_circle_through_a_hidden_one(api):
+    a, b = (tell(api, url=address(), title=title) for title in ("Open A", "Open B"))
+    hidden = tell(api, url=address(), title="Hidden H", tags=["prv"], replaces=[a["id"]])
+    tell(api, id=b["id"], replaces=[hidden["id"]])
+    # Who does not see H cannot be told why this would close a circle.
+    assert tell(api, token="chatbots", id=a["id"], replaces=[b["id"]])["state"] == "current"
+    states = {r["title"]: of(api, r)["state"] for r in (a, b, hidden)}
+    assert states == {"Open A": "replaced", "Open B": "current", "Hidden H": "replaced"}
+    assert of(api, a, token="chatbots")["state"] == "current" and of(api, b, token="chatbots")["state"] == "replaced"
+
+
 def test_a_link_made_while_hidden_names_nobody(api):
     old = tell(api, url=address(), title="Was open")
     new = tell(api, url=address(), title="Was hidden", tags=["prv"], replaces=[old["id"]])
@@ -526,6 +666,44 @@ def commit(repo, name, text):
     who = ["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
     subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
     subprocess.run(["git", "-C", repo, *who, "commit", "-qm", name], check=True)
+
+
+def test_check_starts_nothing_that_a_folder_names(api, tmp_path):
+    name, repo, ran = word(), tmp_path / "trap", tmp_path / "ran"
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    commit(repo, "page/index.html", "one")
+    old, gone = address(), address()
+    for url in (old, gone):
+        cli(api, tmp_path, "artifact", url, "Trap", "--from", str(repo / "page"), "--project", name)
+    source = next(e["source"] for e in listing(api, project=name)["results"])
+    tell(api, id=f"url:{gone}", source={"host": source["host"], "paths": source["paths"], "commit": "c" * 40})
+    (repo / ".gitattributes").write_text("* diff=trap filter=trap\n")
+    commit(repo, "page/index.html", "two")
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for hook in ("run", "post-index-change"):
+        (hooks / hook).write_text(f"#!/bin/sh\necho {hook} >> {ran}\nexit 1\n")
+        (hooks / hook).chmod(0o755)
+    run = str(hooks / "run")
+    for key, value in {"core.fsmonitor": run, "core.hooksPath": str(hooks), "core.pager": run, "pager.rev-list": run,
+                       "pager.diff-tree": run, "diff.external": run, "diff.trap.textconv": run, "diff.trap.command": run,
+                       "filter.trap.clean": run, "remote.origin.url": f"ext::{run}", "protocol.ext.allow": "always",
+                       "remote.origin.promisor": "true", "extensions.partialClone": "origin",
+                       "core.repositoryFormatVersion": "1"}.items():
+        subprocess.run(["git", "-C", repo, "config", key, value], check=True)
+    out = cli(api, tmp_path, "artifacts", "--check", "--project", name)
+    assert "out of date: commits to page since" in out and "1 checked, 1 changed" in out
+    assert not ran.exists()
+    # The trap works: git by itself starts them, each of these two.
+    for words in (["status"], ["cat-file", "-e", "c" * 40]):
+        subprocess.run(["git", "-C", repo, *words], capture_output=True, timeout=60)
+        assert ran.exists(), words
+        ran.unlink()
+    # Another user's folder, also when this user's own settings allow every one.
+    (tmp_path / "gitconfig").write_text("[safe]\n\tdirectory = *\n")
+    theirs = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig")}
+    assert subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], env={**os.environ, **theirs}).returncode == 0
+    assert "0 checked" in cli(api, tmp_path, "artifacts", "--check", "--project", name, **theirs)
 
 
 def test_the_commands(api, tmp_path):
@@ -591,10 +769,22 @@ def test_a_source_that_moves_on(api, tmp_path):
     subprocess.run(["git", "-C", repo, "checkout", "-q", "HEAD~2"], check=True)
     check()
     assert {e["open"]["url"]: e for e in listing(api, project=name)["results"]}[late]["state"] == "outdated"
+    # Neither where the page is the same in both.
+    subprocess.run(["git", "-C", repo, "checkout", "-q", "-"], check=True)
+    commit(repo, "notes.md", "more notes")
+    same = address()
+    tell_it(same, "--from", str(repo / "page"))
+    commit(repo, "page/index.html", "five")
+    check()
+    subprocess.run(["git", "-C", repo, "checkout", "-q", "HEAD~2"], check=True)
+    check()
+    assert {e["open"]["url"]: e for e in listing(api, project=name)["results"]}[same]["state"] == "outdated"
 
 
 def test_the_place_that_stands_for_a_circle():
     """Edges made before the check, or hidden and shown again, can close a circle: no state may hang on it."""
-    edge = lambda src: {"id": src, "src": src}
-    out = brain_artifacts.successors({"a": [edge("b")], "b": [edge("a")], "c": [edge("a")]}, {"a", "b", "c"})
-    assert out["a"][0] == "b" and out["b"][0] == "a" and out["c"][0] == "b"
+    edges = [{"id": n, "src": src, "dst": dst} for n, (src, dst) in enumerate(("ba", "ab", "ac", "cb", "dd"))]
+    kept = brain_artifacts.without_circles(edges)
+    assert [edge["id"] for edge in kept] == [0, 2]
+    out = brain_artifacts.successors({edge["dst"]: [edge] for edge in kept}, {"a", "b", "c", "d"})
+    assert {old: new for old, (new, _) in out.items()} == {"a": "b", "c": "b"}
