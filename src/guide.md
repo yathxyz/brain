@@ -214,7 +214,8 @@ it is finished, with what it is made of and its state:
 
 The address names the thing: tell the same one again to change its record, never make a
 second one. `--from` names the files or the subfolder it is made of, not the whole repository:
-when those change, `brain artifacts --check` finds it out of date. Ask one
+when those change, `brain artifacts --check` finds it out of date. A note that has the
+address becomes the record of the thing, and keeps its text, links and tags. Ask one
 question at a time with `--waits`. When it is out of date, ask anew or take it back with
 `--current`: the news says that you did, and what it was.
 `brain artifacts` lists them all. Leave out pages about private matters, titles included,
@@ -355,7 +356,7 @@ contacting a server or reading a token.
     brain catchup [--kind K] [--tag T]      what is new to the owner: finished agents, then day by day
     brain catchup --seen [CURSOR]           the owner has read the last list shown here
     brain catchup --ack ID... [--cursor C]  the owner has read these closing records, or seen these pages
-    brain artifact ADDRESS|ID ["<title>"] [--about TEXT] [--project P] [--from PATH]... [--type T]
+    brain artifact ADDRESS|ID ["<title>"] [--about TEXT] [--project P | --no-project] [--from PATH]... [--type T]
                    [--waits QUESTION | --outdated WHY | --parked [WHY] | --current | --unjudged]
                    [--replaces ID|ADDRESS]...
                    [--version V] [--version-now V] [--at ADDRESS] [--changed WHEN] [-t TAG]...

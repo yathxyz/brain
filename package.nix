@@ -27,7 +27,7 @@
 in
   stdenvNoCC.mkDerivation {
     pname = "brain";
-    version = "0.28.0";
+    version = "0.28.1";
 
     src = lib.fileset.toSource {
       root = ./src;

@@ -529,8 +529,8 @@ class Run:
 
     def fresh_name(self, scheme=None, hidden=False):
         self.names += 1
-        scheme = scheme or self.rng.choice(("doi", "project", "client", "note"))
-        return {"scheme": scheme, "value": f"{'hid' if hidden else 'vis'}-{self.names}"}
+        scheme, side = scheme or self.rng.choice(("doi", "project", "client", "note", "url")), "hid" if hidden else "vis"
+        return {"scheme": scheme, "value": f"https://{side}.example.org/{self.names}" if scheme == "url" else f"{side}-{self.names}"}
 
     # Writes that make a record
 
@@ -621,6 +621,10 @@ class Run:
                 "tags": tags, "about": self.words(hidden, 9), "version": "1", **self.artifact_fields(hidden)}
             if rng.random() < .5 and (row := self.pick("artifact", hidden=visible)):
                 node["replaces"] = [row["id"]]
+            urls = [name.partition(":")[2] for row in self.look() if row["kind"] == "note" and row["hidden"] == hidden
+                    for name in row["names"] if name.startswith("url:")]
+            if urls and rng.random() < .7:  # The note that has this address becomes the artifact.
+                node["url"] = rng.choice(urls)
         if kind == "mcp":
             args = {"kind": rng.choice(("note", "memory", "flashcard")), "title": node["title"], "body": self.text(hidden),
                     "tags": tags, "force": True, "links": links,

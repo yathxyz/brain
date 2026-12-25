@@ -220,7 +220,7 @@ def test_what_is_refused(api):
         assert api("PATCH", ref, body=bad).status == 400
     note = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Plain"})
     assert api("PATCH", f"/v1/nodes/{note['id']}", body={"kind": "artifact"}).status == 400
-    assert "no artifact" in refused(api, 409, id=note["id"])
+    assert "no HTML page" in refused(api, 409, id=note["id"])
     # Its title, words and tags are, and it can be deleted; then its address says so.
     assert api.ok("PATCH", ref, body={"title": "Our board", "add_tags": ["boards"], "deleted": True})["title"] == "Our board"
     assert "restore" in refused(api, 409, url=url, title="Board")
@@ -277,6 +277,138 @@ def test_a_note_keeps_what_it_had(api):
     # It stays an item with its parts, and a part of one.
     assert [p["id"] for p in api.ok("GET", f"/v1/items/{note['id']}")["parts"]] == [file["id"]]
     assert [p["id"] for p in api.ok("GET", f"/v1/items/{parent['id']}")["parts"]] == [note["id"]]
+
+
+TEXT = "Samples of the look and\nthe sound.\n\nAddress: elsewhere\nSource: `/srv/samples`"
+
+
+def pointer(api, token="agents", **fields):
+    """A plain note about a thing that is kept elsewhere, named by its address."""
+    url = address()
+    return url, api.ok("POST", "/v1/nodes", token=token, body={
+        "kind": "note", "title": "Samples: to judge", "body": TEXT, "identifiers": [{"scheme": "url", "value": url}], **fields})
+
+
+def test_a_plain_note_with_the_address_becomes_the_artifact(api):
+    url, note = pointer(api, tags=["games"], props={"colour": "red"})
+    over = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Overview", "body": f"[it](url:{url})"})
+    made = tell(api, url=url.replace("pages", "PAGES"), title="Samples", about="What the tools make", state=None)
+    assert (made["id"], made["told"], made["state"], made["open"]) == (note["id"], "updated", "unjudged", {"url": url})
+    assert (made["title"], made["about"], made["tags"]) == ("Samples", "What the tools make", ["games"])
+    node = api.ok("GET", f"/v1/nodes/{note['id']}")
+    assert (node["kind"], node["body"], node["props"]["colour"]) == ("artifact", TEXT, "red")
+    assert [i["value"] for i in node["identifiers"]] == [url] and over["id"] in [link["id"] for link in node["links"]]
+    before = api.ok("GET", f"/v1/nodes/{note['id']}/history")
+    assert "Samples: to judge" in json.dumps(before)
+    # The line on what it is and the text are two things from now on.
+    for about, shown in (("Another line", "Another line"), (None, "Samples of the look and the sound."), ("Back", "Back")):
+        assert tell(api, url=url, about=about)["about"] == shown
+        assert tell(api, url=url, about=about)["told"] == "unchanged"
+        assert api.ok("GET", f"/v1/nodes/{note['id']}")["body"] == TEXT
+    api.ok("PATCH", f"/v1/nodes/{note['id']}", token="agents", body={"body": "New text"})
+    assert of(api, made)["about"] == "Back"
+    # It can take the place of another, and a page can be brought in for it.
+    old = tell(api, url=address(), title="Before")
+    tell(api, url=url, replaces=[old["id"]])
+    assert of(api, old)["state"] == "replaced"
+    page = {"kind": "note", "html": PAGE, "source": {"url": url}}
+    no = api("POST", "/v1/nodes", token="agents", body=page)
+    assert no.status == 409 and "force" in no.json()["error"]
+    api.ok("POST", "/v1/nodes", token="agents", body={**page, "force": True})
+    entry = of(api, made)
+    assert entry["about"] == "Back" and entry["open"] == {"url": url, "held": True}
+
+
+def test_what_a_plain_note_says_when_nothing_else_is_told(api):
+    url, note = pointer(api)
+    made = tool(api, "brain_artifact", url=url, title="Samples")
+    assert (made["id"], made["about"], made["state"]) == (note["id"], "Samples of the look and the sound.", "current")
+    # One without a text yet: what is written there later stays too.
+    url, note = pointer(api, body=None)
+    assert tell(api, url=url, title="Empty", about="A line")["id"] == note["id"]
+    api.ok("PATCH", f"/v1/nodes/{note['id']}", token="agents", body={"body": TEXT})
+    assert tell(api, url=url, about="Another")["about"] == "Another"
+    assert api.ok("GET", f"/v1/nodes/{note['id']}")["body"] == TEXT
+    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": url}, "force": True})
+    assert of(api, note)["about"] == "Another"
+    url, _ = pointer(api, body="One\r\n \r\nTwo")
+    assert tell(api, url=url, title="By its first paragraph")["about"] == "One"
+
+
+def test_nothing_of_a_text_is_kept_when_it_is_replaced(api):
+    secret = word()
+    url, note = pointer(api, tags=["prv"], body=f"{secret}\n\nmore")
+    tell(api, url=url, title="Launch")
+    api.ok("PATCH", f"/v1/nodes/{note['id']}", body={"body": "Open to all", "remove_tags": ["prv"]})
+    assert of(api, note, token="chatbots")["about"] == "Open to all"
+    nowhere(api, secret)
+
+
+def test_the_links_in_the_text_of_a_note_that_became_one(api):
+    one, two = (api.ok("POST", "/v1/nodes", body={"kind": "note", "title": title}) for title in ("One", "Two"))
+    url, note = pointer(api, body=f"[One](brain:{one['id']})")
+    tell(api, url=url, title="Linking")
+    changed = api.ok("PATCH", f"/v1/nodes/{note['id']}", token="agents",
+                     body={"body": f"[One](brain:{one['id']}) [Two](brain:{two['id']})"})
+    assert {link["id"] for link in changed["links"]} == {one["id"], two["id"]}
+
+
+def test_a_page_told_again_without_a_line_is_unchanged(api):
+    url = address()
+    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": url}})
+    tell(api, url=url)
+    assert tell(api, url=url, about=None)["told"] == "unchanged"
+    # The first page of an artifact leaves all that was said of it.
+    made = tell(api, url=address(), title="Later held")
+    api.ok("PATCH", f"/v1/nodes/{made['id']}", token="agents", body={"body": "Overview.\n\nOn ARM only."})
+    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": made["open"]["url"]}})
+    assert of(api, made)["about"] == "Overview. On ARM only."
+
+
+def test_a_plain_note_that_stays_one(api):
+    url, note = pointer(api)
+    assert "a title" in refused(api, 409, url=url, about="Untitled")
+    for ref in (note["id"], f"url:{url}"):
+        assert "address" in refused(api, 409, id=ref, title="By its id")
+    assert "address" in refused(api, 409, id=note["id"], url=address(), title="Not its address")
+    assert api.ok("GET", f"/v1/nodes/{note['id']}")["revision"] == note["revision"]
+    url, _ = pointer(api, token="agents", tags=["closing-record"])
+    assert "stays a note" in refused(api, 409, url=url, title="Closing")
+    url, _ = pointer(api, props={"journal": {"date": "2026-12-01", "tz": "UTC"}}, occurred_at="2026-12-01T10:00:00Z")
+    assert "stays a note" in refused(api, 409, url=url, title="Journal")
+    url, _ = pointer(api, kind="memory", title="A fact", body=None)
+    assert "no note" in refused(api, 409, url=url, title="Memory")
+    url, note = pointer(api, token="owner")
+    refused(api, 403, url=url, title="The owner's")
+    assert api.ok("GET", f"/v1/nodes/{note['id']}")["kind"] == "note"
+    made = tell(api, token="owner", url=url, title="The owner's")
+    assert made["id"] == note["id"] and api.ok("GET", f"/v1/nodes/{note['id']}")["body"] == TEXT
+
+
+def test_a_hidden_plain_note_is_not_shown_by_its_address(api):
+    secret = word()
+    url, note = pointer(api, tags=["prv"], body=f"{secret} first\n\nmore")
+    no = refused(api, 409, token="chatbots", url=url, title="Mine")
+    assert secret not in no and note["id"] not in no
+    made = tell(api, url=url, title=f"Now {secret}")
+    assert made["tags"] == ["prv"] and of(api, made, token="chatbots") is None
+    nowhere(api, secret, made["id"])
+
+
+def test_what_nobody_has_judged_is_no_news(api):
+    made = [tell(api, url=address(), title=f"Old {n}", state=None, changed_at="2026-10-01T12:00:00Z") for n in range(3)]
+    assert not {entry["id"] for entry in news(api)["artifacts"]} & {entry["id"] for entry in made}
+    # That it took the place of another is, also where the two were linked while it was a note.
+    old = tell(api, url=address(), title="Older still")
+    url, note = pointer(api)
+    api.ok("POST", "/v1/edges", token="agents", body={"src": note["id"], "dst": old["id"], "type": "supersedes"})
+    caught_up(api)
+    tell(api, url=url, title="Newer", state=None, replaces=[old["id"]])
+    assert {note["id"]: "changed"} == {entry["id"]: entry["news"] for entry in news(api)["artifacts"]
+                                       if entry["id"] in (note["id"], old["id"])}
+    assert listing(api)["counts"]["unjudged"] >= 3
+    tell(api, id=made[1]["id"], state="current")
+    assert made[1]["id"] in {entry["id"] for entry in news(api)["artifacts"]}
 
 
 def test_a_note_that_cannot_become_one_yet(api):
@@ -723,6 +855,17 @@ def test_a_link_to_a_file_is_a_place_of_its_own(api, tmp_path):
     assert here["open"]["path"] == str(tmp_path / "now.html")
     there = f"{here['open']['host']}:{tmp_path}/now.html"
     assert json.loads(cli(api, tmp_path, "--json", "artifact", there, "By its machine"))["id"] == here["id"]
+
+
+def test_taking_a_project_off(api, tmp_path):
+    url = address()
+    cli(api, tmp_path, "artifact", url, "Of tides", "--project", "tides", BRAIN_TASK="project:other")
+    made = next(e for e in listing(api, project="tides")["results"] if e["open"]["url"] == url)
+    cli(api, tmp_path, "artifact", url, "--no-project", BRAIN_TASK="project:other")
+    assert of(api, made)["project"] is None
+    cli(api, tmp_path, "artifact", url, "Of tides", "--no-project", BRAIN_TASK="project:other")
+    assert of(api, made)["project"] is None
+    assert "not allowed with" in cli(api, tmp_path, "artifact", url, "--no-project", "--project", "x", fails=True)
 
 
 def test_the_version_found_at_an_address(api, tmp_path):
