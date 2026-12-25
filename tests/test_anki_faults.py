@@ -87,6 +87,12 @@ def test_a_second_publish_changes_nothing(anki, cards):
     assert anki.publish()["updated"] == 0
 
 
+def test_an_odd_note_id_does_not_stop_the_others(anki):
+    odd = anki.card("Which card has an odd id?", anki_note_id={"odd": 1})
+    anki.publish()
+    assert "odd id" in anki.shown(odd)
+
+
 @pytest.mark.parametrize("props", [{"anki_guid": 7}, {"front": 7}], ids=["guid", "front"])
 def test_a_card_changed_into_an_odd_one_does_not_stop_the_others(anki, api, props):
     """`front` is checked when a card is made, not when it is changed; a number there stops every card."""

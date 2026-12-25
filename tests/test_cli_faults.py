@@ -563,16 +563,14 @@ def test_a_token_for_tasks_changes_tasks_by_number(api, brain):
 
 
 def test_text_is_shown_as_it_was_written(api, brain, on_a_terminal):
-    """Repair of 10: tabs, letters of other scripts and joined emoji stay, Windows line ends leave no marks, and `cat`
-    and --json give every character."""
+    """Repair of 10: tabs, letters of other scripts and joined emoji stay, Windows line ends leave no marks, and
+    --json gives every character."""
     text = "a\tb\r\nΩ é 漢字 👩\u200d🔬\r\nlast\x1b[0m"
     note = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "As written", "body": text})
     status, printed, _ = on_a_terminal("show", note["id"])
     shown = printed.decode().replace("\r\r\n", "\r\n").replace("\r\n", "\n")
     assert status == 0 and "a\tb\n" in shown and "Ω é 漢字 👩\u200d🔬\n" in shown, printed
     assert json.loads(brain("--json", "show", note["id"]).stdout)["body"] == text
-    status, printed, _ = on_a_terminal("cat", note["id"])
-    assert b"last\x1b[0m" in printed
 
 
 def test_a_phrase_with_an_option_in_it_can_be_retagged(api, brain):
@@ -603,3 +601,16 @@ def test_json_on_standard_output_stays_json(api, brain):
 def test_a_property_that_only_looks_like_a_number_stays_a_text(brain, given, kept):
     added = brain("--json", "add", "note", "A release", "--public", "--prop", f"version={given}")
     assert json.loads(added.stdout)["props"]["version"] == kept, added.stderr
+
+
+def test_a_refused_redirect_does_not_print_a_key_in_it(brain):
+    with answering(lambda handler, _: reply(handler, b"", 302, Location="https://u:pw@fern.example/in?signature=moss")) as server:
+        with serving(server) as url:
+            refused = brain("whoami", BRAIN_URL=url)
+    assert "https://fern.example/in" in refused.stderr and "moss" not in refused.stderr and "pw" not in refused.stderr
+
+
+def test_cat_does_not_command_the_terminal_and_is_exact_elsewhere(api, brain, on_a_terminal):
+    nid = api.ok("POST", "/v1/nodes", body={"kind": "note", "body": "red \x1b[31mfern"})["id"]
+    assert b"\x1b" not in on_a_terminal("cat", nid)[1]
+    assert brain("cat", nid).stdout == "red \x1b[31mfern"

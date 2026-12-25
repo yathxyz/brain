@@ -183,7 +183,9 @@ class Client:
         except urllib.error.HTTPError as error:
             if 300 <= error.code < 400 and error.headers.get("Location"):
                 setting = "the sign-in's publicBaseUrl" if self.login_config else "BRAIN_URL"
-                raise BrainError(f"{self.url} redirects to {urllib.parse.urljoin(url, error.headers['Location'])}"
+                # Without its query, which can hold a key.
+                there = urllib.parse.urlsplit(urllib.parse.urljoin(url, error.headers["Location"]))
+                raise BrainError(f"{self.url} redirects to {there.scheme}://{there.netloc.rpartition('@')[2]}{there.path}"
                                  f" (HTTP {error.code}), where nothing was sent: correct {setting}", error.code) from None
             try:
                 payload = json.load(error)
@@ -1382,8 +1384,8 @@ def command():
             sys.exit(file_note(node))
         if node["body"] is None:
             sys.exit(f"brain: {node['id']} has no body")
-        sys.stdout.buffer.write(page_bytes(client, node["id"], node["revision"]) if is_page(node) and not args.text
-                                else node["body"].encode())
+        data = page_bytes(client, node["id"], node["revision"]) if is_page(node) and not args.text else node["body"].encode()
+        sys.stdout.buffer.write(clean(data.decode(errors="replace")).encode() if sys.stdout.isatty() else data)
         sys.stdout.flush()
         return
     elif args.command == "page":

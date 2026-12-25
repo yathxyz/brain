@@ -531,3 +531,71 @@ def test_an_odd_card_can_still_be_changed(api):
     api.ok("PATCH", f"/v1/nodes/{card}", body={"title": "Odd, renamed"})
     api.ok("PATCH", f"/v1/nodes/{card}", body={"set_props": {"tags": ["fern"], "deck": "Ferns"}})
     api.ok("PATCH", f"/v1/nodes/{card}", body={"deleted": True})
+
+
+# --- found by another provider's model in these repairs ---------------------------------------------------------------
+
+def test_a_lost_answer_loses_no_tool_call(logs, api):
+    """brain holds the second call, but its answer got lost; the third must not join it, for that message is held."""
+    logs.write("outside-lost", ran("o1", "invented step 1"))
+    assert logs.run() == 0
+    logs.write("outside-lost", ran("o2", "invented step 2"))
+    call = logs.client.call
+
+    def lost(*args, **kwargs):
+        call(*args, **kwargs)
+        raise brain_cli.BrainError("no answer")
+
+    logs.client.call = lost
+    assert logs.run() == 1
+    logs.client.call = call
+    logs.write("outside-lost", ran("o3", "invented step 3"))
+    assert logs.run() == 0
+    lines = "\n".join(held(api, "outside-lost")).splitlines()
+    assert sorted(lines) == [f"Bash: invented step {n}" for n in (1, 2, 3)]
+
+
+def test_a_very_long_run_of_tool_calls_fits_in_requests(tmp_path):
+    bodies = sent(tmp_path, *[ran(f"v{n}", f"{n} " + "x" * 300) for n in range(12000)])
+    assert sum(body.count("\n") + 1 for body in bodies) == 12000
+    assert max(map(len, bodies)) < 1_000_000
+
+
+def test_a_line_that_is_not_json_is_named(tmp_path, capsys):
+    log = tmp_path / "odd.jsonl"
+    log.write_text(json.dumps(said("j1", "Water the ferns")) + "\n{half a line\n" + json.dumps(said("j2", "And the moss"))
+                   + '\n{"still being wri')
+    assert [m["body"] for m in brain_import.claude(log).messages] == ["Water the ferns", "And the moss"]
+    assert capsys.readouterr().err.count("line 2 is not JSON") == 1
+
+
+def test_a_worktree_is_filed_under_its_repository(tmp_path):
+    (tmp_path / "Fern Atlas" / ".git" / "worktrees" / "fix-index").mkdir(parents=True)
+    tree = tmp_path / "fix-index" / "src"
+    tree.mkdir(parents=True)
+    (tree.parent / ".git").write_text(f"gitdir: {tmp_path}/Fern Atlas/.git/worktrees/fix-index\n")
+    assert brain_import.project_of(str(tree)) == "fern-atlas"
+
+
+def test_a_password_on_the_line_after_its_name_is_masked():
+    assert "ferns-and-moss" not in brain_secrets.redact('{"password":\n    "ferns-and-moss"}')
+    prose = "What is the password:\nnobody told me anything"
+    assert brain_secrets.redact(prose) == prose
+
+
+def test_words_between_two_key_lines_stay():
+    text = "Between -----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY----- stands the key itself."
+    assert " and -----END" in brain_secrets.redact(text)
+
+
+def test_a_deleted_reference_is_found_by_its_doi_in_any_case(save, api):  # noqa: F811
+    api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Holds the DOI",
+                                      "identifiers": [{"scheme": "doi", "value": "10.5555/fern.case"}]})
+    paper = {"itemType": "journalArticle", "title": "Ferns in any case", "DOI": "10.5555/Fern.Case"}
+    first = save(paper).json()["items"][0]["id"]
+    api.ok("PATCH", f"/v1/nodes/{first}", body={"deleted": True})
+    assert save({**paper, "DOI": "10.5555/fern.case"}).status == 409
+
+
+def test_a_memory_with_empty_links_can_be_added(api):
+    api.ok("POST", "/v1/nodes", body={"kind": "memory", "title": "Zanzibar ferns prefer invented limestone", "links": {}})

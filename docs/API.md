@@ -220,7 +220,8 @@ signed in, the person at the terminal acts as themselves. Agent launchers
 set `BRAIN_AGENT` (anything but empty or `0`): there the CLI uses
 `BRAIN_TOKEN_FILE` and never the sign-in, even if the file is missing or
 cannot be read. `--owner` uses `BRAIN_OWNER_TOKEN_FILE` when it is set and
-the stored sign-in otherwise, also under `BRAIN_AGENT`. Static tokens go
+the stored sign-in otherwise, also under `BRAIN_AGENT`. A command without the
+sign-in's settings (`BRAIN_LOGIN_CONFIG`) knows only the token files. Static tokens go
 to `BRAIN_URL`; stored sign-ins go only to their configured `publicBaseUrl`.
 Neither follows a redirect: the CLI names the address it was sent to.
 `brain whoami` reports the method and actor.

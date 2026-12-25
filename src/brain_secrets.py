@@ -22,7 +22,7 @@ SECRETS = re.compile(
 
 # A private key as text shows it. The service refuses a write for its first line
 # alone; masking has to take the key too: up to its END line, or, if the text
-# is cut, what follows BEGIN and can be a key's. Prose about a BEGIN line stays.
+# is cut, what follows BEGIN and can be a key's. Prose about these lines stays.
 PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
     r"(?:(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
@@ -44,11 +44,12 @@ LIKELY = [
     (re.compile(r"(?i)(\bauthorization\\?[\"']?[ \t]*+[:=][ \t]*+\\?[\"']?(?:basic|bearer|token)[ \t]++)"
                 + NO_VALUE + r"[^\s\"',;\\]{8,}"), r"\1[redacted]"),
     # A name may have words before these (DB_PASSWORD, clientSecret), not after:
-    # `author` and `tokenizer` name no secret. The value is on the same line.
+    # `author` and `tokenizer` name no secret. The value is on the same line, or
+    # in JSON on the next.
     (re.compile(r"(?i)((?:password|passwd|passphrase|secret|token"
                 r"|(?:api|access|private|signing|encryption|master|account)[_-]?key"
                 r"|(?<![a-z0-9])(?:pgpass|pass|pwd|auth))(?:[_-]?key(?:[_-]base)?)?(?:_?\d{1,3})?"
-                r"\\?[\"']?[ \t]*+[=:][ \t]*+)" + NO_VALUE + VALUE), r"\1\2\3\4[redacted]"),
+                r"\\?[\"']?(?:[ \t]*+[=:][ \t]*+|(?<=\")\s*+:\s*+(?=\")))" + NO_VALUE + VALUE), r"\1\2\3\4[redacted]"),
     # As a command's option. A plain word after it is prose.
     (re.compile(r"(?i)((?<![\w-])--?[\w-]*(?:password|passphrase|secret|token|(?:api|access)-?key)[ \t]++)"
                 r"(?![a-z]++(?![\w-])|[-/~.])" + NO_VALUE + VALUE), r"\1\2\3\4[redacted]"),
@@ -58,8 +59,13 @@ LIKELY = [
 ]
 
 
+def without_key(match):
+    """What stays of a private key: nothing. Prose between two such lines, which holds none, does."""
+    return "[redacted]" if re.search(r"[A-Za-z0-9+/]{16}", match[0]) else match[0]
+
+
 def redact(text):
-    text = SECRETS.sub("[redacted]", PRIVATE_KEY.sub("[redacted]", text))
+    text = SECRETS.sub("[redacted]", PRIVATE_KEY.sub(without_key, text))
     for pattern, replacement in LIKELY:
         text = pattern.sub(replacement, text)
     return text
