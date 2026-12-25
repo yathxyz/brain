@@ -888,6 +888,8 @@ def tell_artifact(client, args):
                         ("replaces", args.replaces and [artifact_ref(old) for old in args.replaces]), ("tags", [] if args.public else args.tags)):
         if value is not None:
             body[name] = value
+    if args.no_project:
+        body["project"] = None
     if args.source:
         body["source"] = made_of(args.source)
     if args.version_now:
@@ -1453,7 +1455,9 @@ def command():
     p.add_argument("title", nargs="?", help="what it is called (needed the first time)")
     p.add_argument("--about", metavar="TEXT", help="what it is, in one line")
     p.add_argument("--at", metavar="ADDRESS", help="with an id: where it is now")
-    p.add_argument("--project", metavar="NAME", help="the project that made it (default: that of BRAIN_TASK)")
+    project = p.add_mutually_exclusive_group()
+    project.add_argument("--project", metavar="NAME", help="the project that made it (default: that of BRAIN_TASK)")
+    project.add_argument("--no-project", action="store_true", help="it is no project's; takes off the one it has")
     p.add_argument("--from", action="append", dest="source", metavar="PATH",
                    help="a file or subfolder here that it is made of (repeatable); its commit is noted")
     p.add_argument("--type", help="one word: page, film, picture, build, report, ... (default: by its address)")

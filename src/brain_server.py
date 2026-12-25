@@ -1354,7 +1354,7 @@ def add_page(cur, caller, query, body):
     if held and page.sha256 == held["sha256"]:
         props = current["props"]
         if current["kind"] == "artifact" and "version" in source:
-            props = artifact_props(cur, current, {"version": source["version"]}, held=True)
+            props = artifact_props(cur, current, {"version": source["version"]}, apart=True)
         update_node(cur, caller, query, {"props": {**props, "page": {**held, "source": source}}}, nid)
     elif (brain_location.one_spelling(last.get("url", "")) != source["url"] or last.get("edited")) and body.get("force") is not True:
         raise Fail(409, f"note {nid} was changed here since this page was last imported, or came from another "
@@ -1505,6 +1505,11 @@ def edit_node(cur, caller, query, body, ref):
     return update_task(cur, caller, query, task_body, nid)
 
 
+def first_paragraph(text):
+    """The first paragraph of TEXT as the line on what an artifact is."""
+    return " ".join((text or "").strip().partition("\n\n")[0].split())[:1000]
+
+
 def edit_page(cur, current, body, written):
     """(body, page) of a change to a record that is no task: BODY with what
     its `html` and `source` set in their place, and the page `html` gives. A
@@ -1537,9 +1542,9 @@ def edit_page(cur, current, body, written):
         check_place(current, {"kind": "url", "url": source["url"]})
     if current["kind"] == "artifact":
         # The page takes the place of the line on what it is, and the version there is the thing's.
-        told = {**({} if held else {"about": " ".join((current["body"] or "").split())[:1000]}),
+        told = {**({} if held or "about" in artifact_told(current) else {"about": first_paragraph(current["body"])}),
                 **({"version": source["version"], "provider": source["provider"]} if source and "version" in source else {})}
-        props = artifact_props(cur, current, told, held=True)
+        props = artifact_props(cur, current, told, apart=True)
         if props != current["props"] or now != held:
             body["props"] = {**props, "page": now}
         if page and (not held or page.sha256 != held["sha256"]):
@@ -4383,7 +4388,14 @@ def artifact_entries(cur, caller, only=None, tag="", project=""):
                 " ON r.node_id = n.id AND r.revision = (n.props->'artifact'->'judged'->>'withdrew')::int"
                 f" WHERE {ARTIFACT}")
     withdrawn = {row["id"]: row["question"] for row in cur.fetchall()}
-    news = artifact_news(cur, successors)
+    states = {}
+    for nid in live:
+        props, newest = artifact_told(records[nid]), successors.get(nid, (None,))[0]
+        states[nid] = brain_artifacts.state(props, projects.get(props.get("project")),
+                                            newest and records[newest]["title"][:200])
+    # One that nobody has judged is no news, but that a question on it was withdrawn is.
+    news = {nid: what for nid, what in artifact_news(cur, successors).items()
+            if nid in live and (states[nid]["state"] != "unjudged" or withdrawn.get(nid))}
 
     def named(nid):
         return {"id": str(nid), "title": records[nid]["title"][:200]}
@@ -4392,7 +4404,7 @@ def artifact_entries(cur, caller, only=None, tag="", project=""):
     for nid in listed:
         row, props = records[nid], artifact_told(records[nid])
         newest, edge = successors.get(nid, (None, None))
-        state = brain_artifacts.state(props, projects.get(props.get("project")), newest and named(newest)["title"])
+        state = states[nid]
         by, at = None, state["at"]
         if edge:
             by, at = edge["at"] and edge, edge["at"] and utc(edge["at"])
@@ -4410,7 +4422,8 @@ def artifact_entries(cur, caller, only=None, tag="", project=""):
         place, held = props.get("location") or {}, held_page(row | {"kind": "artifact"})
         source = props.get("source")
         entries.append({
-            "id": str(nid), "revision": row["revision"], "title": row["title"], "about": props.get("about") if held else row["body"],
+            "id": str(nid), "revision": row["revision"], "title": row["title"],
+            "about": (props["about"] or None) if "about" in props else None if held else row["body"],
             "type": props.get("type"), "state": state["state"], "question": state["question"], "why": state["why"],
             "remark": remark, "state_at": at, "state_by": by and {"actor": by["actor"], "owner": by["owner"]},
             "replaced_by": newest and named(newest), "replaces": [named(old) for old in replaces.get(nid, ())[:20]],
@@ -4513,13 +4526,13 @@ def list_artifacts(cur, caller, query, body):
             "seen": owners_position(cur, caller)[1]}
 
 
-def artifact_props(cur, current, body, held=False, fresh=False):
+def artifact_props(cur, current, body, apart=False, fresh=False):
     """The props a request leaves (brain_artifacts.told); CURRENT is the record, None for a new one."""
     today = utc_now(cur).date().isoformat()
     fresh = fresh or not current
     try:
         told = brain_artifacts.told({} if fresh else artifact_told(current), body,
-                                    current["revision"] + 1 if current else 1, today, held, fresh)
+                                    current["revision"] + 1 if current else 1, today, apart, fresh)
         return {**(current["props"] if current else {}), "artifact": told}
     except brain_artifacts.Stale as error:
         raise Fail(409, str(error)) from None
@@ -4530,8 +4543,9 @@ def artifact_props(cur, current, body, held=False, fresh=False):
 def tell_artifact(cur, caller, query, body):
     """POST /v1/artifacts and brain_artifact: tell brain of a thing made, or
     what is now true of it. The address names the record, so the same one told
-    again writes over what the request gives and leaves the rest. An HTML page
-    that brain holds as a note becomes the artifact: there are never two."""
+    again writes over what the request gives and leaves the rest. A note that
+    is an HTML page, or that has the address, becomes the artifact: there are
+    never two."""
     if extra := body.keys() - brain_artifacts.FIELDS:
         raise Fail(400, f"an artifact has no {', '.join(sorted(extra))}")
     try:
@@ -4571,12 +4585,17 @@ def tell_artifact(cur, caller, query, body):
         nid, told = str(node["id"]), "new"
     else:
         inherited, current = None, fetch_node(cur, nid)
-        held = held_page(current)
+        held, fresh = held_page(current), current["kind"] != "artifact"
         if current["deleted_at"]:
             raise Fail(409, f"{current['kind']} {nid}, which this names, was deleted: restore it first")
-        if current["kind"] != "artifact":
-            if not held:
-                raise Fail(409, f"this names {current['kind']} {nid}, which is no artifact and no HTML page")
+        if fresh:
+            if current["kind"] != "note":
+                raise Fail(409, f"this names {current['kind']} {nid}, which is no artifact and no note")
+            if "sources" in current["props"]:
+                raise Fail(409, f"note {nid} is projected from its file by edwind: it stays a note")
+            if not held and not (holder and "title" in body):
+                raise Fail(409, f"note {nid} is no HTML page: it becomes an artifact, with its text, when you give the"
+                           " address that names it, and a title")
             if "closing-record" in current["tags"]:
                 raise Fail(409, f"note {nid} is a closing record: it stays a note")
             if "artifact" in current["props"]:
@@ -4584,7 +4603,7 @@ def tell_artifact(cur, caller, query, body):
                            " give that prop another name first")
             if "title" not in body and not (current["title"] or "").strip():
                 raise Fail(400, f"note {nid} has no title: say what it is called")
-            source = held.get("source") or {}
+            source = (held or {}).get("source") or {}
             if not name and "url" in source:
                 body = {**body, "url": source["url"]}
             body = {**{key: source[key] for key in ("version", "provider") if key in source}, **body}
@@ -4595,10 +4614,13 @@ def tell_artifact(cur, caller, query, body):
             body = {key: value for key, value in body.items() if key not in ("url", "host", "path")}
         elif not name and body.keys() & {"version", "provider"}:
             check_place(current, place_named(body["id"]))
-        fresh = current["kind"] != "artifact"
-        props = artifact_props(cur, current, body, held=bool(held), fresh=fresh)
+        # The text of a note stays, beside the line on what the thing is.
+        apart = bool(held or ((current["body"] or "").strip() if fresh else "about" in artifact_told(current)))
+        if fresh and apart and not held:
+            body = {"about": first_paragraph(current["body"]), **body}
+        props = artifact_props(cur, current, body, apart=apart, fresh=fresh)
         change = {key: body[key] for key in ("title", "tags", "add_tags", "remove_tags") if key in body}
-        if "about" in body and not held:
+        if "about" in body and not apart:
             change["body"] = about
         if fresh:
             change["kind"] = "artifact"
@@ -5045,11 +5067,13 @@ def mcp_tools(caller):
                 "host": {"type": "string", "description": "The machine a file or folder is on; with path."},
                 "path": {"type": "string"},
                 "id": {**ref, "description": "Instead of an address, or to give the record another: an artifact, "
-                       "or a note that is an HTML page, which becomes one."},
+                       "or a note that is an HTML page, which becomes one. Any other note that names the address "
+                       "becomes one when you give that address and a title; its text stays."},
                 "title": {"type": "string", "description": "What it is called; needed for a new one."},
                 "about": {"type": "string", "description": "What it is, in one line."},
                 "type": {"type": "string", "description": "One word: page, film, picture, build, report, ..."},
-                "project": {"type": "string", "description": "The project that made it, by its short name."},
+                "project": {"type": ["string", "null"], "description": "The project that made it, by its short name; "
+                            "null takes it off."},
                 "provider": {"type": "string"},
                 "version": {"type": "string", "description": "Its version at that address."},
                 "source": {"type": "object", "description": "What it is made of: {host, paths: [the files or the subfolder "

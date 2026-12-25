@@ -141,9 +141,10 @@ def judgement(body, revision):
             "revision": revision}
 
 
-def told(props, body, revision, today, held=False, fresh=False):
-    """What is told of an artifact after BODY, a request, is written over PROPS, what was told before. HELD: brain has
-    its page, whose text is the record's body. FRESH: the record is an artifact only with this request."""
+def told(props, body, revision, today, apart=False, fresh=False):
+    """What is told of an artifact after BODY, a request, is written over PROPS, what was told before. APART: the
+    record's text is its page's or that of the note it was, so the line on what it is stands here. FRESH: the record is
+    an artifact only with this request."""
     new = dict(props)
     location, _ = place(body)
     if location:
@@ -155,9 +156,8 @@ def told(props, body, revision, today, held=False, fresh=False):
         raise Invalid("project is the project's short name in lower case, without project:")
     if "source" in body:
         new["source"] = body["source"] and made_from(body["source"])
-    if held:
-        if "about" in body:
-            new["about"] = line(body, "about")
+    if apart and "about" in body:
+        new["about"] = line(body, "about") or ""  # Also when empty it says that the text is not this line.
     if not new.get("type"):
         new["type"] = usual_type(new.get("location"))
     if not new.get("provider") and (new.get("location") or {}).get("kind") == "url":

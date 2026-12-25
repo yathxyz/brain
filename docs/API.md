@@ -2025,11 +2025,11 @@ can keep it true, as with a task: it is stored with agent trust at most.
 | Field | |
 |---|---|
 | `url`, or `host` and `path` | where it is. With `id`, where it is **now**: the old address goes on naming the record, and moves nothing back. A `version`, `provider` or page from it is refused (409), also when it is given as `id` |
-| `id` | a record instead of an address: an artifact, or a note that is an HTML page, which becomes one |
+| `id` | a record instead of an address: an artifact, or a note that is an HTML page, which becomes one. Any other note becomes one only by its address |
 | `title` | what it is called; needed for a new one |
 | `about` | what it is, in one line |
 | `type` | one word: `page`, `film`, `picture`, `sound`, `build`, `report`, … Without it, by the address |
-| `project` | the short name of the project that made it, that of its task `project:NAME` |
+| `project` | the short name of the project that made it, that of its task `project:NAME`; `null` takes it off |
 | `source` | what it is made of: `{"host", "paths": […], "commit", "whole"}`. `paths` are the files or the subfolder it is made of; `whole: true` says they are a whole repository. 20 paths and 8192 bytes at most |
 | `provider`, `version` | who serves it, and its version there |
 | `state`, `question`, `why` | what the teller says of its state (below) |
@@ -2040,11 +2040,14 @@ can keep it true, as with a task: it is stored with agent trust at most.
 
 A note that holds an HTML page and is told of keeps its id, page, text, tags,
 links and history, and its kind becomes `artifact`; an owner's note only at the
-owner's word. When the page is brought in anew (§11), the artifact's version
+owner's word. So does any other note (since 0.28.1), when the address given is one of
+its identifiers and a `title` comes with it: its text stays the record's `body`, and `about`,
+its first paragraph if none is given, stands beside it. A note that is projected from a file (§11) and a closing
+record stay notes (409). When the page is brought in anew (§11), the artifact's version
 goes with it. An artifact may be an item's parent or document (§12) as a note may. A new artifact sent without `tags` takes those of what it
 replaces (`inherited_tags` in the answer), so a hidden one is not opened by
 a forgotten tag. 409: the address names a deleted record, one that is no
-artifact and no page, or another than `id`; or the artifacts would replace each other in a circle; or what `moved` found
+artifact and no note, or another than `id`; or the artifacts would replace each other in a circle; or what `moved` found
 is of an earlier revision; or the note that is to become one has a prop `artifact` of its own (give it another name first).
 A record hidden from the caller holds its address too, so a 409 tells that an address is taken, as for any identifier (§3).
 
@@ -2133,7 +2136,8 @@ for anything but an artifact in the state `waits`, within clearance. An acknowle
 - `news` is `new`, `changed`, `replaced` or `null`, `news_at` when. It
   counts from the owner's position (§6), and from when they marked this one as seen:
   `POST /v1/catchup/acknowledged` with its `id` and the list's `cursor`. A write
-  after that is news again. A replaced one has no news while the one in its place has and is in the same list.
+  after that is news again. One that nobody has judged is no news (since 0.28.1), but for a
+  question on it that was withdrawn. A replaced one has no news while the one in its place has and is in the same list.
 
 A record, successor or project hidden from the caller is in no list, count,
 name or state it gets: what a hidden artifact replaced shows to it as it was before.
