@@ -79,5 +79,11 @@ def test_a_sentence_is_read_without_the_operators_that_join_nothing():
         assert brain_query.prose(text) == text
 
 
+def test_not_after_a_helping_verb_excludes_nothing():
+    assert brain_query.prose("the server does not boot") == "the server does boot"
+    for text in ("docker not compose", "not milk", "is not milk tag:a", "does (not boot)"):
+        assert brain_query.prose(text) == text
+
+
 def test_the_loose_words_of_a_query():
     assert brain_query.loose('growth "axon guidance" -dish tag:a not cone (milk or eggs)') == ["growth", "milk", "eggs"]

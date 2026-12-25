@@ -370,7 +370,8 @@ A word with a colon that is none of these prefixes (e.g. `10:30`)
 is a word. An empty query, or one that cannot be read, answers 400 with
 the reason. `/v1/search` alone is kinder to a sentence: three or more plain
 words that are no query because an `and`, `or` or `not` among them joins
-nothing (`is it worth it or not`) are read without those. Results are
+nothing (`is it worth it or not`) are read without those, and among plain
+words a `not` after a helping verb (`the server does not boot`) excludes nothing. Results are
 ranked by the words outside any `not`, then newest first. Messages, and
 the memory log's lines and summaries (§13), are left out unless the query
 names a kind.

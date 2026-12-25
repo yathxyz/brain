@@ -28,6 +28,7 @@ from datetime import date, datetime, time, timedelta, timezone
 
 PREFIXES = ("tag", "kind", "task", "date")
 OPERATORS = ("and", "or", "not")
+HELPING = set("am is are was were be been do does did has have had can could may might must shall should will would".split())
 TOKEN = re.compile(r'\s*(\(|\)|-?"[^"]*"|[^\s()]+)')
 # What a full-text leaf asks: a search of only stop words ("the") matches
 # everything rather than nothing.
@@ -267,13 +268,20 @@ def loose(text):
 def prose(text):
     """TEXT as a search reads it. Three or more plain words that are no query,
     because an `or` or a `not` among them joins nothing ("is it worth it or
-    not"), are a sentence: they are read without those. A query that says more
+    not"), are a sentence: they are read without those. So is a `not` after a
+    helping verb ("does not boot"): it excludes nothing. A query that says more
     than words is never bent, so that what it keeps exact stays so."""
+    words = tokens(text) if isinstance(text, str) else []
+    if any(word[0] in '()"-*' or prefixed(word) for word in words):
+        return text
+    kept = [word for before, word in zip(["", *words], words)
+            if operator(word) != "not" or before.lower() not in HELPING]
+    if len(kept) < len(words):
+        text = " ".join(kept)
     try:
         _parsed(text, False)
     except Invalid:
-        words = tokens(text) if isinstance(text, str) else []
         plain = [word for word in words if not operator(word)]
-        if len(plain) > 2 and not any(word[0] in '()"-*' or prefixed(word) for word in words):
+        if len(plain) > 2:
             return " ".join(plain)
     return text
