@@ -305,7 +305,7 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
                                                                   "016-retry-keys.sql", "017-embeddings.sql",
                                                                   "018-html-pages.sql", "019-task-waits.sql",
                                                                   "020-catching-up.sql", "021-log-block-clearance.sql",
-                                                                  "022-search-authors.sql", "023-wait-rule-after-all.sql"]
+                                                                  "022-search-names.sql", "023-wait-rule-after-all.sql"]
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None
     with brain_server.make_server(config) as server, serving(server) as url:

@@ -380,7 +380,7 @@ is a word. A dash between blanks and a single `"` (`27"`) say nothing;
 typographic quotes count as `"`. Words that full text passes over (`the`,
 `to`) neither find nor exclude anything, but a query of nothing else finds
 everything. Full text reads the title, the first 100,000 characters of the
-body, and a reference's authors and editors. An empty query, or one that
+body, and the names of a reference's authors and editors. An empty query, or one that
 cannot be read, is nested more than 50 deep or is longer than 4,000
 characters, answers 400 with the reason. `/v1/search` alone is kinder to a sentence: three or more plain
 words that are no query because an `and`, `or` or `not` among them joins
@@ -470,6 +470,7 @@ for, 404 not found or hidden from the token, 409 a conflict (stale revision, dup
 body without a `Content-Length`, 413 one over 2 MiB (these two close the
 connection, once the rest of the body, up to 64 MiB, has been read and dropped). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
 HTML page (§11), once the token is known to be good for them.
+A text with more than 200 accents in a row answers 400.
 503 means that another write was still running after 30 seconds: nothing was written, try again.
 A duplicate live edge returns 409 naming the submitted endpoints, type and
 key (empty if omitted). Retracting the edge frees that combination.

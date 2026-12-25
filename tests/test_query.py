@@ -80,7 +80,8 @@ def test_only_a_kind_that_is_asked_for_counts():
 
 def test_a_colon_that_is_no_prefix_is_a_word():
     for text in ("10:30", "tag:", "https://example.org/a"):
-        assert parse(text) == ("TEXT", [text, text], text, False), text
+        quoted = f'"{text}"'  # else full text would take it apart, and a `-` would exclude its first half alone
+        assert parse(text) == ("TEXT", [quoted, quoted], quoted, False), text
 
 
 def test_a_value_is_bound_and_never_spliced():

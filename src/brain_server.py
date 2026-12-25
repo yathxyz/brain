@@ -640,8 +640,20 @@ def reject_secret(field, text):
                    "never store secrets in brain")
 
 
+def check_marks(fields):
+    """Refuse a heap of accents, before the write: PostgreSQL's normalize (022) takes time that grows with the square
+    of the accents in a row, holds up all other writers meanwhile, and no statement limit stops it."""
+    for piece in re.findall(r"[^\x00-\u02ff]{201,}", json.dumps(fields, ensure_ascii=False, default=str)):
+        run = 0
+        for c in piece:
+            run = run + 1 if unicodedata.combining(c) else 0
+            if run > 200:
+                raise Fail(400, "more than 200 accents in a row")
+
+
 def check_content(node, *, previous_file_props=None, creating=False, journal_write=True):
     """Validate the node as a whole; fill an omitted journal occurrence on creation."""
+    check_marks([node["title"], node["body"], node["props"]])
     title = node["title"] or ""
     if "\n" in title or "\r" in title:
         raise Fail(400, "title must be one line; put the rest in the body")
@@ -679,8 +691,10 @@ def similar_memories(cur, title, but=()):
     """The live memories whose title is close to TITLE, but for the ids in BUT."""
     cur.execute("SELECT set_config('pg_trgm.similarity_threshold', %s, true)", (str(DUPLICATE_SIMILARITY),))
     cur.execute(
-        "SELECT id, title, trust::text AS trust, round(similarity(title, %s)::numeric, 2) AS similarity"
-        " FROM node WHERE kind = 'memory' AND deleted_at IS NULL AND title %% %s AND id <> ALL (%s::uuid[])"
+        "SELECT id, title, trust::text AS trust,"
+        " round(similarity(normalize(title), normalize(%s))::numeric, 2) AS similarity"
+        " FROM node WHERE kind = 'memory' AND deleted_at IS NULL"
+        " AND normalize(title) %% normalize(%s) AND id <> ALL (%s::uuid[])"
         " AND NOT EXISTS (SELECT 1 FROM edge e JOIN node newer ON newer.id = e.src AND newer.deleted_at IS NULL"
         "  WHERE e.dst = node.id AND e.type = 'supersedes' AND e.retracted_at IS NULL)"
         " ORDER BY similarity DESC, id LIMIT 5",
@@ -1491,6 +1505,7 @@ def update_node(cur, caller, query, body, nid, *, advance_revision=False):
     if not assignments:
         raise Fail(400, "nothing to change")
     expect = revision_field(body, "expect_revision")
+    check_marks(body)
     cur.execute(
         f"UPDATE node SET {', '.join(assignments)} WHERE id = %s AND (%s::int IS NULL OR revision = %s)"
         " RETURNING id",
@@ -2466,6 +2481,7 @@ def import_session(cur, caller, query, body):
             title = row["title"]
         # What is said later in a session is kept as the session is.
         tags = sorted({*tags, *row["tags"]})
+        check_marks([title, props])
         cur.execute(
             "UPDATE node SET title = %s, props = props || %s"
             " WHERE id = %s AND (title IS DISTINCT FROM %s OR NOT props @> %s)",
@@ -2700,6 +2716,7 @@ def project_notes(cur, caller, query, body):
         props = {"sources": sources, **{key: value for key, value in record["props"].items() if value}}
         if names[oid]:
             props["links"] = sorted(names[oid])
+        check_marks([record["title"], props])
         if oid in known:
             nid = known[oid]["id"]
             if sources != [path]:
@@ -3016,8 +3033,8 @@ def titles(cur, caller, query, body):
         " CASE WHEN n.kind = 'note' THEN n.props->'sources'->>0 END AS path"
         " FROM node n CROSS JOIN LATERAL ("
         "   SELECT c.name, c.alias FROM ("
-        "     SELECT n.title AS name, NULL::text AS alias"
-        "     UNION ALL SELECT a, a FROM jsonb_array_elements_text(CASE"
+        "     SELECT normalize(n.title) AS name, NULL::text AS alias"
+        "     UNION ALL SELECT normalize(a), a FROM jsonb_array_elements_text(CASE"
         "       WHEN jsonb_typeof(n.props->'aliases') = 'array' THEN n.props->'aliases' ELSE '[]' END) a"
         "   ) c WHERE c.name ILIKE ALL (%s::text[])"
         "   ORDER BY c.alias IS NOT NULL, c.name LIMIT 1) m"
