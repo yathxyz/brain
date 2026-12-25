@@ -38,8 +38,8 @@ def fold(tag):
     """A tag as it is stored: case does not count, and neither does how a
     letter was typed (a full-width ｐ is p; é is one letter, or e and an
     accent), so that a tag cannot look like one that hides a record and not
-    be it."""
-    return unicodedata.normalize("NFKC", tag).lower()
+    be it. Lower case can take a letter apart again, hence twice."""
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", tag).lower())
 
 
 def as_tag(word):

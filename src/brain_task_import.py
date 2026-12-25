@@ -51,6 +51,9 @@ def org_candidates(path, tags):
         if ".sync-conflict-" in file.name or "/archive" in str(file).lower():
             continue
         for entry in brain_org.tasks(file):
+            if entry["unread"]:
+                yield {"error": f"{file}:{entry['line']}: cannot read the date {entry['unread']}"}
+                continue
             if entry["org_id"]:
                 identifiers = [("org-id", entry["org_id"]), ("ical-uid", entry["org_id"])]
             else:
@@ -66,15 +69,16 @@ def ics_candidates(path, tags):
     files = sorted(path.glob("*.ics")) if path.is_dir() else [path]
     for file in files:
         try:
-            todo = brain_ical.todo(file.read_text(errors="replace"))
+            todos = brain_ical.todos(file.read_text(errors="replace"))
         except brain_ical.Invalid as error:
             yield {"error": f"{file}: {error}"}
             continue
-        fields = {k: todo[k] for k in ("title", "body", "state", "priority", "due", "scheduled", "recur",
-                                       "tags", "waiting_on")}
-        props = {"ical_extra": todo["extra"]} if todo["extra"] else {}
-        yield {"fields": fields, "tags": tags, "identifiers": [("ical-uid", todo["uid"])],
-               "closed": todo["completed"], "props": props, "source": {"file": str(file)}}
+        for todo in todos:
+            fields = {k: todo[k] for k in ("title", "body", "state", "priority", "due", "scheduled", "recur",
+                                           "tags", "waiting_on")}
+            props = {"ical_extra": todo["extra"]} if todo["extra"] else {}
+            yield {"fields": fields, "tags": tags, "identifiers": [("ical-uid", todo["uid"])],
+                   "closed": todo["completed"], "props": props, "source": {"file": str(file)}}
 
 
 def control_candidates(path, tags):
@@ -82,9 +86,9 @@ def control_candidates(path, tags):
         if item.get("status") == "trash":
             continue
         state = STATES.get(item.get("status"), "todo")
-        tags = ["control"] + (["failed"] if item.get("status") == "failed" else [])
+        own = ["control"] + (["failed"] if item.get("status") == "failed" else [])
         yield {"fields": {"title": item.get("title") or "(untitled)", "body": item.get("prompt"),
-                          "state": state, "tags": tags},
+                          "state": state, "tags": own},
                "tags": tags, "identifiers": [("control-task", item["id"])],
                "closed": item.get("dispatchedAt") if state == "done" else None,
                "props": {k: v for k, v in (("target_session", item.get("targetSession")),
@@ -127,6 +131,11 @@ def run(client, error_type, specs, apply, report_path=None):
             if diff:
                 report["differs"].append({"task": twin["fields"]["title"], "kept": twin["source"],
                                           "other": item["source"], "fields": diff})
+            continue
+        if key in seen:
+            if item["source"] != seen[key]["source"]:
+                report["invalid"].append(f"{item['source']}: the same title under the same headings as at {seen[key]['source']}"
+                                         " (give one an :ID:)")
             continue
         seen[key] = item
         if uid:

@@ -24,6 +24,7 @@ ctag), MKCALENDAR, MOVE, writing an event.
 import re
 import uuid
 import xml.etree.ElementTree as ET
+from datetime import timezone
 from email.utils import format_datetime
 from urllib.parse import quote, unquote, urlsplit
 
@@ -65,8 +66,8 @@ COLLECTION = (
     f"      OR (n.props->>'closed')::timestamptz > now() - interval '{CLOSED_DAYS} days')"
 )
 HREF_COLUMNS = (
-    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-uid') AS uid"
-    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-href') AS href_name"
+    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-uid' ORDER BY i.value LIMIT 1) AS uid"
+    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-href' ORDER BY i.value LIMIT 1) AS href_name"
 )
 
 
@@ -233,7 +234,8 @@ def task_props(task, which=None):
         q(DAV, "getcontenttype"): lambda: element(q(DAV, "getcontenttype"),
                                                   text=EVENT_CONTENT_TYPE if which else CONTENT_TYPE),
         q(DAV, "getlastmodified"): lambda: element(q(DAV, "getlastmodified"),
-                                                   text=format_datetime(task["updated_at"], usegmt=True)),
+                                                   text=format_datetime(task["updated_at"].astimezone(timezone.utc),
+                                                                        usegmt=True)),
         q(CAL, "calendar-data"): data,
     }
 
@@ -258,7 +260,7 @@ def wanted_props(body):
     prop = root.find(q(DAV, "prop"))
     if prop is None:
         return None
-    return [child.tag for child in prop]
+    return list(dict.fromkeys(child.tag for child in prop))
 
 
 # --- the requests ---------------------------------------------------------------
@@ -282,7 +284,7 @@ def parse_path(path):
 
 
 def task_path(task):
-    return COLLECTION_PATH + quote(name_of(task))
+    return COLLECTION_PATH + quote(name_of(task), safe="")
 
 
 def event_path(task, which):
@@ -341,9 +343,12 @@ def report(cur, caller, path, body):
         raise Fail(400, "the request body is not XML") from None
     wanted = wanted_props(body) or [q(DAV, "getetag"), q(CAL, "calendar-data")]
     if request.tag == q(CAL, "calendar-multiget"):
-        out = []
+        out, asked, named = [], set(), set()
         for ref in request.iter(q(DAV, "href")):
             target = urlsplit(ref.text or "").path
+            if target in asked:
+                continue
+            asked.add(target)
             try:
                 # A collection answers for its own members only.
                 member, name = parse_path(target)
@@ -354,7 +359,8 @@ def report(cur, caller, path, body):
                 node = element(q(DAV, "response"), href(target),
                                element(q(DAV, "status"), text="HTTP/1.1 404 Not Found"))
                 out.append(node)
-            else:
+            elif found[0] not in named:  # two names of one task
+                named.add(found[0])
                 out.append(answer(*found, wanted))
         return 207, multistatus(out)
     if request.tag == q(CAL, "calendar-query"):
@@ -416,6 +422,26 @@ def check_occurrence(cur, existing, todo, if_match, revision):
                "no match for the current occurrence; fetch the task again before completing it")
 
 
+def base_of(cur, existing, revision):
+    """The task as the client last fetched it."""
+    if revision is None or revision == existing["revision"]:
+        return existing
+    cur.execute("SELECT title, body, tags, props FROM revision WHERE node_id = %s AND revision = %s",
+                (existing["id"], revision))
+    row = cur.fetchone()
+    return row and {**existing, **row}
+
+
+def fields_served(base, todo, stored_list):
+    """BASE as it reads after the way to the client and back, without brain's lines that the client dropped."""
+    try:
+        lines = [line for line in brain_ical.unfold(brain_ical.calendar(base, uid_of(base)))
+                 if not line.startswith("X-BRAIN-") or line.split(":", 1)[0] in todo.first]
+        return brain_ical.VTodo("\n".join(lines)).fields(stored_list=stored_list, had=base["props"])
+    except ValueError:
+        return {}  # an old version that brain can no longer serve: compare with what is stored
+
+
 def put(cur, caller, path, body, headers):
     kind, name = parse_path(path)
     if kind in ("calendar", "event"):
@@ -436,10 +462,17 @@ def put(cur, caller, path, body, headers):
                 raise Fail(409, f"{name} names a {existing['kind']}, not a task")
             if headers.get("If-None-Match") == "*" and not existing["deleted_at"]:
                 raise Fail(412, f"{name} exists")
+            if existing["deleted_at"] and if_match is not None:
+                raise Fail(412, f"{name} was deleted")
+            if not existing["deleted_at"] and find_by_name(cur, name) != existing["id"]:
+                raise Fail(403, f"the UID is in use by {task_path(existing)}")
             recur = existing["props"].get("recur")
             if recur and not brain_tasks.RECUR.fullmatch(recur):
                 stored_list = existing["props"]
-        fields = todo.fields(stored_list=stored_list)
+        base = existing and base_of(cur, existing, revision)
+        fields = todo.fields(stored_list=stored_list, had=base and base["props"])
+        if existing and todo.detached and (existing["props"].get("recur") or fields.get("recur")):
+            raise Fail(403, "brain keeps no exception of one occurrence (RECURRENCE-ID)")
         if stored_list is not None:
             check_occurrence(cur, existing, todo, if_match, revision)
     except (brain_ical.Invalid, UnicodeDecodeError) as error:
@@ -459,26 +492,25 @@ def put(cur, caller, path, body, headers):
         return 201, b"", {}
 
     current = existing["props"]
-    if write["state"] == "todo" and current.get("state", "todo") in brain_tasks.OPEN and \
+    served = fields_served(base, todo, stored_list) if base else {}
+    write = {k: v for k, v in write.items() if k not in served or v != served[k]}
+    for key, line in (("scheduled", "DTSTART"), ("due", "DUE")):
+        # The same moment, written in the app's own zone, is no change.
+        if key in write and (served.get(key) or "").endswith("Z") and \
+                todo.moment_of(line) == brain_tasks.parse_when(served[key]):
+            del write[key]
+    if write.get("state") == "todo" and current.get("state", "todo") in brain_tasks.OPEN and \
             todo.text_of("X-BRAIN-STATE") is None:
         # NEEDS-ACTION says open, not which open state: keep waiting, hold, ...
-        write["state"] = current.get("state", "todo")
-    request = {**write, "set_props": extra}
-    legacy = current.get("ical_extra")
-    if write["body"] != existing["body"] or fields["extra"] != legacy:
-        # A GET is a projection, not a request to normalise the stored body
-        # or discard legacy extras. An exact echo should not bump the revision.
-        if text == brain_ical.calendar(existing, uid_of(existing)):
-            request = {}
-        elif legacy is not None and (not isinstance(legacy, str) or
-                                     stored_list is not None and brain_ical.list_fragment(legacy) is None):
-            # GET could not show this fragment. Its absence is not a deletion.
-            del request["set_props"]
+        del write["state"]
+    # A list task's stored extras may hold recurrence lines from before it had its list: tidied with another change.
+    tidy = write and base is existing and stored_list is not None and brain_ical.list_fragment(current.get("ical_extra"))
+    request = write if served and served["extra"] == fields["extra"] and not tidy else {**write, "set_props": extra}
     if existing["deleted_at"]:
         request["deleted"] = False
     if revision is not None:
         request["base_revision"] = revision
-    task = core.update_task(cur, caller, {}, request, existing["id"])
+    task = core.update_task(cur, caller, {}, request, existing["id"], occurrence_checked=stored_list is not None)
     if name != name_of(existing) and existing.get("href_name") is None and name != f"{fields['uid']}.ics":
         core.add_identifiers(cur, existing["id"], [{"scheme": "ical-href", "value": name}])
     return 204, b"", {"X-Brain-Warning": task["warning"]} if task.get("warning") else {}
@@ -526,7 +558,7 @@ def serve(handler, method):
             core.set_context(cur, handler.server.config, caller.actor, caller.clearance, caller.trust,
                              f"caldav:{caller.label}")
             if method in ("PUT", "DELETE"):
-                cur.execute("SELECT brain_change_lock()")
+                core.lock_changes(cur)
             try:
                 if method == "PROPFIND":
                     status, data, headers = *propfind(cur, caller, path, handler.headers.get("Depth", "1"),
@@ -548,8 +580,7 @@ def serve(handler, method):
                 raise failure from error
         if status == 207:
             headers = {"Content-Type": 'application/xml; charset="utf-8"'}
-        send(handler, status, b"" if method == "HEAD" else data, headers,
-             length=len(data) if method == "HEAD" else None)
+        send(handler, status, data, headers)
     except core.Fail as failure:
         status = failure.status
         headers = {"WWW-Authenticate": 'Basic realm="brain"'} if status == 401 else {}
@@ -561,13 +592,13 @@ def serve(handler, method):
         print(f"{method} {route} {status} {label}", flush=True)
 
 
-def send(handler, status, data, headers, length=None):
+def send(handler, status, data, headers):
     handler.send_response(status)
     for key, value in headers.items():
         handler.send_header(key, value)
-    handler.send_header("Content-Length", str(len(data) if length is None else length))
+    handler.send_header("Content-Length", str(len(data)))
     if handler.close_connection:
         handler.send_header("Connection", "close")
     handler.end_headers()
-    if data:
+    if data and handler.command != "HEAD":
         handler.wfile.write(data)

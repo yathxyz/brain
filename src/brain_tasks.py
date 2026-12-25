@@ -38,6 +38,7 @@ WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DATE_LIST_LIMIT = 366
 BATCH_LIMIT = 500  # operations, not source lines
 PROJECTION_LIMIT = 64  # per task, across due and scheduled together
+DEPTH_LIMIT = 32  # nested lists and quotes; what is deeper is read as text
 FENCE = re.compile(r"(`{3,}|~{3,})([^\r\n]*)")
 LIST_ITEM = re.compile(r"(?:[-+*]|(?P<number>[0-9]{1,9})[.)])(?P<space> +|$)")
 THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}[ \t]*[\r\n]*$")
@@ -129,8 +130,11 @@ def parse_when(value):
     try:
         if "T" not in value:
             return date.fromisoformat(value)
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if when.tzinfo:
+            when.astimezone(timezone.utc)
+        return when
+    except (ValueError, OverflowError):
         raise Invalid(f"{value!r} is not a real date") from None
 
 
@@ -405,7 +409,7 @@ def _checkboxes(lines):
                 offset = SPACES.match(layout, pos).end()
                 in_paragraph, paragraph = paragraph, False
                 content = layout[offset:]
-                if (not content or offset > pos + 3 or THEMATIC_BREAK.fullmatch(content)
+                if (not content or offset > pos + 3 or len(containers) >= DEPTH_LIMIT or THEMATIC_BREAK.fullmatch(content)
                         or _heading(content, in_paragraph)):
                     break
                 if quote := BLOCK_QUOTE.match(layout, pos):

@@ -436,12 +436,12 @@ until pages of that size are many.
   identifier conflicts (above).
 - Purging: a secret that reaches an immutable message, or an old revision
   of a note, can only be removed by a real DELETE as the owner role. The
-  procedure has to cover `revision`, `embedding`, `identifier`, edges and
+  procedure has to cover `change`, `revision`, `embedding`, `identifier`, edges and
   any summaries built from the purged node, and the WAL and base backups on
   the backup host still hold it until they age out. Done once by hand (2026-10-15, 371
   imported messages with credentials): as `postgres`, in one transaction,
-  deleting `embedding`, `revision`, `identifier`, `edge`, then `node` rows,
-  after checking every match was a message with no outgoing edges; then the
+  deleting `change`, `embedding`, `revision`, `identifier`, `edge`, then `node`
+  rows (`change` names edges too), after checking every match was a message with no outgoing edges; then the
   sessions were re-imported with broader redaction. Not yet a command.
 - Summaries of other records than the memory log's (OptChat-style), which
   are `summary` nodes and `summarizes` edges: data, not schema. The memory

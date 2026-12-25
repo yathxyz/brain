@@ -30,7 +30,7 @@ from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Condition, Lock, Thread
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import Request
 from zoneinfo import ZoneInfo, available_timezones
@@ -87,8 +87,9 @@ RAW_WIDTH = 16
 # What recall prints at most, and how long its search may take.
 RECALL_BYTES = 20000
 RECALL_SECONDS = 5
-# Identifier schemes brain mints itself (migrations/012-task-time-ids.sql, 013-memory-log.sql, 015-memory-tree.sql).
-MINTED_SCHEMES = ("task", "line", "block")
+# Identifier schemes brain mints itself (migrations/012-task-time-ids.sql, 013-memory-log.sql, 015-memory-tree.sql),
+# and the one that names who writes (_configured_caller).
+MINTED_SCHEMES = ("task", "line", "block", "brain-actor")
 CLIENT_ID_LIMIT = 200
 DERIVED_CLIENT_ID = re.compile(r".+:[0-9a-f]{64}", re.DOTALL)
 # The longest a GET /v1/changes may wait for a change, below Handler.timeout.
@@ -102,8 +103,8 @@ BODY_LINKS = "body"
 # The most link names one body may hold: one write makes an edge for
 # each while it holds the change lock.
 BODY_LINK_LIMIT = 1000
-# Where GET /v1/changes listens for writes (make_server sets it).
-LISTEN_DATABASE = {}
+# How much of a refused body is read and forgotten after the answer (Handler.finish).
+MAX_FORGOTTEN = 64 << 20
 # The model that search by meaning asks, where one is configured (make_server sets it).
 MEANING = {}
 # Search by meaning (search, near): how many of the nearest records are ranked,
@@ -182,6 +183,14 @@ def set_context(cur, config, actor, clearance, trust, session):
         " set_config('brain.session', %s, true), set_config('statement_timeout', '30s', true)",
         (str(actor), hiding, [tag for tag in hiding if tag not in clearance], trust, session or ""),
     )
+
+
+def lock_changes(cur):
+    """Take the lock that writers hold from their first write to their commit."""
+    try:
+        cur.execute("SELECT brain_change_lock()")
+    except errors.QueryCanceled:
+        raise Fail(503, "another write is still running, so nothing was written: try again") from None
 
 
 def migrate(config):
@@ -403,6 +412,13 @@ def revision_field(body, name, *, batch=False):
     if name in body and (batch or body[name] is not None) and type(body[name]) is not int:
         raise Fail(400, f"{name} must be an integer")
     return body.get(name)
+
+
+def flag_field(body, name):
+    value = body.get(name)
+    if value is not None and not isinstance(value, bool):
+        raise Fail(400, f"{name} must be true or false")
+    return value
 
 
 def object_field(body, name):
@@ -659,7 +675,7 @@ def similar_memories(cur, title):
 def limit_param(query, default=20):
     try:
         return max(1, min(MAX_LIMIT, int(query.get("limit", [default])[0])))
-    except ValueError:
+    except (TypeError, ValueError, OverflowError):
         raise Fail(400, "limit must be a number") from None
 
 
@@ -741,18 +757,24 @@ SHOW_LINKS = (f"SELECT nb.rel, nb.forward, nb.edge_id, n.id, n.kind, n.title{{ta
 
 
 def show(cur, caller, query, body, nid):
-    return node_details(cur, fetch_node(cur, find_node(cur, nid)))
+    return node_details(cur, caller, fetch_node(cur, find_node(cur, nid)))
 
 
-def node_details(cur, node):
+SHOWN_LINKS = 500
+
+
+def node_details(cur, caller, node):
     nid = node["id"]
     cur.execute(SHOW_IDENTIFIERS + " AND (scheme <> 'task' OR value = %s) ORDER BY scheme, value",
                 (nid, node["number"]))
     node["identifiers"] = cur.fetchall()
-    cur.execute(SHOW_LINKS.format(tags=", n.tags") + " LIMIT 500", (nid,))
-    node["links"] = cur.fetchall()
+    cur.execute(SHOW_LINKS.format(tags=", n.tags") + " LIMIT %s", (nid, SHOWN_LINKS + 1))
+    links = cur.fetchall()
+    node["links"] = links[:SHOWN_LINKS]
+    if len(links) > SHOWN_LINKS:
+        node["more_links"] = True
     if node["kind"] == "task":
-        add_waits(cur, [node])
+        add_waits(cur, caller, [node])
     return node
 
 
@@ -846,6 +868,12 @@ def check_explicit_client_id(value, field):
         raise Fail(400, f"{field}: prefix:64 lowercase hex digits is reserved for derived batch client ids")
 
 
+def check_identifier_size(value, name):
+    """The index on identifiers takes no more bytes than this."""
+    if len(value.encode(errors="surrogatepass")) > 2048:
+        raise Fail(400, f"{name} is over 2048 bytes; percent-encode an address or shorten it")
+
+
 def identifier_fields(identifiers):
     if identifiers is None:
         return
@@ -856,6 +884,7 @@ def identifier_fields(identifiers):
             raise Fail(400, "each identifier is an object with scheme and value")
         scheme = text_field(ident, "scheme", 64, True)
         value = text_field(ident, "value", 2048, True)
+        check_identifier_size(value, "value")
         if ":" in scheme:
             raise Fail(400, "an identifier scheme cannot contain ':'")
         if scheme in MINTED_SCHEMES:
@@ -1044,7 +1073,7 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
         raise Fail(400, SOURCES_ARE_PROJECTED)
     if body.get("kind") == "note" and names_org_id(body.get("identifiers")):
         raise Fail(400, ORG_ID_IS_PROJECTED)
-    if body.get("kind") == "memory" and isinstance(body.get("title"), str) and not body.get("force"):
+    if body.get("kind") == "memory" and isinstance(body.get("title"), str) and not flag_field(body, "force"):
         similar = similar_memories(cur, body["title"])
         if similar:
             raise Fail(409, "similar memories exist: edit one of them, link the new one with "
@@ -1140,7 +1169,7 @@ def add_node(cur, caller, query, body):
         return add_page(cur, caller, query, body)
     if body.get("kind") == "note" and "page" in (object_field(body, "props") or {}):
         raise Fail(400, PAGE_IS_BRAINS)
-    return node_details(cur, create_node(cur, caller, query, body))
+    return node_details(cur, caller, create_node(cur, caller, query, body))
 
 
 PAGE_IS_BRAINS = "props.page is brain's: it says which HTML page a note is; send the page itself as html"
@@ -1181,6 +1210,7 @@ def page_source(body):
     if source.keys() - {"url", "provider", "version"}:
         raise Fail(400, "source takes url, provider and version")
     url = text_field(source, "url", 2048, True)
+    check_identifier_size(url, "source.url")
     try:
         host = urlsplit(url).hostname if re.fullmatch(r"https?://[^\s#]+", url) else None
     except ValueError:
@@ -1245,7 +1275,7 @@ def add_page(cur, caller, query, body):
         fields["props"] = {**(object_field(body, "props") or {}), "page": held}
         node = create_node(cur, caller, query, fields, named=page.names)
         keep_page(cur, node["id"], page)
-        return {**node_details(cur, node), "warnings": page.warnings, **({"imported": "new"} if source else {})}
+        return {**node_details(cur, caller, node), "warnings": page.warnings, **({"imported": "new"} if source else {})}
 
     current = fetch_node(cur, nid)
     held = held_page(current)
@@ -1434,9 +1464,9 @@ def update_node(cur, caller, query, body, nid, *, advance_revision=False):
         params.append(unset)
     if props_expr != "props":
         assignments.append(f"props = {props_expr}")
-    if "deleted" in body:
+    if flag_field(body, "deleted") is not None:
         assignments.append("deleted_at = CASE WHEN %s THEN coalesce(deleted_at, now()) END")
-        params.append(bool(body["deleted"]))
+        params.append(body["deleted"])
     if advance_revision:
         assignments.append("revision = revision + 1")
     if not assignments:
@@ -1609,7 +1639,7 @@ def remember(cur, caller, query, body):
             if (str(row["actor"]), line["title"], sorted(map(str, row["about"]))) != (
                     str(caller.actor), text, sorted(targets)):
                 raise refused(cur, f"client_id {client_id} is another line's")
-            return {**node_details(cur, line), "existing": True, **log_state(cur)}
+            return {**node_details(cur, caller, line), "existing": True, **log_state(cur)}
 
     cur.execute(LOG_LENGTH)
     props["pos"] = pos = cur.fetchone()["lines"]
@@ -1631,7 +1661,7 @@ def remember(cur, caller, query, body):
     while end % width == 0:
         cur.execute("INSERT INTO log_block (width, lo) VALUES (%s, %s)", (width, end - width))
         width *= 2
-    return {**node_details(cur, fetch_node(cur, nid)), **log_state(cur)}
+    return {**node_details(cur, caller, fetch_node(cur, nid)), **log_state(cur)}
 
 
 def due_count(cur):
@@ -1719,7 +1749,7 @@ def compress(cur, caller, query, body):
         block = fetch_node(cur, row["live_id"])
         if block["title"] != text:
             raise refused(cur, f"#{lo}-{hi} is already settled")
-        return {**node_details(cur, block), "existing": True, **log_state(cur)}
+        return {**node_details(cur, caller, block), "existing": True, **log_state(cur)}
     if width == 2:
         cur.execute("SELECT id FROM node WHERE kind = 'line' AND (props->>'pos')::int IN (%s, %s)", (lo, lo + 1))
     else:
@@ -1738,7 +1768,7 @@ def compress(cur, caller, query, body):
         cur.execute("INSERT INTO edge (src, dst, type, method, trust)"
                     " VALUES (%s, %s, 'summarizes', 'manual', 'agent')", (nid, target))
     cur.execute("UPDATE log_block SET live_id = %s WHERE width = %s AND lo = %s", (nid, width, lo))
-    return {**node_details(cur, fetch_node(cur, nid)), **log_state(cur)}
+    return {**node_details(cur, caller, fetch_node(cur, nid)), **log_state(cur)}
 
 
 def redo(cur, caller, query, body):
@@ -2859,7 +2889,7 @@ def retag(cur, caller, query, body):
     out = {"matched": len(rows), "changed": len(change),
            "unchanged": sum(row["reads_so"] for row in rows),
            "refused": sum(row["refused"] and not row["reads_so"] for row in rows),
-           "dry_run": bool(body.get("dry_run"))}
+           "dry_run": flag_field(body, "dry_run") or False}
     if change:
         with cur.connection.transaction(force_rollback=out["dry_run"]):
             cur.execute(
@@ -2955,7 +2985,7 @@ def wake_lines(query):
     """The most lines a wake prints: 1 to MAX_LIMIT."""
     try:
         return max(1, min(MAX_LIMIT, int(query.get("lines", [WAKE_LINES])[0])))
-    except ValueError:
+    except (TypeError, ValueError, OverflowError):
         raise Fail(400, "lines must be a number") from None
 
 
@@ -3242,23 +3272,25 @@ READ_TEXT = "k.node_id = n.id AND k.digest = brain_text_digest(n.title, n.body)"
 UNREAD = f"{CLOSING} AND NOT EXISTS (SELECT FROM acknowledged k WHERE {READ_TEXT})"
 
 
-def unread_records(cur, ids):
+def unread_records(cur, caller, ids):
     """The closing records about each task that the owner has yet to read, of those the caller sees."""
     cur.execute("SELECT DISTINCT e.dst, n.created_at AS since, n.id, n.title FROM edge e JOIN node n ON n.id = e.src"
                 f" WHERE e.dst = ANY(%s::uuid[]) AND e.type = 'about' AND e.retracted_at IS NULL AND {UNREAD}"
                 " ORDER BY n.created_at, n.id", (list(ids),))
     unread = {}
     for row in cur.fetchall():
+        if caller.tasks:  # it reads tasks, and no note
+            row.update(id=None, title=None)
         unread.setdefault(row.pop("dst"), []).append(row)
     return unread
 
 
-def add_waits(cur, tasks):
+def add_waits(cur, caller, tasks):
     """Give each task waits_for, what it waits for, unread, its closing records
     the owner has not read, and may, what it may do now."""
     cur.execute(WAITS, ([task["id"] for task in tasks],))
     rows = cur.fetchall()
-    unread = unread_records(cur, {record["id"] for record in (*tasks, *rows)})
+    unread = unread_records(cur, caller, {record["id"] for record in (*tasks, *rows)})
     waits = {}
     for row in rows:
         row["unread"] = unread.get(row["id"], [])
@@ -3272,13 +3304,13 @@ def add_waits(cur, tasks):
     return tasks
 
 
-def open_waiters(cur, nid):
+def open_waiters(cur, caller, nid):
     """The open tasks that wait for this one."""
     cur.execute(f"SELECT n.id, n.title, {TASK_NUMBER} FROM edge e JOIN node n ON n.id = e.src"
                 " WHERE e.dst = %s AND e.type = 'waits_for' AND e.retracted_at IS NULL AND n.deleted_at IS NULL"
                 " AND coalesce(n.props->>'state', 'todo') = ANY(%s) ORDER BY e.created_at, e.id",
                 (nid, list(brain_tasks.OPEN)))
-    return add_waits(cur, cur.fetchall())
+    return add_waits(cur, caller, cur.fetchall())
 
 
 def waiting_tasks(cur, caller, query, body):
@@ -3288,7 +3320,7 @@ def waiting_tasks(cur, caller, query, body):
                 " WHERE n.kind = 'task' AND n.deleted_at IS NULL AND coalesce(n.props->>'state', 'todo') = ANY(%s)"
                 " AND EXISTS (SELECT FROM edge e WHERE e.src = n.id AND e.type = 'waits_for' AND e.retracted_at IS NULL)"
                 " ORDER BY n.created_at, n.id", (list(brain_tasks.OPEN),))
-    return {"tasks": add_waits(cur, cur.fetchall())}
+    return {"tasks": add_waits(cur, caller, cur.fetchall())}
 
 
 # What a task token may send to a task route: the task's own fields and how
@@ -3388,6 +3420,13 @@ def create_task(cur, caller, query, body, *, batch=False, derived_client_id=Fals
             raise Fail(400, f"{stamp} is brain's: it is stamped on completion")
     props = {k: v for k, v in props.items() if v is not None}
     props.setdefault("state", "todo")
+    if props.get("closed") is not None:
+        try:
+            if not re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}([T ][0-9]{2}:[0-9]{2}[^,]*)?", props["closed"]):
+                raise ValueError  # Python reads spellings that PostgreSQL does not
+            datetime.fromisoformat(props["closed"]).astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            raise Fail(400, "closed must be a time, e.g. 2026-10-20T10:00:00Z") from None
     if props["state"] in brain_tasks.CLOSED:
         props.setdefault("closed", brain_tasks.utcnow().isoformat(timespec="seconds").replace("+00:00", "Z"))
     source = requested_source(cur, body["checklist_source"]) if body.get("checklist_source") is not None else None
@@ -3400,7 +3439,7 @@ def create_task(cur, caller, query, body, *, batch=False, derived_client_id=Fals
     }, task_client_id=client_id, batch=batch, submitted_links=body_links(text) if source else None)
     if source and not node.get("existing"):
         set_checklist_source(cur, node["id"], source)
-    add_waits(cur, [node])
+    add_waits(cur, caller, [node])
     if props["state"] == "next" and not node.get("existing"):
         refuse_next(node)
     return node
@@ -3419,12 +3458,12 @@ def task_state(row):
             **{key: row["props"].get(key) for key in brain_tasks.FIELDS}}
 
 
-def update_task(cur, caller, query, body, ref):
-    task, _ = _change_task(cur, caller, query, body, ref)
+def update_task(cur, caller, query, body, ref, *, occurrence_checked=False):
+    task, _ = _change_task(cur, caller, query, body, ref, occurrence_checked=occurrence_checked)
     return task
 
 
-def _change_task(cur, caller, query, body, ref, *, batch=False):
+def _change_task(cur, caller, query, body, ref, *, batch=False, occurrence_checked=False):
     """Change a task. expect_revision refuses the write if the task moved on;
     base_revision merges it field by field with what changed since."""
     own_fields_only(caller, body, TASK_TOKEN_CHANGES)
@@ -3446,8 +3485,9 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
     for key in ("title", "body"):
         if key in body:
             incoming[key] = body[key]
-    if any(key in body for key in TAG_CHANGES):
-        incoming["tags"] = retagged(body, current["tags"])
+    retagging = retagged(body, current["tags"]) if any(key in body for key in TAG_CHANGES) else None
+    if "tags" in body:
+        incoming["tags"] = retagging
     clashes = []
     if base_rev is not None and base_rev != current["revision"]:
         cur.execute(
@@ -3458,6 +3498,12 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
         if base is None:
             raise Fail(409, f"task {nid} has no revision {base_rev} to merge from")
         incoming, clashes = brain_tasks.merge(task_state(base), task_state(current), incoming)
+        if (not occurrence_checked and incoming.get("state") in brain_tasks.CLOSED
+                and incoming.get("recur", current["props"].get("recur"))
+                and base["props"].get("last_done") != current["props"].get("last_done")):
+            del incoming["state"]  # the occurrence the writer saw has been completed since
+    if retagging is not None and "tags" not in body:
+        incoming["tags"] = retagging
 
     changes = {k: v for k, v in incoming.items() if k in brain_tasks.FIELDS}
     # Other props a writer keeps on a task (a CalDAV client's extra lines, an
@@ -3478,10 +3524,10 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
     except brain_tasks.Invalid as error:
         raise Fail(400, f"task: {error}") from None
     if props["state"] == "next" and current["props"].get("state") != "next":
-        add_waits(cur, [current])
+        add_waits(cur, caller, [current])
         refuse_next(current)
     completes = current["props"].get("state", "todo") != "done" and (repeated or props["state"] == "done")
-    held = [task["id"] for task in open_waiters(cur, nid) if task["may"] != "go"] if completes else []
+    held = [task["id"] for task in open_waiters(cur, caller, nid) if task["may"] != "go"] if completes else []
     patch = {"props": props}
     for key in ("title", "body"):
         if key in incoming:
@@ -3522,9 +3568,9 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
     elif copy_steps and current["body"] != node["body"]:
         link_body(cur, caller, node, submitted=set(), previous=current["body"] or "")
     result = {**fetch_task(cur, nid), "clashes": clashes}
-    add_waits(cur, [result])
+    add_waits(cur, caller, [result])
     if held and (freed := [{key: task[key] for key in ("id", "number", "title")}
-                           for task in open_waiters(cur, nid) if task["id"] in held and task["may"] == "go"]):
+                           for task in open_waiters(cur, caller, nid) if task["id"] in held and task["may"] == "go"]):
         result["freed"] = freed
     if unavailable:
         result["warning"] = SOURCE_UNAVAILABLE
@@ -3615,7 +3661,7 @@ def task_batch(cur, caller, query, body, *, over_mcp=False):
         if operations:
             # RESTART, unlike nextval, rolls back. Keep the feed cursor
             # intact on preview or failure. Task IDs are transactional rows.
-            cur.execute("SELECT brain_change_lock()")
+            lock_changes(cur)
             # Restate the increment to lock out nextval without changing ownership.
             cur.execute("ALTER SEQUENCE change_seq_seq INCREMENT BY 1")
             cur.execute("SELECT last_value + is_called::int AS next FROM change_seq_seq")
@@ -3683,7 +3729,7 @@ def list_tasks(cur, caller, query, body, *, columns=NODE_COLUMNS):
                 " coalesce(least(n.props->>'due' COLLATE \"C\", n.props->>'scheduled' COLLATE \"C\"), '9999'),"
                 " coalesce(n.title, '') COLLATE \"C\", n.updated_at DESC, n.id LIMIT %s OFFSET %s",
                 (*params, list(brain_tasks.CLOSED), limit_param(query, 100), offset))
-    return {"tasks": add_waits(cur, cur.fetchall())}
+    return {"tasks": add_waits(cur, caller, cur.fetchall())}
 
 
 def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
@@ -3704,7 +3750,7 @@ def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
     order = " ORDER BY n.id" if columns == MCP_TASK_COLUMNS else ""
     cur.execute(f"SELECT {columns} {NODE_FROM} WHERE {' AND '.join(clauses)}{order}", params)
     overdue, dated, undated, waiting = [], {}, [], []
-    for task in add_waits(cur, cur.fetchall()):
+    for task in add_waits(cur, caller, cur.fetchall()):
         props = task["props"]
         occurrences = {} if project else None
         placed = shown = False
@@ -3772,6 +3818,51 @@ def kinds_param(query):
     return [k for k in query.get("kind", [""])[0].split(",") if k]
 
 
+def changes_wait(query):
+    """How many seconds GET /v1/changes may wait for a write (Handler.answer)."""
+    if query.get("after", ["0"])[0] == "now":
+        return 0
+    return max(0, min(CHANGES_WAIT, int(query.get("wait", ["0"])[0])))
+
+
+class Feed:
+    """Wakes the requests that wait for a write. One connection listens for
+    all of them, and none holds a connection of its own while it waits."""
+
+    def __init__(self, dsn):
+        self.dsn, self.writes, self.changed, self.thread = dsn, 0, Condition(), None
+        # A write wakes every waiter at once: this many look at a time.
+        self.looks = BoundedSemaphore(8)
+
+    def start(self):
+        with self.changed:
+            if self.thread is None:
+                thread = Thread(target=self._listen, daemon=True)
+                thread.start()
+                self.thread = thread
+
+    def _listen(self):
+        while True:
+            try:
+                with psycopg.connect(self.dsn, autocommit=True) as conn:
+                    conn.execute("LISTEN brain_change")
+                    self._wake()  # for what was written before it listened
+                    for _ in conn.notifies():
+                        self._wake()
+            except psycopg.Error:
+                time.sleep(1)
+
+    def _wake(self):
+        with self.changed:
+            self.writes += 1
+            self.changed.notify_all()
+
+    def wait(self, seen, timeout):
+        """Return once anything was written since SEEN, or after TIMEOUT."""
+        with self.changed:
+            self.changed.wait_for(lambda: self.writes != seen, max(0, timeout))
+
+
 def changes(cur, caller, query, body):
     """Writes after a cursor, oldest first, each node once with its state now
     (migrations/003-tasks-and-changes.sql). With wait=N, an empty answer
@@ -3783,28 +3874,10 @@ def changes(cur, caller, query, body):
         return {"changes": [], "cursor": str(cur.fetchone()["seq"])}
     try:
         cursor = int(after)
-        wait = max(0, min(CHANGES_WAIT, int(query.get("wait", ["0"])[0])))
+        changes_wait(query)
     except ValueError:
         raise Fail(400, "after is a cursor from an earlier answer (or now), wait a number of seconds") from None
-    kinds = kinds_param(query)
-    limit = limit_param(query, 100)
-    listener = None
-    if wait:
-        # Listen before looking, so a write between the two is not missed.
-        listener = psycopg.connect(LISTEN_DATABASE["dsn"], autocommit=True)
-        listener.execute("LISTEN brain_change")
-    try:
-        deadline = time.monotonic() + wait
-        while True:
-            rows = changes_after(cur, cursor, kinds, limit)
-            remaining = deadline - time.monotonic()
-            if rows or not listener or remaining <= 0:
-                break
-            for _ in listener.notifies(timeout=remaining, stop_after=1):
-                pass
-    finally:
-        if listener:
-            listener.close()
+    rows = changes_after(cur, cursor, kinds_param(query), limit_param(query, 100))
     last = {}
     for row in rows:
         last[row["node_id"] or row["edge_id"]] = row
@@ -4349,8 +4422,8 @@ def mcp_tools(caller):
                 "kind": {"type": "string", "description": "Only these kinds, with commas, e.g. note,task."},
                 "tag": {"type": "string", "description": "Only records that carry this tag."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 50},
-                "before": {"type": "string", "description": "The last entry's cursor, for the page after it."},
-                "after": {"type": "string", "description": "The cursor of an earlier answer, for what came since."},
+                "before": {"type": ["string", "integer"], "description": "The last entry's cursor, for the page after it."},
+                "after": {"type": ["string", "integer"], "description": "The cursor of an earlier answer, for what came since."},
             }},
             "annotations": {"title": "What changed in brain", **read_only},
         },
@@ -4448,14 +4521,14 @@ def mcp_db_rows(cur, sql, params):
         yield from rows
 
 
-def mcp_show_rows(cur, args, start):
+def mcp_show_rows(cur, caller, args, start):
     nid = find_node(cur, args.get("id"))
     group, position = start or (0, 0)
     record = fetch_node(cur, nid, MCP_COLUMNS if group == 0 else "n.id")
     if group == 0:
         if record["number"] is not None:
             record["identifiers"] = [{"scheme": "task", "value": record["number"]}]
-            add_waits(cur, [record])
+            add_waits(cur, caller, [record])
         yield [0, 0], brain_format.node(record, body_limit=MCP_BODY_LIMIT)
     if group <= 1:
         index = position if group == 1 else 0
@@ -4522,7 +4595,7 @@ def mcp_read_rows(cur, caller, name, args, start):
         yield from mcp_keyed_rows(cur, caller, name, args, start)
         return
     if name == "brain_show":
-        yield from mcp_show_rows(cur, args, start)
+        yield from mcp_show_rows(cur, caller, args, start)
         return
     if name == "brain_wake":
         query = {"lines": [args.get("lines", WAKE_LINES)], "project": [args.get("project")]}
@@ -4602,10 +4675,36 @@ def json_text(answer):
     return json.dumps(answer, default=str, ensure_ascii=False)
 
 
+# What a tool's argument may be, by the type its schema gives. Looser than the schema: the
+# conversions take a number written as text, and tags as one text.
+MCP_SHAPES = {"string": str, "integer": (int, float, str), "array": (list, str), "object": dict, "boolean": bool}
+
+
+def mcp_shaped(caller, name, args):
+    """Refuse an argument of a shape its tool does not take. null is left to the tool."""
+    fields = next((tool["inputSchema"]["properties"] for tool in mcp_tools(caller) if tool["name"] == name), {})
+    for field, value in args.items():
+        kinds = fields.get(field, {}).get("type")
+        if value is None or not kinds:
+            continue
+        kinds = [kinds] if isinstance(kinds, str) else kinds
+        if not any(isinstance(value, MCP_SHAPES[kind]) and isinstance(value, bool) == (kind == "boolean")
+                   for kind in kinds):
+            raise Fail(400, f"{field} must be of type {' or '.join(kinds)}")
+
+
+def no_nulls(args, fields):
+    empty = sorted(field for field in fields if field in args and args[field] is None)
+    if empty:
+        raise Fail(400, f"{', '.join(empty)}: null changes nothing here. Leave out what should stay; "
+                   "an empty text clears a field")
+
+
 def mcp_call(cur, caller, name, args):
     """Run one tool and return its text; a Fail becomes the tool's error."""
     if "scope" in args:
         raise Fail(400, NO_SCOPE)
+    mcp_shaped(caller, name, args)
     if name == "brain_read_field":
         return mcp_read_field(cur, args)
     if not isinstance(name, str):
@@ -4629,7 +4728,7 @@ def mcp_call(cur, caller, name, args):
                                                   if args.get(key) is not None}, "new": [str(int(args.get("new", False)))]}, {}))
     if name in ("brain_add", "brain_edit"):
         read_page(args)
-    cur.execute("SELECT brain_change_lock()")
+    lock_changes(cur)
 
     def node_text(nid):
         record = show(cur, caller, {}, {}, nid)
@@ -4640,7 +4739,7 @@ def mcp_call(cur, caller, name, args):
                                            "html", "source") if key in args}
         body["identifiers"] = []
         for ident in args.get("identifiers") or []:
-            scheme, sep, value = str(ident).partition(":")
+            scheme, sep, value = ident.partition(":") if isinstance(ident, str) else (None, None, None)
             if not sep or not scheme or not value:
                 raise Fail(400, f"identifiers are written scheme:value, not {ident!r}")
             body["identifiers"].append({"scheme": scheme, "value": value})
@@ -4655,6 +4754,7 @@ def mcp_call(cur, caller, name, args):
     if name == "brain_edit":
         if args.get("expect_revision") is None:
             raise Fail(400, "expect_revision is required: the revision brain_show reported")
+        no_nulls(args, ("title", "body", "deleted"))
         body = {key: args[key] for key in ("title", "body", "add_tags", "remove_tags", "set_props", "unset_props",
                                            "deleted", "expect_revision", "html", "source") if key in args}
         if "body" in body:
@@ -4677,6 +4777,7 @@ def mcp_call(cur, caller, name, args):
             if body.get(key) == "":
                 body[key] = None
         if args.get("id"):
+            no_nulls(args, ("title", "body", "tags", "checklist_source", *brain_tasks.FIELDS))
             if "body" in body:
                 shown_whole(cur, args["id"])
             task = update_task(cur, caller, {}, body, args["id"])
@@ -4725,6 +4826,8 @@ def mcp(cur, caller, query, body):
                     if failure is None:
                         raise
                     raise failure from error
+                except UnicodeError as error:
+                    raise Fail(400, "an argument holds text that is not valid Unicode") from error
         except Fail as failure:
             text, failed = failure.message, True
             if isinstance(params.get("name"), str) and (params["name"] in MCP_READS or params["name"] == "brain_read_field"):
@@ -4810,6 +4913,8 @@ def database_error(error):
         return Fail(403, "outside your clearance: " + message)
     if isinstance(error, errors.RaiseException):
         return Fail(403 if "trust" in message or "belongs to" in message else 400, message)
+    if isinstance(error, errors.StatementTooComplex):
+        return Fail(400, "the request is nested too deep")
     if isinstance(error, errors.UniqueViolation):
         return Fail(409, "already exists")
     if isinstance(error, errors.ForeignKeyViolation):
@@ -4919,6 +5024,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # Set when the client left before its answer (reply).
     gone = False
+    # How much of a refused body is still to come (raw_body, finish).
+    unread = 0
 
     def log_message(self, format, *args):
         pass
@@ -4991,6 +5098,23 @@ class Handler(BaseHTTPRequestHandler):
             raise Fail(403, "this token acknowledges closing records and does nothing else")
         return caller
 
+    def finish(self):
+        """After the last answer, read and forget what a client still sends of a
+        refused body, up to a bound in size and time: were the connection
+        closed on it, it would see that, and never the refusal."""
+        until = time.monotonic() + 30
+        try:
+            self.wfile.flush()
+            while self.unread > 0 and (left := until - time.monotonic()) > 0:
+                self.connection.settimeout(min(left, 10))
+                part = self.rfile.read1(min(self.unread, 65536))
+                if not part:
+                    break
+                self.unread -= len(part)
+        except OSError:
+            pass
+        super().finish()
+
     def raw_body(self, path=None):
         """The request's body, read before anything is answered: an answer sent
         with the body unread leaves it on the connection, where it is read as
@@ -5008,12 +5132,15 @@ class Handler(BaseHTTPRequestHandler):
                             and method == self.command and pattern.fullmatch(path)), None)
             if handler:
                 closing_already, self.close_connection = self.close_connection, True
+                self.unread = min(length, MAX_FORGOTTEN)
                 self.caller(handler)
+                self.unread = 0
                 self.close_connection, limit = closing_already, MAX_PAGE_REQUEST
         if 0 <= length <= limit and not self.headers.get("Transfer-Encoding"):
             return self.rfile.read(length) if length else b""
         self.close_connection = True
         if length > limit:
+            self.unread = min(length, MAX_FORGOTTEN)
             raise Fail(413, f"request larger than {limit} bytes")
         raise Fail(411, "a request body needs a Content-Length")
 
@@ -5022,6 +5149,8 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         try:
             body = json.loads(raw)
+        except RecursionError:
+            raise Fail(400, "body is nested too deep") from None
         except ValueError:
             raise Fail(400, "body is not JSON") from None
         if not isinstance(body, dict):
@@ -5105,6 +5234,42 @@ class Handler(BaseHTTPRequestHandler):
         relay.confirm(state, code)
         return 200, html_type, _signin_page("<p>Sign-in confirmed. You can return to the terminal.</p>")
 
+    def answer(self, method, handler, caller, query, body, session, match):
+        """The handler's answer. A GET /v1/changes that finds nothing looks
+        again after each write, for as long as it may wait, and once at the end:
+        the listening connection may have been down when a write came."""
+        if handler is not changes:
+            return self.look(method, handler, caller, query, body, session, match)
+        feed, started, seen = self.server.feed, time.monotonic(), self.server.feed.writes
+        result = self.look(method, handler, caller, query, body, session, match)
+        wait = changes_wait(query)
+        if not wait or result["changes"]:
+            return result
+        feed.start()
+        while True:
+            feed.wait(seen, started + wait - time.monotonic())
+            seen = feed.writes
+            with feed.looks:
+                result = self.look(method, handler, caller, query, body, session, match)
+            if result["changes"] or time.monotonic() >= started + wait:
+                return result
+
+    def look(self, method, handler, caller, query, body, session, match):
+        with connect(self.server.config, reads_snapshot(handler, body)) as conn, conn.transaction(), \
+                conn.cursor() as cur:
+            set_context(cur, self.server.config, caller.actor, caller.clearance, caller.trust, session)
+            if method != "GET" and handler not in (mcp, task_batch):
+                # MCP locks in dispatch; batches check their size first.
+                # The writer lock always precedes sequence and row locks.
+                lock_changes(cur)
+            try:
+                return handler(cur, caller, query, body, *map(unquote, match.groups()))
+            except psycopg.Error as error:
+                failure = database_error(error)
+                if failure is None:
+                    raise
+                raise failure from error
+
     def handle_request(self, method, url):
         started = time.monotonic()
         status, label, route = 500, "-", "<unmatched>"
@@ -5131,20 +5296,7 @@ class Handler(BaseHTTPRequestHandler):
             if handler in (add_node, edit_node):
                 read_page(body)
             session = (self.headers.get("X-Brain-Session") or "")[:200]
-            with connect(self.server.config, reads_snapshot(handler, body)) as conn, conn.transaction(), \
-                    conn.cursor() as cur:
-                set_context(cur, self.server.config, caller.actor, caller.clearance, caller.trust, session)
-                if method != "GET" and handler not in (mcp, task_batch):
-                    # MCP locks in dispatch; batches check their size first.
-                    # The writer lock always precedes sequence and row locks.
-                    cur.execute("SELECT brain_change_lock()")
-                try:
-                    result = handler(cur, caller, query, body, *map(unquote, match.groups()))
-                except psycopg.Error as error:
-                    failure = database_error(error)
-                    if failure is None:
-                        raise
-                    raise failure from error
+            result = self.answer(method, handler, caller, query, body, session, match)
             if result is None:
                 status = 202
                 self.send_response(202)
@@ -5200,7 +5352,7 @@ def make_server(config):
     server = _BrainServer((config["listen"]["address"], config["listen"]["port"]), Handler)
     server.daemon_threads = True
     server.config = config
-    LISTEN_DATABASE["dsn"] = config["database"]
+    server.feed = Feed(config["database"])
     HIDING.update(config["hiding"])
     MEANING.clear()
     if "meaning" in config:

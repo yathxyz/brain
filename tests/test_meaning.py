@@ -77,7 +77,6 @@ def home(cluster, service_config):
     config = {**service_config, "database": f"host={cluster['sockets']} dbname=brain_meaning user=brain",
               "meaning": {"socket": str(cluster["root"] / "model.sock")}}
     brain_server.migrate(config)
-    listening = dict(brain_server.LISTEN_DATABASE)
     floor = brain_meaning.FLOOR
     brain_meaning.FLOOR = 0.3  # The fake model's: less than one word in three means the same.
     try:
@@ -86,8 +85,6 @@ def home(cluster, service_config):
     finally:
         brain_meaning.FLOOR = floor
         brain_server.MEANING.clear()
-        brain_server.LISTEN_DATABASE.clear()
-        brain_server.LISTEN_DATABASE.update(listening)
 
 
 @pytest.fixture

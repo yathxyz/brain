@@ -153,6 +153,8 @@ def node(record, history=(), body_limit=None):
     elif record.get("props") is None:
         lines.append("  props     " + field_hint(record, "props"))
     lines.extend(link_text(link) for link in record.get("links", []))
+    if record.get("more_links"):
+        lines.append(f"(more than these {len(record['links'])} links)")
     if record.get("body"):
         lines += ["", body_text(record, body_limit)]
     for rev in history:
