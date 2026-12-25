@@ -49,6 +49,7 @@ in
         assert "What the pump cost" in ada("brain --owner search tag:private")
         ada("brain zoom | grep squeaks")
         # The database is closed to other roles again.
-        machine.fail("sudo -u postgres psql -Atc \"select datacl from pg_database where datname = 'brain'\" | grep -E '(^|[{,])='")
+        grants = machine.succeed("sudo -u postgres psql -Atc \"select datacl from pg_database where datname = 'brain'\"")
+        assert grants.strip() == "{brain=CTc/brain}", grants
       '';
     }

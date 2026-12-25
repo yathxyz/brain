@@ -305,7 +305,9 @@ Over MCP, deleting a task or removing a hiding tag needs the current
 ## Tests
 
 `nix flake check` runs them all: `tests` (the service and the command
-line), `claude-code-mod`, `omp-extension` and `anki-publish`. By hand, from
+line), `install` (the shell blocks above, from Install to Backup and restore,
+in a virtual machine; it needs KVM), `claude-code-mod`, `omp-extension` and
+`anki-publish`. By hand, from
 the dev shell (`nix develop`) and as a user other than root, since initdb
 refuses root:
 
