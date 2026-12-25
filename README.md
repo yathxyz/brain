@@ -1,9 +1,11 @@
 # brain
 
 One graph for notes, tasks, references and agent memory, shared by the
-owner and every agent, whatever harness or vendor runs it. It replaces
-org-roam, org-agenda, CalDAV and agent memory; Edwin and Workbench are its
-clients.
+owner and every agent, whatever harness or vendor runs it. For its author it
+replaces org-roam, org-agenda, a CalDAV server and separate agent memories.
+
+It is a service over PostgreSQL, a command line, and an MCP and a CalDAV
+endpoint on the service. To set it up, go to [Install](#install).
 
 - [`docs/API.md`](docs/API.md): the contract with clients (HTTP, tasks,
   change feed, MCP, CalDAV), and where it departs from the proposal.
@@ -11,10 +13,198 @@ clients.
   guarantees.
 - [`docs/design/items-journal-media.md`](docs/design/items-journal-media.md):
   item parts, journal days and the plan for private media storage.
-- `brain guide` ([`src/guide.md`](src/guide.md)): the manual agents read.
+- `brain guide` ([`src/guide.md`](src/guide.md)): the manual of the command
+  line, written for agents and good for people.
+
+These texts name parts of the author's own set-up, which you do not need:
+Edwin (an editor, with its server edwind), Workbench (its desktop), omp (an
+agent harness), Lemonguard (another service on the same PostgreSQL) and
+"computer" (the repository that configures the author's machines).
 
 `brain --version` prints the installed client's package version. It works
 offline and needs no token.
+
+## Install
+
+brain's server runs on NixOS, x86_64 or aarch64, with flakes switched on
+(`nix.settings.experimental-features = [ "nix-command" "flakes" ];`). The
+module sets up PostgreSQL, the database, the user and the service. brain
+needs PostgreSQL 18, which NixOS chooses by itself only where
+`system.stateVersion` is 26.11 or later. On an older system without a
+PostgreSQL database of its own, add `services.postgresql.package =
+pkgs.postgresql_18;` to `configuration.nix`; with one, upgrade that first
+(NixOS manual, "PostgreSQL"). The build stops and says so if this is missing.
+
+1. In your system's flake (often `/etc/nixos/flake.nix`), add the input and
+   three modules. `nixos` is the machine's host name here:
+
+   ```nix
+   {
+     inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+     inputs.brain.url = "github:yathxyz/brain";
+     inputs.brain.inputs.nixpkgs.follows = "nixpkgs";
+
+     outputs = { nixpkgs, brain, ... }: {
+       nixosConfigurations.nixos = nixpkgs.lib.nixosSystem {
+         system = "x86_64-linux";
+         modules = [
+           ./configuration.nix
+           ./brain.nix
+           brain.nixosModules.server
+           brain.nixosModules.client
+         ];
+       };
+     };
+   }
+   ```
+
+2. Next to it, write `brain.nix`. Put your name in place of `Ada`. If the
+   folder is a git repository, `git add brain.nix`, or Nix does not see it.
+
+   ```nix
+   {
+     services.brain = {
+       enable = true;
+       # The tags that hide a record, each with who sees one, in words.
+       hiding = {
+         private = "me";
+         log = "me and my agents"; # the memory log
+       };
+       tokens = {
+         # You.
+         me = {
+           file = "/var/lib/brain-tokens/me";
+           actor = { kind = "person"; name = "Ada"; };
+           trust = "owner";
+           clearance = [ "private" "log" ];
+         };
+         # Every agent on this machine.
+         agents = {
+           file = "/var/lib/brain-tokens/agents";
+           actor = { kind = "agent"; name = "agents"; };
+           trust = "agent";
+           clearance = [ "log" ];
+         };
+       };
+     };
+
+     programs.brain = {
+       enable = true;
+       tokenFile = "/var/lib/brain-tokens/agents"; # brain
+       ownerTokenFile = "/var/lib/brain-tokens/me"; # brain --owner
+     };
+   }
+   ```
+
+3. Switch. The service cannot start yet: it restarts every few seconds until
+   the next step gives it its tokens.
+
+   ```sh
+   sudo nixos-rebuild switch --flake /etc/nixos
+   ```
+
+4. Make the two tokens, each readable by you and by the service, and start it:
+
+   ```sh
+   sudo install -d /var/lib/brain-tokens
+   for name in me agents; do
+     head -c 32 /dev/urandom | base64 | sudo install -o "$USER" -g brain -m 0440 /dev/stdin /var/lib/brain-tokens/$name
+   done
+   sudo systemctl restart brain
+   ```
+
+5. Check it, after a few seconds (the first start makes the tables). `brain`
+   acts as your agents, `brain --owner` as you:
+
+   ```sh
+   brain whoami
+   brain --owner whoami
+   ```
+
+   If it cannot reach the service, `journalctl -u brain -n 20` says why.
+
+An agent that runs as you can read both files. Two tokens keep your agents
+from passing for you by mistake, not on purpose.
+
+The service listens on `127.0.0.1:7676` only. To use it from other machines,
+set `services.brain.listen.address` to an address in a private network and
+open the port there yourself (it speaks plain HTTP, tokens included, so not
+on the open internet without a proxy that adds TLS). On those machines, import only
+`nixosModules.client` and set `programs.brain.url`.
+
+**Without NixOS** there is no package of the server and no module, only its
+parts: Python with psycopg, PostgreSQL 18 with the extensions `ltree`, `vector`
+(pgvector) and `pg_trgm`, and one JSON file, which `nix/server.nix` writes on
+NixOS. By hand it has run on Debian 13 with PostgreSQL's own packages. The
+command line runs on any Linux and needs only a server to talk to: with Nix,
+`nix --extra-experimental-features "nix-command flakes" run
+github:yathxyz/brain -- whoami`; without, a clone of this repository and
+Python (tried with 3.13), `python3 src/brain_cli.py whoami`. Both read the
+server's address from `BRAIN_URL` and the path of a token file from
+`BRAIN_TOKEN_FILE`.
+
+## First steps
+
+```sh
+brain --owner add note "Pump house: the valve order" --body "Close the inlet first, then the outlet." -t pump
+brain --owner task add "Oil the pump" --due 2027-01-15 -t pump
+brain --owner add note "What the pump cost" --body "Too much." -t private
+brain search valve
+brain search tag:private
+brain --owner search tag:private
+brain agenda --days 60
+brain add memory "The pump house key hangs behind the blue door" --prop project=null
+brain remember "Oiled the pump; it squeaks less."
+brain wake
+```
+
+The two searches for `private` differ: the agents' token is not cleared for
+that tag, so it does not see the note. `brain wake` prints what an agent
+should know at the start of a session. `brain guide` explains the rest.
+
+**An agent over MCP.** The endpoint is `/mcp`, with a token as bearer. For
+Claude Code:
+
+```sh
+claude mcp add --transport http brain http://127.0.0.1:7676/mcp --header "Authorization: Bearer $(cat /var/lib/brain-tokens/agents)"
+```
+
+**The memory log** (`brain remember`, `brain recall`, `brain zoom`) needs the
+tag `log` under `hiding` and in the clearance of the tokens that use it, as in
+the example. A token without it gets `no memory log within your clearance`.
+
+**Search by meaning** finds records that say the same in other words. It is
+off; `services.brain.meaning.enable = true;` switches it on. Nix then
+downloads a model of 310 MB and compiles llama.cpp, which needs more than 4 GB
+of memory (with less, the build fails at `npm run build`) and takes a long
+time on a small machine. The model runs on your machine, takes up to 1.5 GB of
+memory, and no text leaves it.
+
+## Backup and restore
+
+Everything is in the PostgreSQL database `brain`; the tokens are not in it.
+Dump it as `postgres`, because the role `brain` itself cannot read past the
+hiding tags:
+
+```sh
+(umask 077; sudo -u postgres pg_dump -Fc brain > brain.dump)
+```
+
+To restore, on this machine or on a new one after the steps of Install (this
+deletes what the database there holds):
+
+```sh
+sudo systemctl stop brain
+sudo -u postgres dropdb brain
+sudo -u postgres pg_restore --create --exit-on-error -d postgres < brain.dump
+sudo systemctl start brain
+```
+
+For a dump every night in `/var/backup/postgresql`, NixOS has
+`services.postgresqlBackup = { enable = true; databases = [ "brain" ]; };`.
+Those are SQL: in place of the `pg_restore` line, use `sudo zcat
+/var/backup/postgresql/brain.sql.gz | sudo -u postgres psql -v ON_ERROR_STOP=1`.
+Copy the dumps to another machine.
 
 ## Layout
 
@@ -36,15 +226,12 @@ offline and needs no token.
 | `nix/anki-publish.nix` | the package `brain-anki-publish` |
 | `nix/server.nix` | NixOS module `services.brain` |
 | `nix/client.nix` | NixOS module `programs.brain` |
+| `nix/example.nix` | the `brain.nix` of Install |
 | `nix/tests.nix`, `tests/` | tests against a throwaway PostgreSQL |
 | `nix/client-checks.nix` | the clients' tests |
 | `nix/model.nix` | the model of search by meaning, and how it is run |
 | `nix/meaning-check.nix`, `tests/meaning/` | search quality with the real model: `nix build .#meaning-check -L` |
-| `flake.nix` | all of the above, for use outside computer |
-
-computer deploys brain on its server with `modules/brain.nix` and sets up the
-command line on its hosts with `modules/brain-client.nix`; both import this
-folder's modules and add only computer's wiring.
+| `flake.nix` | what this repository gives to others: the packages, `nixosModules.server` and `nixosModules.client`, the checks |
 
 ## Clients
 
@@ -53,7 +240,8 @@ context at its start and after a compaction; a failed wake is said there, not
 left as silence.
 
 - The Claude Code mod (`plugin.json` name `brain`): name its folder in
-  `CLAUDE_CODE_PLUGIN_DIRS`. The wake is a section of the system prompt;
+  `CLAUDE_CODE_PLUGIN_DIRS`; on NixOS that is
+  `${config.programs.brain.package}/share/brain/claude-code`. The wake is a section of the system prompt;
   `/brain` opens the agenda or a search in a pane, and a toast says when a
   `brain add` or `brain task add` saved something. Where `brain` is not
   installed it does nothing.
@@ -117,7 +305,9 @@ Over MCP, deleting a task or removing a hiding tag needs the current
 ## Tests
 
 `nix flake check` runs them all: `tests` (the service and the command
-line), `claude-code-mod`, `omp-extension` and `anki-publish`. By hand, from
+line), `install` (the shell blocks above, from Install to Backup and restore,
+in a virtual machine; it needs KVM), `claude-code-mod`, `omp-extension` and
+`anki-publish`. By hand, from
 the dev shell (`nix develop`) and as a user other than root, since initdb
 refuses root:
 

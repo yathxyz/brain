@@ -7,12 +7,14 @@ on in 0.8, a calendar of the tasks' dates in 0.10, notes that hold their text
 in 0.11, note tokens in 0.14, UTC creation-time task IDs (with numeric
 aliases) in 0.15, the memory log in 0.18, decks and card reviews in 0.19,
 the memory log's tree in 0.20, the flashcards' schedule in 0.22, and search by meaning in 0.23 (`API.md`, the contract with clients). The schema is `../src/migrations/`,
-which the service (`../nix/server.nix`, deployed by computer's
-`modules/brain.nix`) applies at startup. The service is the only writer;
+which the service (`../nix/server.nix`) applies at startup. The service is the only writer;
 clients use the `brain` command (`../nix/client.nix`), whose `brain guide` is
-the agent-facing manual. `../tests` runs against a throwaway PostgreSQL;
-computer's PostgreSQL cluster test runs the service on the server's exact
-build next to Lemonguard's database.
+the agent-facing manual. `../tests` runs against a throwaway PostgreSQL.
+
+This text was written for the author's own machines. "The server", "the
+backup host", Lemonguard, `secrets/` and the files under `modules/` are
+theirs, kept in another repository called computer; `../README.md` says how
+to set brain up without them.
 
 ## Goal
 
@@ -80,8 +82,9 @@ Decisions taken:
    summary (`live_id`), NULL while it is due. The line that completes a
    block adds its row, the migration added those of the lines before it,
    and a redo bumps the generation and clears `live_id`. Its rows are
-   under row-level security like the lines they cover: a row is seen only
-   where line `lo` is. The migration stops on any `block:` identifier a
+   under row-level security like the lines they cover: a row is seen by
+   whoever is cleared for `log`, the tag every line carries (migration
+   021). The migration stops on any `block:` identifier a
    writer gave a record before it.
 6. **A deck is an edge, a review a row** (migration 014). A deck is any
    record with a live `contains` edge to a flashcard, so a card is in as
@@ -234,6 +237,9 @@ replaces it:
 
 ## Placement: a separate database in the server's cluster
 
+How the author's server holds it. Elsewhere `../nix/server.nix` does all that
+is needed, and the README has a backup and a restore.
+
 brain is its own database next to `lemonguard` in the one PostgreSQL 18
 cluster on the server. The two databases share no tables, schemas or data, and
 pg_hba and CONNECT admit each role to its own database only. What they share is
@@ -343,6 +349,19 @@ cluster-wide, and each item below needs handling.
   their record first in 79 % and among ten in 94 %; by words alone, in none.
   Queries by the record's own words keep it first in all. Of 15 pairs of
   records judged related, `like` lists 12 among its ten.
+- **Half of the words will do when nothing else is found** (2026-12-25,
+  `tests/meaning/store.json`: 494 invented records and 321 questions as
+  people type them; settings were chosen on 60 % of them). A question has
+  more words than its answer: a search by words found the right record among
+  ten for 31 % of the questions while it had to hold all of them, and for
+  59 % when half of three or more will do. Beside hits by meaning half did
+  harm, most of all where the answer is in another language, and three in
+  four made no difference that could be told from chance: so this is left to
+  searches that find nothing by meaning. Other constants of the fusion, how
+  rare a word is, shorter parts and more of a reference in what is embedded
+  made no difference either. At a floor of 0.63 `like` loses one of its
+  related records, so the floor stayed: a question that nothing answers
+  still gets nearly nine records of ten.
 - **A record is opened on purpose.** The service keeps a hiding tag that a
   whole list of tags leaves out, so a client that sends a record back
   without its tags opens nothing; the tag goes when a write names it to be
@@ -419,7 +438,11 @@ until pages of that size are many.
 - Importers still to write: Workbench ACP journals, the `nodes` migration
   and a one-time org-roam import. Claude Code, Codex and omp sessions are
   imported by `brain import -t TAG` (`brain/src/brain_import.py`):
-  conversation and a line per tool call, no tool output, secrets redacted.
+  conversation and a line per tool call, no tool output, and what looks
+  like a secret masked: private keys, and values under the names, headers
+  and command options that usually hold one. That is a net with holes: a
+  password in a sentence passes, and so does one of an unknown form.
+  New patterns do not reach a message already held.
   A new session and its messages carry the tags given; a session brain
   already holds keeps its tags, and its new messages carry them too. The
   sessions in brain carry prv; the owner imports with `brain --owner
@@ -438,6 +461,26 @@ until pages of that size are many.
   deleting `change`, `embedding`, `revision`, `identifier`, `edge`, then `node`
   rows (`change` names edges too), after checking every match was a message with no outgoing edges; then the
   sessions were re-imported with broader redaction. Not yet a command.
+- Purging a line of the memory log: never delete it. The next line would
+  take its number again, and the blocks above it could not be compressed.
+  Overwrite it and every summary written from it, dropped ones too, as
+  `postgres`, with N its number:
+
+  ```sql
+  BEGIN;
+  SELECT brain_change_lock();
+  ALTER TABLE node DISABLE TRIGGER node_write;
+  UPDATE node SET title = '(purged)' WHERE kind = 'line' AND (props->>'pos')::int = N;
+  UPDATE node SET title = '(purged)' WHERE kind = 'block' AND N BETWEEN (props->>'lo')::int AND (props->>'hi')::int;
+  ALTER TABLE node ENABLE TRIGGER node_write;
+  COMMIT;
+  ```
+
+  A line and a summary have no old revisions, and their vectors go with the
+  text. The records the line is about stay linked. Then drop the summaries
+  from the narrowest up, so that they are written again: `brain compress
+  --redo A-B`, A-B the pair that holds N (15 is in 14-15), if it was
+  compressed. The backups keep the text until they age out.
 - Summaries of other records than the memory log's (OptChat-style), which
   are `summary` nodes and `summarizes` edges: data, not schema. The memory
   log's tree is built (5).

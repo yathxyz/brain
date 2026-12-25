@@ -212,6 +212,35 @@ def test_no_hit_by_words_is_lost_to_the_limit(home, worker):
     assert set(ids(search(home, f"{word} or (ship money)", limit=4), "words")) == held
 
 
+def test_records_that_hold_half_of_the_words_stand_in_when_nothing_else_is_found(home, model, worker):
+    tag = f"t{uuid.uuid4().hex[:8]}"
+    three = add(home, "Quince jelly", "sugar and lemons", tags=[tag])
+    two = add(home, "Quince tree", "a lemon beside it", tags=[tag])
+    add(home, "Quince", "blossom", tags=[tag])
+    model.before = lambda texts: 503  # by words alone: half of them
+    asked = "quince jelly with lemon and pepper"
+    found = search(home, asked)
+    assert found["meaning"] == "unavailable" and ids(found, "some words") == [three, two] == ids(found)
+    assert "«Quince»" not in found["results"][0]["snippet"] and "«lemons»" in found["results"][0]["snippet"]
+    assert ids(search(home, asked, by="words"), "some words") == [three, two]
+    # What is exact stays so, and a record that holds all of them leaves the others out.
+    assert ids(search(home, f"{asked} -sugar", by="words")) == [two]
+    assert ids(search(home, f"{asked} not tag:{tag}", by="words")) == []
+    assert ids(search(home, f'{asked} "lemon beside"', by="words")) == [two]
+    assert ids(search(home, f"{asked} kind:task", by="words")) == []
+    assert ids(search(home, "is it quince jelly or not", by="words"), "words") == [three]
+    # One word of two says too little; lists and tagging take all the words, always.
+    assert ids(search(home, "quince peppers", by="words")) == []
+    assert home.ok("POST", "/v1/tag", body={"query": asked, "add": ["x"], "dry_run": True})["matched"] == 0
+    assert "[some of the words]" in mcp(home, "brain_search", query=asked, by="words")[1]
+    # Where there are records near in meaning, none stands in.
+    model.before = lambda texts: None
+    brain_server.MEANING["model"].broken_until = 0
+    catch_up(worker)
+    found = search(home, asked)
+    assert found["meaning"] == "used" and ids(found, "meaning")[0] == three and ids(found, "some words") == []
+
+
 def test_nothing_tells_of_a_hidden_record(home, worker):
     seen = add(home, "Physician appointment", "Tuesday")
     catch_up(worker)
@@ -225,6 +254,9 @@ def test_nothing_tells_of_a_hidden_record(home, worker):
     # More hidden ones than are ranked, all nearer: neither hits, order, scores nor room change.
     assert search(home, "doctor appointment", token="chatbots", limit=3) == before
     assert home.ok("GET", f"/v1/nodes/{seen}/like?limit=3", token="chatbots") == like_before
+    for way in ("words", "both"):
+        assert ids(search(home, "physician appointment not read yet", token="chatbots", by=way)) == [seen]
+        assert ids(search(home, "read yet tomorrow", token="chatbots", by=way), "some words") == []
     for token in ("agents", "owner"):
         assert set(ids(search(home, "doctor appointment", token=token, by="meaning", limit=200))) == {
             seen, waiting, *hidden}
@@ -391,7 +423,7 @@ def test_like_lists_the_nearest_and_marks_the_linked(home, worker):
     failed, text = mcp(home, "brain_search", query="fahrrad spoke", by="words")
     assert not failed and text == "nothing found"
     fresh = add(home, "Not read yet")
-    assert "not read for its meaning yet" in mcp(home, "brain_like", id=fresh)[1]
+    assert "not read for its meaning" in mcp(home, "brain_like", id=fresh)[1]
 
 
 def test_the_command_line(home, worker, cluster, tmp_path):
@@ -509,10 +541,10 @@ def test_a_vector_is_cut_and_of_length_one():
     ("power cut", "true", "power cut"),
     ("tag:home power cut", "(n.tags @> %s::text[] AND true)", "power cut"),
     ('"exact phrase" loose -not', "TEXT", "exact phrase loose"),
-    ("not milk eggs", "((NOT TEXT) AND true)", "eggs"),
+    ("not milk eggs", "(NOT_TEXT AND true)", "eggs"),
     ("(milk or tag:x) kind:note", "((true OR n.tags @> %s::text[]) AND n.kind = %s)", "milk"),
     ("tag:home", "n.tags @> %s::text[]", ""), ("-dish", "TEXT", ""), ('"a phrase"', "TEXT", ""),
 ])
 def test_only_loose_words_are_left_to_the_meaning(query, exact, words):
     clause, _, asked, _ = brain_query.parse_meaning(query)
-    assert (clause.replace(brain_query.TEXT, "TEXT"), asked) == (exact, words)
+    assert (clause.replace(brain_query.TEXT, "TEXT").replace(brain_query.NOT_TEXT, "NOT_TEXT"), asked) == (exact, words)

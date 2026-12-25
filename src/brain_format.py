@@ -51,7 +51,7 @@ def results(nodes):
 
 
 def result(node):
-    found = "  [by meaning]" if node.get("by") == "meaning" else ""
+    found = {"meaning": "  [by meaning]", "some words": "  [some of the words]"}.get(node.get("by"), "")
     line = (f"{record_ref(node)}  {node['kind']:<9} "
             f"{mark(node)}{node.get('title') or '(untitled)'}{tag_list(node)}{found}" + warning(node))
     return line + "\n    " + " ".join(node["snippet"].split()) if node.get("snippet") else line
@@ -67,7 +67,8 @@ def search_lines(out):
 def like_lines(out):
     """The records like one, each with how near it is and how it is linked already."""
     if not out["embedded"]:
-        yield "this record is not read for its meaning yet; a new or changed one is within about a minute"
+        yield ("this record is not read for its meaning: it is new or was just changed, says nothing, is a log, "
+               "or this service has no model")
     elif not out["results"]:
         yield "nothing like it"
     for node in out["results"]:
@@ -175,9 +176,14 @@ def item(out, body_limit=None):
     return "\n\n".join(sections)
 
 
+def one_line(title):
+    """TITLE without the characters some readers break a line at."""
+    return " ".join(title.splitlines())
+
+
 def memory_row(memory, star=None):
     """A memory in the wake: short id, date, the owner mark (or STAR), the fact."""
-    return f"{short_id(memory['id'])} {str(memory['dated'])[:10]} {star or mark(memory)}{memory['title']}"
+    return f"{short_id(memory['id'])} {str(memory['dated'])[:10]} {star or mark(memory)}{one_line(memory['title'])}"
 
 
 def rule_row(rule):
@@ -255,11 +261,14 @@ def recall(out):
 
 
 def log_row(row):
-    """A line of the memory log, `#N date text`, or a block, `#A-B text`."""
+    """A line of the memory log, `#N date text`, or a block, `#A-B text`. A
+    text that starts with a star gets a space before it: the star that marks
+    the owner's rules stands one space after the date."""
+    text = " " + row["text"] if (row["text"] or "").startswith("*") else row["text"]
     if "pos" in row:
-        return f"#{row['pos']} {row['date']} {row['text']}"
+        return f"#{row['pos']} {row['date']} {text}"
     name = f"{row['lo']}-{row['hi']}"
-    return f"#{name} {row['text']}" if row["text"] is not None else f"#{name} not compressed yet: brain zoom {name}"
+    return f"#{name} {text}" if text is not None else f"#{name} not compressed yet: brain zoom {name}"
 
 
 def compress_prompt(prompt):

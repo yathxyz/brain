@@ -10,7 +10,9 @@ version; the client and server can be checked independently.
 
 brain replaces org-roam, org-agenda, CalDAV and agent memory. Edwin is the
 editor and uses brain where it used org-roam; Workbench is the richer
-interface around Edwin, and its task handling is a view onto brain.
+interface around Edwin, and its task handling is a view onto brain. Both are
+the author's; brain needs neither. "The server" and "the public gateway" are
+the author's machines, and computer is the repository that configures them.
 
 ## 1. Who writes what
 
@@ -52,6 +54,10 @@ like any other tag, and a new level of privacy is a line of configuration
 and no change to brain. A hidden record answers 404, as one that does not
 exist. `GET /v1/whoami` returns the hiding tags the token is cleared for
 (`hiding`: tag to who sees one); a token is told of no tag it cannot use.
+What brain answers is the same with hidden records and without
+(`tests/test_twins.py`), but for an identifier one of them holds (§3). How
+long it takes is not: most lists and searches grow slower with all records
+there are, so who can compare can tell many hidden ones from none.
 
 Records no longer have a `scope`: a request that carries one, in its body or
 its query, is refused (400), so a client written for the scopes fails
@@ -218,8 +224,10 @@ signed in, the person at the terminal acts as themselves. Agent launchers
 set `BRAIN_AGENT` (anything but empty or `0`): there the CLI uses
 `BRAIN_TOKEN_FILE` and never the sign-in, even if the file is missing or
 cannot be read. `--owner` uses `BRAIN_OWNER_TOKEN_FILE` when it is set and
-the stored sign-in otherwise, also under `BRAIN_AGENT`. Static tokens go
+the stored sign-in otherwise, also under `BRAIN_AGENT`. A command without the
+sign-in's settings (`BRAIN_LOGIN_CONFIG`) knows only the token files. Static tokens go
 to `BRAIN_URL`; stored sign-ins go only to their configured `publicBaseUrl`.
+Neither follows a redirect: the CLI names the address it was sent to.
 `brain whoami` reports the method and actor.
 
 The CLI stores tokens in `$XDG_STATE_HOME/brain/login.json` (default
@@ -228,10 +236,13 @@ It refuses to read a symlink, a non-regular file, another user's file, or
 one with any group or other permissions.
 One command at a time refreshes under a lock, starting 60 seconds before
 expiry or a quarter of the token lifetime, whichever is shorter. If the
-provider omits `expires_in`, the CLI assumes 900 seconds. It retires the old
-refresh token before sending it so a lost response cannot cause reuse, and
-saves its replacement even if the accompanying access token is unusable.
-If refresh fails, run `brain login` again. `brain logout` removes local
+provider omits `expires_in`, the CLI assumes 900 seconds. It saves the new
+refresh token even if the accompanying access token is unusable. A provider
+that cannot be reached, or answers without deciding (5xx, 429, a redirect),
+leaves the sign-in as it is: try again. A refusal, or an answer that was
+lost, ends it, and every command then says so until `brain login`, or
+`brain logout` to go on with `BRAIN_TOKEN_FILE`: the CLI never changes from
+the person to the agent by itself. `brain logout` removes local
 credentials (including leftover temporary files) and requests revocation when
 configured; it does not modify static token files.
 
@@ -322,7 +333,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/nodes/{ref}/html?revision=` | the source of a note that is an HTML page, as plain text (§11) |
 | `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition; `deleted` is `true` or `false`, and `null` leaves it as it is |
 | `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
-| `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has |
+| `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has. A title the owner gave the session stays until the log's own changes. A session the owner deleted takes nothing: `deleted: true` |
 | `GET /v1/tasks?state=&tag=&q=&limit=&offset=` | tasks (§5) |
 | `POST /v1/tasks` | add a task |
 | `PATCH /v1/tasks/{ref}` | change a task |
@@ -353,22 +364,31 @@ The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
 
 | Written | Finds |
 |---|---|
-| `growth cone`, `"growth cone"`, `-dish` | full text, as a web search reads it: both words stemmed, a phrase, not a word |
+| `growth cone`, `"growth cone"`, `-dish` | full text: both words stemmed, a phrase, not a word |
 | `tag:home` | records that carry the tag |
 | `kind:task` | records of that kind |
 | `task:20261201-151207` | one task by its time ID or old numeric alias |
 | `date:2026-12-10`, `date:2026-12-10..2026-12-13` | `occurred_at` on a UTC day or inclusive range of UTC days |
 | `a b`, `a and b` | both |
 | `a or b` | either; `and` binds tighter |
-| `not a`, `-tag:x` | all but |
+| `not a`, `-tag:x`, `-(a or b)` | all but |
 | `( … )` | grouping |
 | `*` | everything |
 
 A word with a colon that is none of these prefixes (e.g. `10:30`)
-is a word. An empty query, or one that cannot be read, answers 400 with
-the reason. Results are ranked by the words outside any `not`, then newest
-first. Messages, and the memory log's lines and summaries (§13), are left
-out unless the query names a kind.
+is a word. A dash between blanks and a single `"` (`27"`) say nothing;
+typographic quotes count as `"`. Words that full text passes over (`the`,
+`to`) neither find nor exclude anything, but a query of nothing else finds
+everything. Full text reads the title, the first 100,000 characters of the
+body, and a reference's authors and editors. An empty query, or one that
+cannot be read, is nested more than 50 deep or is longer than 4,000
+characters, answers 400 with the reason. `/v1/search` alone is kinder to a sentence: three or more plain
+words that are no query because an `and`, `or` or `not` among them joins
+nothing (`is it worth it or not`) are read without those, and among plain
+words a `not` after a helping verb (`the server does not boot`) excludes nothing. Results are
+ranked by the words outside any `not`, then newest first. Messages, and
+the memory log's lines and summaries (§13), are left out unless the query
+asks for a kind (`-kind:task` asks for none).
 Date operands require exactly `YYYY-MM-DD` in ASCII and a real Gregorian
 date. No open ends, reversed ranges, times or relative dates. The end
 must have a representable following day. The comparison includes the
@@ -387,15 +407,23 @@ host does this, and no text leaves it (`schema.md`). `by=words` or
   `"phrases"` and everything under a `not` or `-` hold exactly in both ways.
   A query of nothing else is not looked for by meaning (400 with
   `by=meaning`), nor are messages and the memory log. Phrases and
-  exclusions read the title and body, as the search by words does, and not
+  exclusions read what the search by words does, and not
   the props that are also read for meaning (a card's `front` and `back`, a
   reference's `abstract`). The loose words of all branches of an `or` are
   looked for together, among the records that any branch admits.
-- Every hit by words that `by=words` would give is there. Hits by meaning
+- Every record that `by=words` finds by all the words is there. Hits by meaning
   alone take the room that `limit` leaves. The order is by both rankings
   together (reciprocal rank fusion).
-- Each result has `by`: `words` if it holds them, else `meaning`; and
-  `similarity`, 0 to 1, or `null` if it is not among the nearest. A hit by
+- When no record holds all the words and none is found by meaning (always
+  so with `by=words` or without the model), the records that hold at least
+  half of the loose words stand in, where there are three or more of these:
+  those that hold more of them first.
+  Words that full text passes over (`the`, `how`) do not count; tags, kinds,
+  dates, phrases and exclusions hold exactly. Task lists and `POST /v1/tag`
+  never do this.
+- Each result has `by`: `words` if it holds them all, `some words` if it
+  stands in, else `meaning`; and `similarity`, 0 to 1, or `null` if it is
+  not among the nearest. A hit by
   meaning has `rank` `null`, and as `snippet` the passage it was found by.
   Records too far from the query are left out, but a hit by meaning is a
   guess: something is near to almost any query.
@@ -404,7 +432,8 @@ host does this, and no text leaves it (`schema.md`). `by=words` or
   or `off` (the service has no model). `by=meaning` then answers 503.
 
 A new or changed record is found by meaning within about a minute, and
-by words at once. Task lists and `POST /v1/tag` go by words alone.
+by words at once. Task lists and `POST /v1/tag` go by words alone, and by all
+of them.
 
 `/v1/nodes/{ref}/like` lists the nodes nearest to one, to find missing links
 and duplicates: `{id, embedded, results}`, where each result has
@@ -726,6 +755,8 @@ that would lead there: hide the waiting task first, or show it last.
 documents (`.md`, `.org`, `.txt`, and `.html` and `.svg` in a `docs` folder or
 the temporary one). Without an answer from brain it lets the call through and says so;
 where `BRAIN_TASK` names no task, it lets it through in silence.
+Claude Code asks it only for the tools that the hook's matcher names; it judges
+`Edit|Write|NotebookEdit|Agent|Task|Workflow|Bash|Monitor`.
 
 ### Task ownership and listing
 
@@ -1068,8 +1099,9 @@ Apple Reminders, Thunderbird) at `/dav/`, and their dates to calendar apps.
   collection's `getctag` changes), `MKCALENDAR`, `MOVE`, writing an event,
   and a `time-range` in a `calendar-query` (every member is returned).
 
-The service listens on the server's private network address. The phone
-reaches it through a reverse proxy on the public gateway host.
+The author's service listens on the server's private network address, and the
+phone reaches it through a reverse proxy on the public gateway host. The
+module's default is `127.0.0.1:7676`, which no phone reaches.
 
 ## 10. Changes from the 2026-10-15 proposal
 
@@ -1276,9 +1308,10 @@ saved file changes; brain makes the record true.
   `props = {sources, aliases?, links?}`, the tags above, no body and the projector's
   trust (owner). `sources` are the paths whose latest record lists the id:
   one, unless a file was copied with its ids, and then the note lives while
-  any of them holds it and shows what the last one sent said. So what
-  brain holds follows from the latest record of each path, whatever order
-  they came in. The files hold the text and its history.
+  any of them holds it and shows what the last one sent said, also after
+  that one is gone, until another is sent. A hiding tag stays while a
+  second file holds the note, whatever tags that file is sent with. The
+  files hold the text and its history.
 - The record's `tags` go on every note of the file, beside each note's own
   (its Org tags, with what a tag cannot hold turned into `_`). edwind
   sends its configured ones: `prv` on the server, the hiding tag there, so only
@@ -1360,7 +1393,10 @@ public file of a hidden parent remains searchable on its own.
 `POST /v1/zotero/items` takes the reference `props` (CSL), base `citekey`,
 `tags` and `parts` (notes with `body` and `position`, or files with metadata).
 The reference and all parts commit or none do. A duplicate DOI/URL returns
-the existing visible item rather than writing another. The result gives
+the existing visible reference rather than writing another; for one that was
+deleted the answer is 409, and the owner restores it. A note or other record
+that holds the address keeps it, and the reference is saved without that
+identifier. The result gives
 `id`, `created` and a list of newly created `parts`, with their tags.
 Retry does not repair pre-upgrade partial items: an absent part cannot be
 distinguished from one the owner removed. Add any missing parts explicitly.
@@ -1542,7 +1578,8 @@ line, `POST /v1/nodes` does not make one (400), `POST /v1/tag` counts it
 as refused, and edges from it are neither added nor retracted (403).
 Records may link to a line, but for `summarizes` (below). The database
 refuses a change to a line's content too (an immutable kind). A leaked
-secret is purged by hand (`schema.md`).
+secret is purged by hand: its line is overwritten, never deleted, since the
+log needs every position (`schema.md`).
 
 ### Summaries
 

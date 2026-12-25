@@ -324,3 +324,19 @@ PREPARING = {**HELD, "may": "prepare", "waits_for": [{**HELD["waits_for"][0], "p
 ])
 def test_what_a_waiting_agent_may_do(task, tool, given, free):
     assert (brain_gate.refusal(task, tool, given) is None) == free
+
+
+@pytest.mark.parametrize("first_waits", [True, False])
+def test_both_ends_of_a_wait_are_retagged_at_once(api, task, wait, first_waits):
+    """One end is written before the other, and the rule on hidden blockers counts only when both are."""
+    word = f"gherkin{first_waits}"
+    ends = [task(f"{word} {n}", token="owner") for n in (1, 2)]
+    wait(*(ends if first_waits else ends[::-1]), token="owner")
+    for change in ({"add": ["own"]}, {"remove": ["own"]}):
+        for dry in (True, False):
+            out = api.ok("POST", "/v1/tag", body={"query": word, "dry_run": dry, **change})
+            assert out["changed"] == 2
+    blocker = ends[1] if first_waits else ends[0]
+    for dry in (True, False):
+        refused = api("POST", "/v1/tag", body={"query": f"task:{blocker['number']}", "add": ["own"], "dry_run": dry})
+        assert refused.status == 400 and "hidden from some" in refused.json()["error"]

@@ -26,3 +26,8 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def direct_opener():
     return build_opener(ProxyHandler({}), _NoRedirect())
+
+
+def static_opener():
+    """For static tokens: through the environment's proxy, which may be the only way out, and to no other address."""
+    return build_opener(_NoRedirect())

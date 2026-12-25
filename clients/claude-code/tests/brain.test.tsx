@@ -67,7 +67,7 @@ const SEARCH = JSON.stringify({
   results: [hit(ID_A, 'memory', 'Ferns like shade'), hit(ID_B, 'note', 'Notes about ferns')],
 })
 
-const record = (title: string, body: string) =>
+const record = (title: string | null, body: string) =>
   JSON.stringify({
     id: ID_A,
     kind: 'memory',
@@ -406,4 +406,15 @@ for (const [command, stdout] of [
 
 test('no toast for a failed add', async ($, on) => {
   expect(await toastsFor($, on, 'brain add memory "x"', { stdout: ADD, isError: true })).toEqual([])
+})
+
+test('a record without a title opens', async ($, on) => {
+  host(on, argv => ({ stdout: argv.includes('search') ? SEARCH : record(null, 'Only a thought.') }))
+  await $.command.run({ ...BY_PERSON, command: 'brain', args: 'thought' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: `r:${ID_A}` })
+  expect(await ui.find({ type: 'Text', text: '(untitled)' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Only a thought.' })).toBeDefined()
+  await ui.unmount()
 })

@@ -90,11 +90,14 @@ def project_name():
     if os.environ.get("BRAIN_PROJECT"):
         return os.environ["BRAIN_PROJECT"]
     try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                             timeout=5, check=True).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+        top, shared = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+            capture_output=True, text=True, timeout=5, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return re.sub(r"[^a-z0-9_-]+", "-", Path(top).name.lower()).strip("-") or None
+    # A linked worktree is its repository, whose .git it shares.
+    folder = Path(shared).parent if Path(shared).name == ".git" else Path(top)
+    return re.sub(r"[^a-z0-9_-]+", "-", folder.name.lower()).strip("-") or None
 
 
 def harness():
@@ -115,7 +118,7 @@ def agent_environment():
 class Client:
     def __init__(self, owner):
         self.login_config = None
-        self.open = urllib.request.urlopen
+        self.open = brain_signin.static_opener().open
         variable = "BRAIN_OWNER_TOKEN_FILE" if owner else "BRAIN_TOKEN_FILE"
         path = os.environ.get(variable)
         if owner:
@@ -136,10 +139,17 @@ class Client:
             self.url = os.environ.get("BRAIN_URL", "").rstrip("/")
             if not self.url:
                 sys.exit("brain: BRAIN_URL is not set")
+            if not self.url.lower().startswith(("http://", "https://")):
+                sys.exit(f"brain: BRAIN_URL is not an address with http:// or https://: {self.url}")
             try:
                 self.token = Path(path).read_text().strip()
             except OSError as error:
                 sys.exit(f"brain: cannot read the token in {path}: {error.strerror}")
+            except UnicodeDecodeError:
+                sys.exit(f"brain: {path} holds no token: it is not text")
+            # What no header can carry; http.client would show the token in its refusal.
+            if re.search(r"[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]", self.token):
+                sys.exit(f"brain: {path} holds more than one line, or a character that no token has")
         else:
             if config is None:
                 sys.exit(f"brain: {variable} is not set; configure `brain login` to use a provider sign-in")
@@ -165,8 +175,18 @@ class Client:
             request.add_header("Content-Type", "application/json")
         try:
             with self.open(request, timeout=60) as response:
-                return read(response)
+                try:
+                    return read(response)
+                except ValueError:
+                    changed = "" if method == "GET" else "; what you sent may have been done all the same"
+                    raise BrainError(f"{self.url} gave an answer that is not brain's, or half of one{changed}") from None
         except urllib.error.HTTPError as error:
+            if 300 <= error.code < 400 and error.headers.get("Location"):
+                setting = "the sign-in's publicBaseUrl" if self.login_config else "BRAIN_URL"
+                # Without its query, which can hold a key.
+                there = urllib.parse.urlsplit(urllib.parse.urljoin(url, error.headers["Location"]))
+                raise BrainError(f"{self.url} redirects to {there.scheme}://{there.netloc.rpartition('@')[2]}{there.path}"
+                                 f" (HTTP {error.code}), where nothing was sent: correct {setting}", error.code) from None
             try:
                 payload = json.load(error)
             except (ValueError, OSError, http.client.HTTPException):
@@ -188,7 +208,22 @@ class Client:
         if ":" in ref:
             scheme, value = ref.split(":", 1)
             return self.call("GET", "/v1/resolve", {"scheme": scheme, "value": value})["id"]
-        return ref
+        # Into an address: an id needs no quoting, and a title given for one is then refused as no id.
+        return urllib.parse.quote(ref, safe="")
+
+
+def clean(text):
+    """TEXT for a terminal, which would obey the control characters in a record."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "\ufffd", text.replace("\r\n", "\n"))
+
+
+def say(text, **where):
+    print(clean(text), **where)
+
+
+def may_be_done(error):
+    """Whether a write may have been done though it failed: no answer, or one of a gateway or a broken service."""
+    return error.status is None or error.status >= 500
 
 
 def call_again(client, method, path, body):
@@ -236,22 +271,27 @@ def then_next(out):
 
 
 def read_body(args):
-    if args.body_file:
-        return sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_text()
-    return args.body
+    if args.body_file is None:
+        return args.body
+    try:
+        return sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_bytes().decode()
+    except OSError as error:
+        raise BrainError(f"cannot read the text in {args.body_file!r}: {error.strerror}") from None
+    except UnicodeDecodeError:
+        raise BrainError(f"the text in {args.body_file!r} is not UTF-8") from None
 
 
 def page_options(args):
     """What --html and --source ask for, as the fields of a write."""
     fields = {}
-    if args.html:
+    if args.html is not None:
         try:
             fields["html"] = (sys.stdin.buffer.read() if args.html == "-" else Path(args.html).read_bytes()).decode()
         except OSError as error:
-            sys.exit(f"brain: cannot read {args.html}: {error.strerror}")
+            sys.exit(f"brain: cannot read {args.html!r}: {error.strerror}")
         except UnicodeDecodeError:
             sys.exit("brain: the page is not UTF-8")
-    if args.source:
+    if args.source is not None:
         source = {"url": args.source, "provider": args.provider, "version": args.source_version}
         fields["source"] = {key: value for key, value in source.items() if value is not None}
     elif args.provider or args.source_version:
@@ -271,7 +311,10 @@ def page_bytes(client, nid, revision=None):
 
 
 def parse_props(pairs, props_json):
-    props = json.loads(props_json) if props_json else {}
+    try:
+        props = json.loads(props_json) if props_json else {}
+    except ValueError as error:
+        sys.exit(f"brain: --props-json is not JSON: {error}")
     if not isinstance(props, dict):
         sys.exit("brain: --props-json must be a JSON object")
     for pair in pairs or []:
@@ -281,6 +324,9 @@ def parse_props(pairs, props_json):
         try:
             props[key] = json.loads(value)
         except ValueError:
+            props[key] = value
+        # A version (1.10) or a commit (4511e46) is a text, and not the number it would be as JSON.
+        if isinstance(props[key], float) and json.dumps(props[key]) != value:
             props[key] = value
     return props
 
@@ -344,6 +390,9 @@ def retag_words(words):
         at += 1
     if at < len(words) and words[at] == "--":
         at += 1
+    # Read as a word to search for, it would let a preview change records.
+    if option := next((word for word in words[at:] if re.match("--[a-z]", word)), None):
+        sys.exit(f"brain: {option} goes before the query; to search for it, put it in quotes: '\"{option}\"'")
     body["query"] = " ".join(words[at:])
     if not body["query"] or not (body["add"] or body["remove"]):
         sys.exit("brain: tag takes changes and a query: brain tag +a -b [--dry-run] -- QUERY")
@@ -452,10 +501,17 @@ def task_command(client, args):
         action = body.pop("op")
         if action == "add":
             return client.call("POST", "/v1/tasks", body=body)
-        ref = urllib.parse.quote(body.pop("ref"))
+        ref = body.pop("ref")
         if action == "done":
             body = {"state": "cancelled" if body["cancel"] else "done"}
-        results.append(client.call("PATCH", f"/v1/tasks/{ref}", body=body))
+        try:
+            results.append(client.call("PATCH", f"/v1/tasks/{urllib.parse.quote(ref, safe='')}", body=body))
+        except BrainError as error:
+            if not results:
+                raise
+            done = "\n".join(map(brain_format.task_line, results))
+            raise BrainError(f"{ref}: {error}\nThose named before it are done; leave them out when you try again:\n{done}",
+                             error.status, error.payload) from None
     return results if args.action == "done" else results[0]
 
 
@@ -527,7 +583,7 @@ def show_closing_records(client, args):
         record = client.call("GET", f"/v1/nodes/{client.resolve(ref)}")
         if record["kind"] != "note" or "closing-record" not in record["tags"]:
             raise BrainError(f"{ref} is not a closing record")
-        print(brain_format.node(record), flush=True)
+        say(brain_format.node(record), flush=True)
     raise BrainError("nothing is acknowledged yet, for no list was shown here. When you have read the above:\n"
                      f"{command} --ack {' '.join(args.ack)} --cursor {cursor}")
 
@@ -549,10 +605,11 @@ def catchup_command(client, args):
             cursor = args.cursor or shown
             if not cursor:
                 show_closing_records(client, args)
-            out = [client.call("POST", "/v1/catchup/acknowledged", body={"id": ref, "cursor": cursor})
-                   for ref in args.ack]
-            if not args.json:
-                print("\n".join(f"{brain_format.short_id(record['id'])} acknowledged" for record in out))
+            out = []
+            for ref in args.ack:
+                out.append(client.call("POST", "/v1/catchup/acknowledged", body={"id": ref, "cursor": cursor}))
+                if not args.json:
+                    say(f"{brain_format.short_id(out[-1]['id'])} acknowledged", flush=True)
             return out
     except BrainError as error:
         if error.status == 403:
@@ -568,7 +625,7 @@ def catchup_command(client, args):
     out["more"] = False
     if args.json:
         return out
-    print(brain_format.catchup(out))
+    say(brain_format.catchup(out))
     if args.kind or args.tag:
         print("\nThis is a part of what is new, so it does not count for --seen.")
         return out
@@ -763,7 +820,7 @@ def compress_command(client, args, parser):
     if not redo and not block:
         out = client.call("GET", "/v1/log/blocks")
         if not args.json:
-            print(brain_format.compress_prompt(out["next"]) if out["next"] else "Nothing to compress.")
+            say(brain_format.compress_prompt(out["next"]) if out["next"] else "Nothing to compress.")
         return out
     lo, hi, generation = block_argument(args.redo if redo else args.block, generation=True)
     try:
@@ -783,18 +840,37 @@ def compress_command(client, args, parser):
             json.dump(error.payload, sys.stdout, indent=2, ensure_ascii=False)
             print()
         elif error.payload.get("next"):
-            print(brain_format.compress_prompt(error.payload["next"]))
+            say(brain_format.compress_prompt(error.payload["next"]))
         sys.exit(1)
     if not args.json:
-        print(done + then_next(out))
+        say(done + then_next(out))
     return out
 
 
 def main():
     try:
-        command()
+        try:
+            command()
+        finally:
+            sys.stdout.flush()
     except (BrainError, brain_login.LoginError) as error:
-        sys.exit(f"brain: {error}")
+        sys.exit(f"brain: {clean(str(error))}")
+    except BrokenPipeError:
+        # Whoever read this (head, less) has gone. Not by SIGPIPE's default: that would also end a write
+        # to the service whose connection drops, without a word.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(141)
+
+
+def tasks_listed(client, query, limit):
+    """The first LIMIT tasks, page by page, and whether there are more."""
+    rows, limit = [], max(1, limit)
+    while True:
+        asked = min(200, limit + 1 - len(rows))
+        page = client.call("GET", "/v1/tasks", {**query, "limit": asked, "offset": len(rows)})["tasks"]
+        rows += page
+        if len(page) < asked or len(rows) > limit:
+            return rows[:limit], len(rows) > limit
 
 
 def command():
@@ -894,15 +970,16 @@ def command():
     p.add_argument("--after", help="continue from the previous page's cursor")
 
     def content_options(p, *, creating=False):
-        p.add_argument("--body", help="body text")
-        p.add_argument("--body-file", help="read the body from a file, or - for stdin")
+        text = p.add_mutually_exclusive_group()
+        text.add_argument("--body", help="body text")
+        text.add_argument("--body-file", help="read the body from a file, or - for stdin")
         p.add_argument("--html", metavar="FILE", help="a whole HTML page instead of a body, for a note; - for stdin")
         p.add_argument("--source", metavar="URL", help="with --html: where the page is kept elsewhere, e.g. its"
                        " claude.ai address; brain add with the same URL updates the note that holds it")
         p.add_argument("--provider", help="with --source: who keeps it there (default: the URL's host)")
         p.add_argument("--source-version", metavar="VERSION", help="with --source: its version there")
         p.add_argument("--prop", action="append", metavar="KEY=VALUE",
-                       help="set a property (VALUE is parsed as JSON when it can be)")
+                       help="set a property (VALUE is JSON when it can be; 1.10 or 4511e46 stays a text)")
         p.add_argument("--props-json", help="properties as a JSON object")
         p.add_argument("--id", action="append", dest="ids", metavar="SCHEME:VALUE",
                        help="attach an external identifier (doi:..., url:..., org-id:...)")
@@ -1016,8 +1093,9 @@ def command():
         p.add_argument("--tag", "-t", action="append", dest="tags", help="a tag (repeatable)")
         p.add_argument("--waiting-on", help="who or what it waits on; none clears it")
         p.add_argument("--checklist-source", metavar="REF", help="copy a held note's steps now and on repeat; none detaches it")
-        p.add_argument("--body", help="notes")
-        p.add_argument("--body-file", help="read the notes from a file, or - for stdin")
+        text = p.add_mutually_exclusive_group()
+        text.add_argument("--body", help="notes")
+        text.add_argument("--body-file", help="read the notes from a file, or - for stdin")
 
     task_parser = commands.add_parser("task", help="add or change tasks individually or in a batch")
     actions = task_parser.add_subparsers(dest="action", required=True)
@@ -1129,6 +1207,8 @@ def command():
     args = parser.parse_args(join_cursors(argv))
     if args.command == "catchup" and args.cursor and not args.ack:
         parser.error("--cursor goes with --ack")
+    if args.command == "catchup" and args.seen is not None and (args.kind or args.tag):
+        parser.error("--seen is for everything on the list; --kind and --tag do not go with it")
 
     if args.command == "guide":
         print(GUIDE.read_text())
@@ -1176,13 +1256,13 @@ def command():
             query.update(session=args.session, tag=args.tag)
         out = client.call("GET", f"/v1/{args.command}", query)
         if not args.json:
-            print("\n".join(brain_format.search_lines(out)) if args.command == "search"
+            say("\n".join(brain_format.search_lines(out)) if args.command == "search"
                   else brain_format.results(out["results"]))
     elif args.command == "like":
         out = client.call("GET", f"/v1/nodes/{urllib.parse.quote(args.id, safe='')}/like",
                           {"limit": args.limit, "kind": args.kind, "tag": args.tag})
         if not args.json:
-            print("\n".join(brain_format.like_lines(out)))
+            say("\n".join(brain_format.like_lines(out)))
     elif args.command == "tag":
         if retag is None:
             parser.parse_args(["tag", "--help"])
@@ -1196,7 +1276,7 @@ def command():
         out = client.call("GET", "/v1/wake", {"lines": args.lines, "project": args.project or project_name(),
                                               "max_bytes": WAKE_BYTES if args.max_bytes is None else args.max_bytes})
         if not args.json:
-            print(brain_format.wake(out, args.max_bytes))
+            say(brain_format.wake(out, args.max_bytes))
     elif args.command == "zoom":
         query = {}
         if args.block is not None:
@@ -1204,11 +1284,11 @@ def command():
             query = {"lo": lo, "hi": hi}
         out = client.call("GET", "/v1/log/zoom", query)
         if not args.json:
-            print(brain_format.zoom(out))
+            say(brain_format.zoom(out))
     elif args.command == "recall":
         out = client.call("GET", "/v1/log/recall", {"q": args.regex})
         if not args.json:
-            print(brain_format.recall(out))
+            say(brain_format.recall(out))
     elif args.command == "remember":
         body = {"text": stdin_text(remember, args.line), "about": args.about or [], "project": project_name(),
                 "harness": harness(), "client_id": str(uuid.uuid4()) if args.client_id is None else args.client_id, "at": args.at}
@@ -1220,7 +1300,7 @@ def command():
     elif args.command == "decks":
         out = client.call("GET", "/v1/decks")
         if not args.json:
-            print(brain_format.decks(out["decks"]))
+            say(brain_format.decks(out["decks"]))
     elif args.command == "deck":
         action, *refs = args.words
         if action in ("add", "remove"):
@@ -1238,32 +1318,32 @@ def command():
         else:
             out = card_pages(client, f"/v1/decks/{urllib.parse.quote(action, safe='')}")
             if not args.json:
-                print(brain_format.deck(out))
+                say(brain_format.deck(out))
     elif args.command == "due":
         out = client.call("GET", "/v1/due", {"deck": args.deck, "limit": args.limit, "new": args.new, "tz": args.tz})
         if not args.json:
-            print(brain_format.due(out))
+            say(brain_format.due(out))
     elif args.command == "decks-from-props":
         out = decks_from_props(client, args.dry_run)
         if not args.json:
-            print(decks_from_props_text(out))
+            say(decks_from_props_text(out))
     elif args.command == "reviews":
         out = client.call("GET", "/v1/reviews", {"after": args.after, "card": args.card, "limit": args.limit})
         if not args.json:
-            print(brain_format.reviews(out["reviews"]))
+            say(brain_format.reviews(out["reviews"]))
             print(f"cursor {out['cursor']}", file=sys.stderr)
     elif args.command == "item":
         ref = urllib.parse.quote(args.ref, safe="")
         out = client.call("GET", f"/v1/items/{ref}", {"limit": args.limit, "after": args.after})
         if not args.json:
-            print(brain_format.item(out))
+            say(brain_format.item(out))
     elif args.command == "show":
         nid = client.resolve(args.ref)
         out = client.call("GET", f"/v1/nodes/{nid}")
         if args.history:
             out["history"] = client.call("GET", f"/v1/nodes/{nid}/history")["revisions"]
         if not args.json:
-            print(brain_format.node(out, out.get("history", ())))
+            say(brain_format.node(out, out.get("history", ())))
     elif args.command == "add":
         try:
             links = json.loads(args.links_json) if args.links_json is not None else []
@@ -1296,7 +1376,7 @@ def command():
             del body["body"]
         out = client.call("POST", "/v1/nodes", body={**body, **page})
         if not args.json:
-            print(brain_format.results([out]) + brain_format.inherited_tags(out)
+            say(brain_format.results([out]) + brain_format.inherited_tags(out)
                   + (f"\n  {out['imported']}, revision {out['revision']}" if out.get("imported") else ""))
     elif args.command == "cat":
         node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
@@ -1304,15 +1384,18 @@ def command():
             sys.exit(file_note(node))
         if node["body"] is None:
             sys.exit(f"brain: {node['id']} has no body")
-        sys.stdout.buffer.write(page_bytes(client, node["id"], node["revision"]) if is_page(node) and not args.text
-                                else node["body"].encode())
+        data = page_bytes(client, node["id"], node["revision"]) if is_page(node) and not args.text else node["body"].encode()
+        sys.stdout.buffer.write(clean(data.decode(errors="replace")).encode() if sys.stdout.isatty() else data)
         sys.stdout.flush()
         return
     elif args.command == "page":
         node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
         data = page_bytes(client, node["id"], args.revision)
         if args.output:
-            Path(args.output).write_bytes(data)
+            try:
+                Path(args.output).write_bytes(data)
+            except OSError as error:
+                sys.exit(f"brain: cannot write {args.output}: {error.strerror}")
             return
         # In a directory only the user can read, left there: the browser opens it in its own time.
         path = Path(tempfile.mkdtemp(prefix="brain-page-")) / "page.html"
@@ -1335,7 +1418,7 @@ def command():
             out = client.call("POST", "/v1/nodes", body={"kind": "note", "title": " ".join(args.title),
                                                          "body": text, "tags": note_tags(args)})
         except BrainError as error:
-            if error.status is None:
+            if may_be_done(error):
                 sys.exit(f"brain: {error}\n{unsure}")
             hint = ("\nbrain: a private note needs the owner token: brain --owner new ..."
                     if error.status == 403 and not args.owner else "")
@@ -1345,7 +1428,7 @@ def command():
             raise
         discard(path)
         if not args.json:
-            print(brain_format.results([out]))
+            say(brain_format.results([out]))
     elif args.command == "edit" and all(value is None or value is False for key, value in vars(args).items()
                                         if key not in ("json", "owner", "command", "ref")):
         command = editor()
@@ -1357,6 +1440,8 @@ def command():
         page = is_page(node)
         before = page_bytes(client, node["id"], node["revision"]).decode() if page else node["body"] or ""
         text, path = edit_text(command, before, "page.html" if page else "note.md")
+        unsure = (f"brain: your text may not have been saved, or may have been: look with brain show {args.ref}"
+                  f" before sending it again; it is in {path}")
         if text == before:
             discard(path)
             print("unchanged: nothing was sent")
@@ -1368,13 +1453,14 @@ def command():
             if error.status == 409:
                 sys.exit(f"brain: {error}\nbrain: the record changed meanwhile, so nothing was saved;"
                          f" your text is in {path}")
-            sys.exit(f"brain: {error}\nbrain: nothing was saved; your text is in {path}")
+            sys.exit(f"brain: {error}\n" + (unsure if may_be_done(error)
+                                            else f"brain: nothing was saved; your text is in {path}"))
         except BaseException:
-            print(f"brain: nothing was saved; your text is in {path}", file=sys.stderr)
+            print(unsure, file=sys.stderr)
             raise
         discard(path)
         if not args.json:
-            print(f"{brain_format.results([out])}  (revision {out['revision']})")
+            say(f"{brain_format.results([out])}  (revision {out['revision']})")
     elif args.command == "edit":
         nid = client.resolve(args.ref)
         body = {}
@@ -1399,7 +1485,7 @@ def command():
             body["expect_revision"] = args.expect_revision
         out = client.call("PATCH", f"/v1/nodes/{nid}", body=body)
         if not args.json:
-            print(f"{brain_format.results([out])}  (revision {out['revision']})")
+            say(f"{brain_format.results([out])}  (revision {out['revision']})")
     elif args.command == "link":
         body = {"src": client.resolve(args.src), "type": args.type, "dst": client.resolve(args.dst),
                 "key": args.key, "confidence": args.confidence, "method": args.method}
@@ -1413,7 +1499,7 @@ def command():
             sys.exit(1)
         return
     elif args.command == "unlink":
-        out = client.call("POST", f"/v1/edges/{args.edge}/retract")
+        out = client.call("POST", f"/v1/edges/{urllib.parse.quote(args.edge, safe='')}/retract")
         if not args.json:
             print(f"retracted edge {out['id']}")
     elif args.command == "journal" and args.action == "add":
@@ -1427,25 +1513,25 @@ def command():
             body["occurred_at"] = args.occurred
         out = client.call("POST", "/v1/journal", body=body)
         if not args.json:
-            print(brain_format.results([out]))
+            say(brain_format.results([out]))
     elif args.command == "journal":
         out = client.call("GET", "/v1/journal", {"date": args.date, "to": args.to, "tz": args.tz,
                                                   "limit": args.limit, "after": args.after})
         if not args.json:
-            print(brain_format.journal(out))
+            say(brain_format.journal(out))
     elif args.command == "task" and args.action == "batch":
         out = task_batch(client, args, task_parser)
         if not args.json:
-            print(brain_format.task_batch(out))
+            say(brain_format.task_batch(out))
     elif args.command == "task" and args.action in ("wait", "unwait", "go-ahead"):
         out = wait_command(client, args)
         if not args.json:
-            print(brain_format.task_line(out))
+            say(brain_format.task_line(out))
     elif args.command == "task" and args.action == "tree":
         only = fetch_task(client, args.ref) if args.ref else None
         out = client.call("GET", "/v1/tasks/waits")
         if not args.json:
-            print(brain_format.tree(out["tasks"], only and only["id"])
+            say(brain_format.tree(out["tasks"], only and only["id"])
                   or (f"{only['title']} waits for nothing, and nothing waits for it" if only
                       else "no task waits for another"))
     elif args.command == "task" and args.action == "ready":
@@ -1455,29 +1541,32 @@ def command():
                       ensure_ascii=False)
             print()
         else:
-            print(f"{out['title']} {brain_format.waits(out) or 'may start'}")
+            say(f"{out['title']} {brain_format.waits(out) or 'may start'}")
         sys.exit(0 if out["may"] == "go" or out["may"] == "prepare" and args.prepare else 3)
     elif args.command == "task":
         out = task_command(client, args)
         if args.action == "set" and args.delete and out["deleted_at"]:
             out["deleted"] = True
             if not args.json:
-                print(f"deleted task:{out['number']}  {out['title']}")
+                say(f"deleted task:{out['number']}  {out['title']}")
         elif not args.json:
-            print("\n".join(brain_format.task_line(t) + "".join(f"\n  clash on {c['field']}: was {c['was']!r}"
+            say("\n".join(brain_format.task_line(t) + "".join(f"\n  clash on {c['field']}: was {c['was']!r}"
                                                                for c in t.get("clashes", ()))
                             for t in (out if isinstance(out, list) else [out])))
     elif args.command == "tasks":
-        out = client.call("GET", "/v1/tasks", {"state": args.state, "tag": args.tag,
-                                                "q": " ".join(args.query) or None, "limit": args.limit})
+        rows, more = tasks_listed(client, {"state": args.state, "tag": args.tag, "q": " ".join(args.query) or None},
+                                  args.limit)
+        out = {"tasks": rows}
         if not args.json:
-            print(brain_format.tasks(out["tasks"]))
+            say(brain_format.tasks(rows))
+        if more:
+            print(f"There are more than these {len(rows)}: -n N lists N", file=sys.stderr)
     elif args.command == "agenda":
         project = not args.json if args.projections is None else args.projections
         out = client.call("GET", "/v1/agenda", {"from": args.start, "days": args.days, "tag": args.tag,
                                                 "projections": "1" if project else None})
         if not args.json:
-            print(brain_format.agenda(out))
+            say(brain_format.agenda(out))
     elif args.command == "changes":
         cursor = args.after
         while True:
@@ -1488,16 +1577,15 @@ def command():
                     print(json.dumps(change, ensure_ascii=False, default=str), flush=True)
                 elif "node" in change:
                     node = change["node"]
-                    print(f"{change['cursor']} {change['op']:<9} {node['kind']:<9} "
+                    say(f"{change['cursor']} {change['op']:<9} {node['kind']:<9} "
                           f"{brain_format.record_ref(node)} {node['title'] or '(untitled)'}", flush=True)
                 else:
                     edge = change["edge"]
-                    print(f"{change['cursor']} {change['op']:<9} edge      {brain_format.short_id(edge['src'])} "
+                    say(f"{change['cursor']} {change['op']:<9} edge      {brain_format.short_id(edge['src'])} "
                           f"{edge['type']} {brain_format.short_id(edge['dst'])}", flush=True)
             cursor = out["cursor"]
             if not args.follow:
-                if not args.json:
-                    print(f"cursor {cursor}", file=sys.stderr)
+                print(f"cursor {cursor}", file=sys.stderr)
                 return
     elif args.command == "catchup":
         out = catchup_command(client, args)
@@ -1527,13 +1615,19 @@ def command():
         if args.output:
             target = Path(args.output)
             partial = target.with_name(f".{target.name}.partial")
-            partial.write_text(text)
-            partial.replace(target)
+            try:
+                partial.write_text(text)
+                partial.replace(target)
+            except OSError as error:
+                sys.exit(f"brain: cannot write {target}: {error.strerror}")
         else:
             print(text)
         return
     elif args.command == "import-nodes":
-        export = json.loads(args.export.read_text())
+        try:
+            export = json.loads(args.export.read_text())
+        except (OSError, ValueError) as error:
+            sys.exit(f"brain: cannot read the export {args.export}: {error}")
         if brain_nodes_import.run(client, BrainError, export, args.tags, args.apply, args.rate_kib * 1024,
                                   args.flashcards, source_host=args.source_host):
             sys.exit(1)

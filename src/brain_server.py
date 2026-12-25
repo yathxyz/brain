@@ -9,7 +9,7 @@ the database enforces them with row-level security and triggers
 (migrations/006-tags.sql). The service applies pending migrations and creates
 its tokens' actors at startup.
 
-Configuration is one JSON file (argv[1]), written by modules/brain.nix.
+Configuration is one JSON file (argv[1]), written by nix/server.nix.
 """
 
 import base64
@@ -111,6 +111,9 @@ MEANING = {}
 # and the constant of reciprocal rank fusion, as in its paper.
 NEAREST = 50
 FUSION = 60
+# A search that finds nothing by all its words, nor by meaning, takes the
+# records that hold at least this share of them (docs/schema.md: measured).
+SOME_WORDS = 0.5
 TASK_NUMBER = "CASE WHEN n.kind = 'task' THEN task_id(n.id) END AS number"
 NODE_METADATA = f"""
     n.id, n.kind, n.title, n.trust::text AS trust,
@@ -359,7 +362,10 @@ def load_callers(config):
     with connect(config) as conn, conn.transaction(), conn.cursor() as cur:
         set_context(cur, config, SYSTEM_ACTOR, hiding_tags(config), "owner", "brain-startup")
         for label, token in config["tokens"].items():
-            secret = Path(token["file"]).read_text().strip()
+            try:
+                secret = Path(token["file"]).read_text().strip()
+            except OSError as error:
+                raise SystemExit(f"token {label}: cannot read {token['file']}: {error.strerror}") from None
             if len(secret) < 32:
                 raise SystemExit(f"token {label}: shorter than 32 characters")
             digest = hashlib.sha256(secret.encode()).digest()
@@ -658,13 +664,21 @@ def check_content(node, *, previous_file_props=None, creating=False, journal_wri
         reject_secret(field, text)
 
 
-def similar_memories(cur, title):
+def write_each(cur, statement, ids, *params):
+    """Run STATEMENT, which takes PARAMS and an id, for each of IDS in their order. One statement for all would
+    write them as they lie on the disk, and that order, which the change feed tells, follows from the hidden records
+    between them."""
+    cur.executemany(statement, [(*params, nid) for nid in sorted(ids)])
+
+
+def similar_memories(cur, title, but=()):
+    """The live memories whose title is close to TITLE, but for the ids in BUT."""
     cur.execute("SELECT set_config('pg_trgm.similarity_threshold', %s, true)", (str(DUPLICATE_SIMILARITY),))
     cur.execute(
         "SELECT id, title, trust::text AS trust, round(similarity(title, %s)::numeric, 2) AS similarity"
-        " FROM node WHERE kind = 'memory' AND deleted_at IS NULL AND title %% %s"
-        " ORDER BY similarity DESC LIMIT 5",
-        (title, title),
+        " FROM node WHERE kind = 'memory' AND deleted_at IS NULL AND title %% %s AND id <> ALL (%s::uuid[])"
+        " ORDER BY similarity DESC, id LIMIT 5",
+        (title, title, list(but)),
     )
     return cur.fetchall()
 
@@ -1071,7 +1085,9 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
     if body.get("kind") == "note" and names_org_id(body.get("identifiers")):
         raise Fail(400, ORG_ID_IS_PROJECTED)
     if body.get("kind") == "memory" and isinstance(body.get("title"), str) and not flag_field(body, "force"):
-        similar = similar_memories(cur, body["title"])
+        replaced = [ref for outgoing, ref, fields in link_fields(body.get("links") or [], batch=batch)
+                    if outgoing and fields[0] == "supersedes"]
+        similar = similar_memories(cur, body["title"], [row["id"] for row in live_edge_ends(cur, replaced).values()])
         if similar:
             raise Fail(409, "similar memories exist: edit one of them, link the new one with "
                        "supersedes, or add it with force if it is a distinct fact",
@@ -1748,10 +1764,11 @@ def compress(cur, caller, query, body):
             raise refused(cur, f"#{lo}-{hi} is already settled")
         return {**node_details(cur, caller, block), "existing": True, **log_state(cur)}
     if width == 2:
-        cur.execute("SELECT id FROM node WHERE kind = 'line' AND (props->>'pos')::int IN (%s, %s)", (lo, lo + 1))
+        cur.execute("SELECT id FROM node WHERE kind = 'line' AND (props->>'pos')::int IN (%s, %s) ORDER BY id",
+                    (lo, lo + 1))
     else:
-        cur.execute("SELECT live_id AS id FROM log_block WHERE width = %s AND lo IN (%s, %s) AND live_id IS NOT NULL",
-                    (half, lo, lo + half))
+        cur.execute("SELECT live_id AS id FROM log_block WHERE width = %s AND lo IN (%s, %s) AND live_id IS NOT NULL"
+                    " ORDER BY id", (half, lo, lo + half))
     halves = [r["id"] for r in cur.fetchall()]
     if len(halves) != 2:
         raise refused(cur, f"#{lo}-{hi} is not ready: its halves are not compressed yet")
@@ -1789,9 +1806,9 @@ def redo(cur, caller, query, body):
     widths = [width << level for level in range(64) if width << level < 1 << 63]
     los = [lo - lo % w for w in widths]
     cur.execute("SELECT live_id FROM log_block WHERE (width, lo) IN (SELECT * FROM unnest(%s::bigint[], %s::bigint[]))"
-                " AND live_id IS NOT NULL", (widths, los))
+                " AND live_id IS NOT NULL ORDER BY live_id", (widths, los))
     dropped = [r["live_id"] for r in cur.fetchall()]
-    cur.execute("UPDATE node SET deleted_at = now() WHERE id = ANY(%s::uuid[])", (dropped,))
+    write_each(cur, "UPDATE node SET deleted_at = now() WHERE id = %s", dropped)
     cur.execute("UPDATE log_block SET generation = generation + 1, live_id = NULL"
                 " WHERE (width, lo) IN (SELECT * FROM unnest(%s::bigint[], %s::bigint[]))", (widths, los))
     return {"dropped": len(dropped), **log_state(cur)}
@@ -2321,7 +2338,18 @@ def save_zotero_item(cur, caller, query, body):
         raise Fail(413, "an atomic Zotero save takes at most 500 parts")
 
     def claimed(scheme, value):
-        cur.execute("SELECT node_id FROM identifier WHERE scheme = %s AND value = %s", (scheme, value))
+        cur.execute("SELECT n.id, n.kind, n.deleted_at FROM identifier i JOIN node n ON n.id = i.node_id"
+                    " WHERE i.scheme = %s AND i.value = %s", (scheme, value))
+        return cur.fetchone()
+
+    def referred(field):
+        """The reference that says this address or DOI, but not in the identifier asked for."""
+        same = "props->>'URL' = %(value)s"
+        if field == "DOI":  # the same in any case
+            same = ("(lower(props->>'DOI') = lower(%(value)s) OR id IN (SELECT node_id FROM identifier"
+                    " WHERE scheme = 'doi' AND lower(value) = lower(%(value)s)))")
+        cur.execute(f"SELECT id, kind, deleted_at FROM node WHERE kind = 'reference' AND {same}"
+                    " ORDER BY deleted_at IS NOT NULL, id LIMIT 1", {"value": props[field]})
         return cur.fetchone()
 
     identifiers = []
@@ -2330,10 +2358,16 @@ def save_zotero_item(cur, caller, query, body):
         if value:
             if scheme == "doi":
                 value = value.lower()
-            existing = claimed(scheme, value)
+            holder = claimed(scheme, value)
+            existing = holder
+            if holder and holder["kind"] != "reference" or scheme == "doi" and not holder:
+                existing = referred(field)
+            if existing and existing["deleted_at"]:
+                raise Fail(409, f"reference {existing['id']}, which holds this {scheme}, was deleted: restore it")
             if existing:
-                return {"id": existing["node_id"], "created": False, "parts": []}
-            identifiers.append({"scheme": scheme, "value": value})
+                return {"id": existing["id"], "created": False, "parts": []}
+            if not holder:
+                identifiers.append({"scheme": scheme, "value": value})
     for suffix in ("", *"abcdefghijklmnopqrstuvwxyz"):
         key = base + suffix
         if not claimed("citekey", key):
@@ -2400,7 +2434,11 @@ def import_session(cur, caller, query, body):
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         raise Fail(400, "messages must be a list of objects")
 
-    cur.execute("SELECT i.node_id, n.tags, n.kind FROM identifier i JOIN node n ON n.id = i.node_id"
+    if title:
+        # The log's own title. The session's may be the owner's, and changes only when this one does.
+        props["log_title"] = title
+    cur.execute("SELECT i.node_id, n.tags, n.kind, n.title, n.deleted_at, n.props->>'log_title' AS log_title"
+                " FROM identifier i JOIN node n ON n.id = i.node_id"
                 " WHERE i.scheme = %s AND i.value = %s FOR UPDATE OF n", (f"{harness}-session", sid))
     row = cur.fetchone()
     if row is None:
@@ -2413,6 +2451,11 @@ def import_session(cur, caller, query, body):
         if row["kind"] != "session":
             raise Fail(409, f"{harness}-session:{sid} names a {row['kind']}, not a session")
         session = row["node_id"]
+        if row["deleted_at"]:
+            return {"session": str(session), "added": 0, "present": 0, "deleted": True}
+        if title is None or row["log_title"] in (None, title):
+            # Of a session from before log_title nobody knows whose its title is.
+            title = row["title"]
         # What is said later in a session is kept as the session is.
         tags = sorted({*tags, *row["tags"]})
         cur.execute(
@@ -2623,7 +2666,7 @@ def project_notes(cur, caller, query, body):
             above = records[above]["parent"]
 
     cur.execute(
-        "SELECT i.value, n.id, n.kind, n.props FROM identifier i JOIN node n ON n.id = i.node_id"
+        "SELECT i.value, n.id, n.kind, n.props, n.tags FROM identifier i JOIN node n ON n.id = i.node_id"
         " WHERE i.scheme = 'org-id' AND i.value = ANY(%s)",
         (list(records),),
     )
@@ -2651,6 +2694,9 @@ def project_notes(cur, caller, query, body):
             props["links"] = sorted(names[oid])
         if oid in known:
             nid = known[oid]["id"]
+            if sources != [path]:
+                # Another file holds the note too, and may be the one that hides it.
+                record["tags"] = sorted({*record["tags"], *(tag for tag in known[oid]["tags"] if tag in HIDING)})
             cur.execute(
                 "UPDATE node SET title = %s, body = NULL, props = %s, tags = %s, trust = %s, deleted_at = NULL"
                 " WHERE id = %s",
@@ -2677,15 +2723,16 @@ def project_notes(cur, caller, query, body):
 
     # Notes this path listed before and does not now: the path goes, and with the last path the note.
     cur.execute(
-        "WITH old AS (SELECT id, deleted_at FROM node WHERE kind = 'note' AND props @> %s"
-        "  AND NOT (id = ANY(%s::uuid[])) FOR UPDATE)"
-        " UPDATE node n SET props = jsonb_set(n.props, '{sources}', (n.props->'sources') - %s::text),"
-        "  deleted_at = CASE WHEN (n.props->'sources') - %s::text = '[]' THEN coalesce(n.deleted_at, now())"
-        "               ELSE n.deleted_at END"
-        " FROM old WHERE n.id = old.id RETURNING old.deleted_at IS NULL AND n.deleted_at IS NOT NULL AS gone",
-        (Jsonb({"sources": [path]}), mine, path, path),
+        "SELECT id, deleted_at IS NULL AND (props->'sources') - %s::text = '[]' AS gone FROM node"
+        " WHERE kind = 'note' AND props @> %s AND NOT (id = ANY(%s::uuid[])) FOR UPDATE",
+        (path, Jsonb({"sources": [path]}), mine),
     )
-    deleted = sum(row["gone"] for row in cur.fetchall())
+    left = cur.fetchall()
+    deleted = sum(row["gone"] for row in left)
+    write_each(
+        cur, "UPDATE node SET props = jsonb_set(props, '{sources}', (props->'sources') - %s::text),"
+        " deleted_at = CASE WHEN (props->'sources') - %s::text = '[]' THEN coalesce(deleted_at, now()) ELSE deleted_at END"
+        " WHERE id = %s", (row["id"] for row in left), path, path)
 
     wanted = set()
     for oid, nid in nodes.items():
@@ -2702,14 +2749,14 @@ def project_notes(cur, caller, query, body):
         (PROJECTION, mine, mine),
     )
     stale = [row["id"] for row in cur.fetchall() if (row["src"], row["dst"], row["type"]) not in wanted]
-    cur.execute("UPDATE edge SET retracted_at = now() WHERE id = ANY(%s::uuid[])", (stale,))
+    write_each(cur, "UPDATE edge SET retracted_at = now() WHERE id = %s", stale)
     linked = sum(link_once(cur, *edge) for edge in sorted(wanted, key=str))
 
     # Notes that were already linking to an id this file brings.
     for oid in created:
         cur.execute(
             "SELECT id FROM node WHERE kind = 'note' AND deleted_at IS NULL AND props @> %s"
-            " AND NOT (id = ANY(%s::uuid[]))",
+            " AND NOT (id = ANY(%s::uuid[])) ORDER BY id",
             (Jsonb({"links": [f"org-id:{oid}"]}), mine),
         )
         linked += sum(link_once(cur, row["id"], nodes[oid], "links_to") for row in cur.fetchall())
@@ -2755,6 +2802,11 @@ def matching(query, text, parse=brain_query.parse):
     return clauses, params, words
 
 
+# The start of a record's body where it holds the query q.
+HEADLINE = ("CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
+            " 'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet")
+
+
 def found_columns(mcp=False):
     return (f"n.id, n.kind, n.title, {MCP_TAGS + ', n.revision' if mcp else 'n.tags'}, n.trust::text AS trust,"
             f" n.updated_at, {TASK_NUMBER}")
@@ -2786,18 +2838,53 @@ def near_rows(cur, nearest, ids, mcp=False):
     return rows
 
 
+def holding(cur, words, clauses, params, limit, mcp=False):
+    """The records that hold WORDS, a full-text query, best first."""
+    cur.execute(
+        f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank, {HEADLINE}"
+        " FROM node n, websearch_to_tsquery('english', %s) q"
+        f" WHERE {' AND '.join(clauses)}"
+        " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
+        (words, *params, limit),
+    )
+    return cur.fetchall()
+
+
+def holding_some(cur, words, clauses, params, limit, mcp=False):
+    """The records that hold SOME_WORDS of WORDS (a list), among those
+    CLAUSES admit: those that hold more of them first. Words that a full-text
+    search passes over (the, how) do not count, and the forms of one word
+    count once."""
+    cur.execute("SELECT array_agg(DISTINCT q::text) AS asked FROM unnest(%s::text[]) word,"
+                " websearch_to_tsquery('english', word) q WHERE numnode(q) > 0", (words,))
+    asked = cur.fetchone()["asked"] or []
+    if len(asked) < 3:
+        return []  # one word of two says too little
+    cur.execute(
+        f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank, {HEADLINE}"
+        " FROM node n, CAST(%s AS tsquery) q, LATERAL"
+        "  (SELECT count(*) AS words FROM unnest(%s::tsquery[]) word WHERE n.search @@ word) held"
+        f" WHERE n.search @@ q AND held.words >= %s AND {' AND '.join(clauses)}"
+        " ORDER BY held.words DESC, rank DESC, n.updated_at DESC, n.id LIMIT %s",
+        (" | ".join(f"({q})" for q in asked), asked, SOME_WORDS * len(asked), *params, limit),
+    )
+    return cur.fetchall()
+
+
 def search(cur, caller, query, body, *, mcp=False):
     """GET /v1/search: by words and by meaning, or by one of them (`by`). A
     record that holds the words is never left out for one that is only near
     in meaning: those take the room that is left. The order is that of both
-    rankings together, by reciprocal rank fusion."""
+    rankings together, by reciprocal rank fusion. When there are neither,
+    records that hold some of the words stand in."""
     by, text, limit = query.get("by", ["both"])[0], query.get("q", [""])[0], limit_param(query)
     if by not in ("both", "words", "meaning"):
         raise Fail(400, "by must be both, words or meaning")
+    text = brain_query.prose(text)
     clauses, params, words = matching(query, text)
-    rows, nearest, state = [], {}, "none" if MEANING else "off"
+    near_clauses, near_params, asked = matching(query, text, brain_query.parse_meaning)
+    rows, held, nearest, state = [], "words", {}, "none" if MEANING else "off"
     if by != "words":
-        near_clauses, near_params, asked = matching(query, text, brain_query.parse_meaning)
         if by == "meaning" and not asked:
             raise Fail(400, "a search by meaning needs words to look for the meaning of")
         if by == "meaning" and not MEANING:
@@ -2811,17 +2898,11 @@ def search(cur, caller, query, body, *, mcp=False):
                     raise Fail(503, f"search by meaning is unavailable ({error}); search by words works") from None
                 state = "unavailable"
     if by != "meaning":
-        cur.execute(
-            f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank,"
-            " CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
-            "   'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet"
-            " FROM node n, websearch_to_tsquery('english', %s) q"
-            f" WHERE {' AND '.join(clauses)}"
-            " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
-            (words, *params, limit),
-        )
-        rows = cur.fetchall()
-    found = {row["id"]: {**row, "by": "words"} for row in rows}
+        rows = holding(cur, words, clauses, params, limit, mcp)
+        if not rows and not nearest and asked:
+            rows = holding_some(cur, brain_query.loose(text), near_clauses, near_params, limit, mcp)
+            held = "some words"
+    found = {row["id"]: {**row, "by": held} for row in rows}
     more = list(islice((nid for nid in nearest if nid not in found), limit - len(found)))
     if more:
         rest = near_rows(cur, nearest, more, mcp)
@@ -2889,15 +2970,15 @@ def retag(cur, caller, query, body):
            "dry_run": flag_field(body, "dry_run") or False}
     if change:
         with cur.connection.transaction(force_rollback=out["dry_run"]):
-            cur.execute(
-                "UPDATE node SET tags = ARRAY(SELECT unnest(tags || %s::text[]) EXCEPT SELECT unnest(%s::text[]))"
-                " WHERE id = ANY(%s::uuid[])",
-                (add, remove, change),
-            )
+            cur.execute("SET CONSTRAINTS task_wait_tags DEFERRED")  # both ends of a wait may be among them
+            write_each(
+                cur, "UPDATE node SET tags = ARRAY(SELECT unnest(tags || %s::text[]) EXCEPT SELECT unnest(%s::text[]))"
+                " WHERE id = %s", change, add, remove)
+            cur.execute("SET CONSTRAINTS task_wait_tags IMMEDIATE")
     return out
 
 
-TITLE_WORDS = 8
+TITLE_WORDS = 100
 
 
 def titles(cur, caller, query, body):
@@ -2905,7 +2986,7 @@ def titles(cur, caller, query, body):
     of q is in the title, or every word is in one alias, in any order and
     whatever the case. A name that starts with q comes first, then shorter
     names; without q, the nodes changed last."""
-    words = query.get("q", [""])[0].split()[:TITLE_WORDS]
+    words = unicodedata.normalize("NFC", query.get("q", [""])[0]).split()[:TITLE_WORDS]
     quote = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
     clauses, params = ["n.title IS NOT NULL"], []
     filters(query, clauses, params)
@@ -2949,23 +3030,24 @@ def recent(cur, caller, query, body):
         "SELECT n.id, n.kind, n.title, n.tags, n.trust::text AS trust,"
         f" n.updated_at, n.revision, n.created_in, {TASK_NUMBER}"
         f" FROM node n WHERE {' AND '.join(clauses)}"
-        " ORDER BY n.updated_at DESC LIMIT %s",
+        " ORDER BY n.updated_at DESC, n.id LIMIT %s",
         (*params, limit_param(query)),
     )
     return {"results": cur.fetchall()}
 
 
 # A memory the owner pinned is a rule: it heads the wake, and only the
-# owner's supersedes edge hides it.
+# owner's supersedes edge hides it. A deleted memory replaces none.
 PINNED = "coalesce(n.trust = 'owner' AND n.props->'pinned' = 'true'::jsonb, false)"
 WAKE_LIVE = (
     "n.kind = 'memory' AND n.deleted_at IS NULL AND NOT EXISTS ("
-    " SELECT 1 FROM edge e WHERE e.dst = n.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
+    " SELECT 1 FROM edge e JOIN node newer ON newer.id = e.src AND newer.deleted_at IS NULL"
+    " WHERE e.dst = n.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
     f"  AND (e.trust = 'owner' OR NOT {PINNED}))"
 )
 WAKE_ROWS = (
     "SELECT id, title, trust, project, dated, pinned, rank FROM ("
-    " SELECT *, row_number() OVER (ORDER BY pinned DESC, here DESC, updated_at DESC) AS rank FROM ("
+    " SELECT *, row_number() OVER (ORDER BY pinned DESC, here DESC, updated_at DESC, id) AS rank FROM ("
     "  SELECT n.id, n.title, n.trust::text AS trust, n.props->>'project' AS project, n.updated_at,"
     "   coalesce(n.occurred_at, n.created_at) AS dated,"
     f"   {PINNED} AS pinned,"
@@ -3013,7 +3095,7 @@ def wake(cur, caller, query, body):
     total = cur.fetchone()["total"]
     if with_log:
         return log_wake(cur, lines, max_bytes, project, total)
-    cur.execute(WAKE_ROWS.format(which="rank <= %s ORDER BY pinned DESC, dated"), (project, lines))
+    cur.execute(WAKE_ROWS.format(which="rank <= %s ORDER BY pinned DESC, dated, id"), (project, lines))
     return {"total": total, "memories": cur.fetchall(), "hiding": cleared_hiding(caller)}
 
 
@@ -3030,7 +3112,7 @@ def log_wake(cur, lines, max_bytes, project, total):
     memories go: they are being moved into the log."""
     if lines < 2:
         raise Fail(400, "a wake with the memory log has at least 2 lines: its header and its footer")
-    cur.execute(WAKE_ROWS.format(which="pinned ORDER BY dated"), (project,))
+    cur.execute(WAKE_ROWS.format(which="pinned ORDER BY dated, id"), (project,))
     rules = cur.fetchall()
     cur.execute(WAKE_ROWS.format(which="NOT pinned AND rank <= %s ORDER BY rank"), (project, lines))
     older = cur.fetchall()
@@ -3744,8 +3826,7 @@ def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
     project = query.get("projections") == ["1"]
     clauses, params = ["n.kind = 'task'", "coalesce(n.props->>'state', 'todo') = ANY(%s)"], [list(brain_tasks.OPEN)]
     filters({k: v for k, v in query.items() if k not in ("kind", "session")}, clauses, params)
-    order = " ORDER BY n.id" if columns == MCP_TASK_COLUMNS else ""
-    cur.execute(f"SELECT {columns} {NODE_FROM} WHERE {' AND '.join(clauses)}{order}", params)
+    cur.execute(f"SELECT {columns} {NODE_FROM} WHERE {' AND '.join(clauses)} ORDER BY n.id", params)
     overdue, dated, undated, waiting = [], {}, [], []
     for task in add_waits(cur, caller, cur.fetchall()):
         props = task["props"]
@@ -4179,7 +4260,8 @@ def mcp_tools(caller):
                 "query": {"type": "string", "description": QUERY_HELP},
                 "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session", "summary"})},
                 "by": {"type": "string", "enum": ["both", "words", "meaning"], "default": "both",
-                       "description": "words: only records that hold them. meaning: only nearness in meaning."},
+                       "description": "words: only records that hold them, or, when none holds all, half of three or more. "
+                       "meaning: only nearness in meaning."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
             }},
             "annotations": {"title": "Search brain", **read_only},

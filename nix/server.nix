@@ -1,5 +1,5 @@
 # The brain service and its database, as a NixOS module. It knows nothing of
-# the hosts it runs on: the deployment (computer's modules/brain.nix) says
+# the hosts it runs on: the deployment (example.nix, say) says
 # where it listens, which tokens exist and where their files are, and which
 # backup role may dump the database.
 #
@@ -28,11 +28,11 @@
     actor = {
       kind = lib.mkOption {
         type = lib.types.enum ["person" "agent"];
-        description = "The kind of node the token's writes are attributed to.";
+        description = "Whether a person or an agent writes with the token: the kind of node its writes are attributed to.";
       };
       name = lib.mkOption {
         type = lib.types.str;
-        description = "That node's name.";
+        description = "That node's name. brain makes the node when it starts.";
       };
     };
     clearance = lib.mkOption {
@@ -45,7 +45,11 @@
     };
     trust = lib.mkOption {
       type = lib.types.enum ["external" "agent" "owner"];
-      description = "The most the token's writes are trusted.";
+      description = ''
+        The most the token's writes are trusted: owner for your own token,
+        agent for one your agents use. An agent cannot change or delete what
+        the owner wrote, tasks excepted.
+      '';
     };
   };
 
@@ -55,7 +59,14 @@
       // {
         file = lib.mkOption {
           type = lib.types.str;
-          description = "A file holding the token, readable by the service.";
+          example = "/var/lib/brain-tokens/me";
+          description = ''
+            The path, as a string, of a file holding the token: a secret of at
+            least 32 characters that you make yourself, different for every
+            token. The service reads it as the user brain when it starts, so
+            restart brain.service after a change; it cannot read /home. Keep
+            the file out of the Nix store, which every user can read.
+          '';
         };
         projector = lib.mkOption {
           type = lib.types.bool;
@@ -153,7 +164,12 @@ in {
       address = lib.mkOption {
         type = lib.types.str;
         default = "127.0.0.1";
-        description = "The address the service listens on.";
+        description = ''
+          The address the service listens on. It speaks plain HTTP, tokens
+          included: beyond this host, give it an address in a private network
+          (a VPN) or put a reverse proxy with TLS before it. The module opens
+          no port in the firewall.
+        '';
       };
       port = lib.mkOption {
         type = lib.types.port;
@@ -183,7 +199,16 @@ in {
     tokens = lib.mkOption {
       type = lib.types.attrsOf token;
       default = {};
-      description = "The bearer tokens the service accepts, by label.";
+      example = lib.literalExpression ''
+        {
+          me = {
+            file = "/var/lib/brain-tokens/me";
+            actor = { kind = "person"; name = "Ada"; };
+            trust = "owner";
+          };
+        }
+      '';
+      description = "The bearer tokens the service accepts, by label. With none, nobody gets in.";
     };
     oidc = lib.mkOption {
       type = lib.types.nullOr (lib.types.submodule {
@@ -210,8 +235,10 @@ in {
       enable = lib.mkEnableOption ''
         search by meaning: a small language model on this host
         (brain-embed.service), reached over a Unix socket, that turns the
-        records' text into vectors. No text leaves the host. Without it, or
-        while it is down, search goes by words'';
+        records' text into vectors. No text leaves the host. It takes up to
+        1.5 GB of memory; Nix downloads the model and compiles its server
+        (llama.cpp) on this host, which takes more than 4 GB while it builds.
+        Without it, or while it is down, search goes by words'';
       threads = lib.mkOption {
         type = lib.types.ints.positive;
         default = 2;
@@ -235,7 +262,18 @@ in {
 
   config = lib.mkIf cfg.enable {
     assertions =
-      lib.mapAttrsToList (label: token: {
+      [
+        {
+          assertion = config.services.postgresql.enable -> lib.versionAtLeast config.services.postgresql.package.version "18";
+          message = ''
+            brain needs PostgreSQL 18 or later, and services.postgresql.package is ${config.services.postgresql.package.version}
+            (NixOS chooses it by system.stateVersion). On a host with no database yet, set
+            services.postgresql.package = pkgs.postgresql_18; an existing cluster has to be upgraded first
+            (NixOS manual, "PostgreSQL", "Upgrading").
+          '';
+        }
+      ]
+      ++ lib.mapAttrsToList (label: token: {
         assertion = lib.count lib.id [token.projector token.readOnly token.tasks token.notes token.reviews token.acknowledge] <= 1;
         message = "brain token ${label}: a token has at most one of projector, readOnly, tasks, notes, reviews and acknowledge.";
       })
