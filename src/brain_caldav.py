@@ -66,8 +66,8 @@ COLLECTION = (
     f"      OR (n.props->>'closed')::timestamptz > now() - interval '{CLOSED_DAYS} days')"
 )
 HREF_COLUMNS = (
-    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-uid') AS uid"
-    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-href') AS href_name"
+    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-uid' ORDER BY i.value LIMIT 1) AS uid"
+    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-href' ORDER BY i.value LIMIT 1) AS href_name"
 )
 
 
@@ -531,7 +531,7 @@ def serve(handler, method):
             core.set_context(cur, handler.server.config, caller.actor, caller.clearance, caller.trust,
                              f"caldav:{caller.label}")
             if method in ("PUT", "DELETE"):
-                cur.execute("SELECT brain_change_lock()")
+                core.lock_changes(cur)
             try:
                 if method == "PROPFIND":
                     status, data, headers = *propfind(cur, caller, path, handler.headers.get("Depth", "1"),

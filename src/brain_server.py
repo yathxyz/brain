@@ -87,8 +87,9 @@ RAW_WIDTH = 16
 # What recall prints at most, and how long its search may take.
 RECALL_BYTES = 20000
 RECALL_SECONDS = 5
-# Identifier schemes brain mints itself (migrations/012-task-time-ids.sql, 013-memory-log.sql, 015-memory-tree.sql).
-MINTED_SCHEMES = ("task", "line", "block")
+# Identifier schemes brain mints itself (migrations/012-task-time-ids.sql, 013-memory-log.sql, 015-memory-tree.sql),
+# and the one that names who writes (_configured_caller).
+MINTED_SCHEMES = ("task", "line", "block", "brain-actor")
 CLIENT_ID_LIMIT = 200
 DERIVED_CLIENT_ID = re.compile(r".+:[0-9a-f]{64}", re.DOTALL)
 # The longest a GET /v1/changes may wait for a change, below Handler.timeout.
@@ -182,6 +183,14 @@ def set_context(cur, config, actor, clearance, trust, session):
         " set_config('brain.session', %s, true), set_config('statement_timeout', '30s', true)",
         (str(actor), hiding, [tag for tag in hiding if tag not in clearance], trust, session or ""),
     )
+
+
+def lock_changes(cur):
+    """Take the lock that writers hold from their first write to their commit."""
+    try:
+        cur.execute("SELECT brain_change_lock()")
+    except errors.QueryCanceled:
+        raise Fail(503, "another write is still running, so nothing was written: try again") from None
 
 
 def migrate(config):
@@ -748,13 +757,19 @@ def show(cur, caller, query, body, nid):
     return node_details(cur, fetch_node(cur, find_node(cur, nid)))
 
 
+SHOWN_LINKS = 500
+
+
 def node_details(cur, node):
     nid = node["id"]
     cur.execute(SHOW_IDENTIFIERS + " AND (scheme <> 'task' OR value = %s) ORDER BY scheme, value",
                 (nid, node["number"]))
     node["identifiers"] = cur.fetchall()
-    cur.execute(SHOW_LINKS.format(tags=", n.tags") + " LIMIT 500", (nid,))
-    node["links"] = cur.fetchall()
+    cur.execute(SHOW_LINKS.format(tags=", n.tags") + " LIMIT %s", (nid, SHOWN_LINKS + 1))
+    links = cur.fetchall()
+    node["links"] = links[:SHOWN_LINKS]
+    if len(links) > SHOWN_LINKS:
+        node["more_links"] = True
     if node["kind"] == "task":
         add_waits(cur, [node])
     return node
@@ -850,6 +865,12 @@ def check_explicit_client_id(value, field):
         raise Fail(400, f"{field}: prefix:64 lowercase hex digits is reserved for derived batch client ids")
 
 
+def check_identifier_size(value, name):
+    """The index on identifiers takes no more bytes than this."""
+    if len(value.encode(errors="surrogatepass")) > 2048:
+        raise Fail(400, f"{name} is over 2048 bytes; percent-encode an address or shorten it")
+
+
 def identifier_fields(identifiers):
     if identifiers is None:
         return
@@ -860,6 +881,7 @@ def identifier_fields(identifiers):
             raise Fail(400, "each identifier is an object with scheme and value")
         scheme = text_field(ident, "scheme", 64, True)
         value = text_field(ident, "value", 2048, True)
+        check_identifier_size(value, "value")
         if ":" in scheme:
             raise Fail(400, "an identifier scheme cannot contain ':'")
         if scheme in MINTED_SCHEMES:
@@ -1185,6 +1207,7 @@ def page_source(body):
     if source.keys() - {"url", "provider", "version"}:
         raise Fail(400, "source takes url, provider and version")
     url = text_field(source, "url", 2048, True)
+    check_identifier_size(url, "source.url")
     try:
         host = urlsplit(url).hostname if re.fullmatch(r"https?://[^\s#]+", url) else None
     except ValueError:
@@ -3619,7 +3642,7 @@ def task_batch(cur, caller, query, body, *, over_mcp=False):
         if operations:
             # RESTART, unlike nextval, rolls back. Keep the feed cursor
             # intact on preview or failure. Task IDs are transactional rows.
-            cur.execute("SELECT brain_change_lock()")
+            lock_changes(cur)
             # Restate the increment to lock out nextval without changing ownership.
             cur.execute("ALTER SEQUENCE change_seq_seq INCREMENT BY 1")
             cur.execute("SELECT last_value + is_called::int AS next FROM change_seq_seq")
@@ -4685,7 +4708,7 @@ def mcp_call(cur, caller, name, args):
                                                   if args.get(key) is not None}, "new": [str(int(args.get("new", False)))]}, {}))
     if name in ("brain_add", "brain_edit"):
         read_page(args)
-    cur.execute("SELECT brain_change_lock()")
+    lock_changes(cur)
 
     def node_text(nid):
         record = show(cur, caller, {}, {}, nid)
@@ -5214,7 +5237,7 @@ class Handler(BaseHTTPRequestHandler):
             if method != "GET" and handler not in (mcp, task_batch):
                 # MCP locks in dispatch; batches check their size first.
                 # The writer lock always precedes sequence and row locks.
-                cur.execute("SELECT brain_change_lock()")
+                lock_changes(cur)
             try:
                 return handler(cur, caller, query, body, *map(unquote, match.groups()))
             except psycopg.Error as error:
