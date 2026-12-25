@@ -2343,7 +2343,7 @@ def save_zotero_item(cur, caller, query, body):
         return cur.fetchone()
 
     def referred(field):
-        """The reference that says this address or DOI in its props, where another kind of record has the identifier."""
+        """The reference that says this address or DOI in its props but does not have the identifier."""
         # A DOI is the same in any case.
         same = "lower(props->>'DOI') = lower(%s)" if field == "DOI" else "props->>'URL' = %s"
         cur.execute(f"SELECT id, kind, deleted_at FROM node WHERE kind = 'reference' AND {same}"
@@ -2357,7 +2357,9 @@ def save_zotero_item(cur, caller, query, body):
             if scheme == "doi":
                 value = value.lower()
             holder = claimed(scheme, value)
-            existing = referred(field) if holder and holder["kind"] != "reference" else holder
+            existing = holder
+            if holder and holder["kind"] != "reference" or scheme == "doi" and not holder:
+                existing = referred(field)
             if existing and existing["deleted_at"]:
                 raise Fail(409, f"reference {existing['id']}, which holds this {scheme}, was deleted: restore it")
             if existing:
@@ -2966,9 +2968,11 @@ def retag(cur, caller, query, body):
            "dry_run": flag_field(body, "dry_run") or False}
     if change:
         with cur.connection.transaction(force_rollback=out["dry_run"]):
+            cur.execute("SET CONSTRAINTS task_wait_tags DEFERRED")  # both ends of a wait may be among them
             write_each(
                 cur, "UPDATE node SET tags = ARRAY(SELECT unnest(tags || %s::text[]) EXCEPT SELECT unnest(%s::text[]))"
                 " WHERE id = %s", change, add, remove)
+            cur.execute("SET CONSTRAINTS task_wait_tags IMMEDIATE")
     return out
 
 

@@ -22,7 +22,7 @@ SECRETS = re.compile(
 
 # A private key as text shows it. The service refuses a write for its first line
 # alone; masking has to take the key too: up to its END line, or, if the text
-# is cut, what follows BEGIN and can be a key's. Prose about these lines stays.
+# is cut, what follows BEGIN and can be a key's. Prose about a BEGIN line stays.
 PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
     r"(?:(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
@@ -32,7 +32,7 @@ PRIVATE_KEY = re.compile(
 # that fetches the value.
 NO_VALUE = (r"(?!\\?[\"']?(?-i:\$[{(]|\$[A-Z_][A-Z0-9_]*+(?![\w-])|<[a-zA-Z]))"
             r"(?![a-z_][a-z_.]*+(?:\[[\w\"'.:-]*+\]|\(\)))(?![a-z]++[._][a-z_.]*+\()")
-VALUE = (r"(?:(\")[^\"\n]{8,}+(?=\")|(')[^'\n]{8,}+(?=')"
+VALUE = (r"(?:(\")(?:[^\"\\\n]|\\.){8,}+(?=\")|(')[^'\n]{8,}+(?=')"
          r"|(\\?[\"']?)(?:[^\s\"'&,;\\]|\\(?![\"'])){8,})")
 
 # What only looks like a credential. Too broad to refuse a note over, but
@@ -59,13 +59,8 @@ LIKELY = [
 ]
 
 
-def without_key(match):
-    """What stays of a private key: nothing. Prose between two such lines, which holds none, does."""
-    return "[redacted]" if re.search(r"[A-Za-z0-9+/]{16}", match[0]) else match[0]
-
-
 def redact(text):
-    text = SECRETS.sub("[redacted]", PRIVATE_KEY.sub(without_key, text))
+    text = SECRETS.sub("[redacted]", PRIVATE_KEY.sub("[redacted]", text))
     for pattern, replacement in LIKELY:
         text = pattern.sub(replacement, text)
     return text
