@@ -1356,6 +1356,9 @@ def add_page(cur, caller, query, body):
         if current["kind"] == "artifact" and "version" in source:
             props = artifact_props(cur, current, {"version": source["version"]}, apart=True)
         update_node(cur, caller, query, {"props": {**props, "page": {**held, "source": source}}}, nid)
+    elif not held and "own_text" in artifact_told(current) and (current["body"] or "").strip() and body.get("force") is not True:
+        raise Fail(409, f"artifact {nid} has a text of its own, of when it was a note, whose place the page would take:"
+                   " send it with force for that (its versions are kept)")
     elif (brain_location.one_spelling(last.get("url", "")) != source["url"] or last.get("edited")) and body.get("force") is not True:
         raise Fail(409, f"note {nid} was changed here since this page was last imported, or came from another "
                    "address: send it with force to write over that (its versions are kept)")
@@ -1506,8 +1509,8 @@ def edit_node(cur, caller, query, body, ref):
 
 
 def first_paragraph(text):
-    """The first paragraph of TEXT as the line on what an artifact is."""
-    return " ".join((text or "").strip().partition("\n\n")[0].split())[:1000]
+    """The first paragraph of TEXT in one line, or None."""
+    return " ".join(re.split(r"\n\s*\n", (text or "").strip())[0].split()) or None
 
 
 def edit_page(cur, current, body, written):
@@ -1542,7 +1545,8 @@ def edit_page(cur, current, body, written):
         check_place(current, {"kind": "url", "url": source["url"]})
     if current["kind"] == "artifact":
         # The page takes the place of the line on what it is, and the version there is the thing's.
-        told = {**({} if held or "about" in artifact_told(current) else {"about": first_paragraph(current["body"])}),
+        own = held or "own_text" in artifact_told(current)
+        told = {**({} if own else {"about": " ".join((current["body"] or "").split())[:1000]}),
                 **({"version": source["version"], "provider": source["provider"]} if source and "version" in source else {})}
         props = artifact_props(cur, current, told, apart=True)
         if props != current["props"] or now != held:
@@ -2737,7 +2741,8 @@ def link_body(cur, caller, node, *, submitted=None, previous=None, named=None):
     nid = node["id"]
     if named is None:
         named = set()
-        if node["kind"] == "task" or (node["kind"] == "note" and "sources" not in node["props"]):
+        if node["kind"] == "task" or (node["kind"] == "note" and "sources" not in node["props"]) or (
+                node["kind"] == "artifact" and "own_text" in artifact_told(node)):
             named = body_links(node["body"])
     # Copied text is not a link assertion from this writer. With no body
     # edit, only links actually removed by the copy are ours to retract.
@@ -4393,9 +4398,9 @@ def artifact_entries(cur, caller, only=None, tag="", project=""):
         props, newest = artifact_told(records[nid]), successors.get(nid, (None,))[0]
         states[nid] = brain_artifacts.state(props, projects.get(props.get("project")),
                                             newest and records[newest]["title"][:200])
-    # One that nobody has judged is no news, but that a question on it was withdrawn is.
+    # One that nobody has judged is no news, but that a question on it was withdrawn is, or what it replaces.
     news = {nid: what for nid, what in artifact_news(cur, successors).items()
-            if nid in live and (states[nid]["state"] != "unjudged" or withdrawn.get(nid))}
+            if nid in live and (states[nid]["state"] != "unjudged" or withdrawn.get(nid) or nid in replaces)}
 
     def named(nid):
         return {"id": str(nid), "title": records[nid]["title"][:200]}
@@ -4423,7 +4428,8 @@ def artifact_entries(cur, caller, only=None, tag="", project=""):
         source = props.get("source")
         entries.append({
             "id": str(nid), "revision": row["revision"], "title": row["title"],
-            "about": (props["about"] or None) if "about" in props else None if held else row["body"],
+            "about": props.get("about") if held else
+                     props.get("about") or first_paragraph(row["body"]) if "own_text" in props else row["body"],
             "type": props.get("type"), "state": state["state"], "question": state["question"], "why": state["why"],
             "remark": remark, "state_at": at, "state_by": by and {"actor": by["actor"], "owner": by["owner"]},
             "replaced_by": newest and named(newest), "replaces": [named(old) for old in replaces.get(nid, ())[:20]],
@@ -4527,12 +4533,14 @@ def list_artifacts(cur, caller, query, body):
 
 
 def artifact_props(cur, current, body, apart=False, fresh=False):
-    """The props a request leaves (brain_artifacts.told); CURRENT is the record, None for a new one."""
+    """The props a request leaves (brain_artifacts.told); CURRENT is the record, None for a new one. APART: it is a
+    page. A note that is none keeps its text as an artifact (FRESH), which own_text says from then on."""
     today = utc_now(cur).date().isoformat()
-    fresh = fresh or not current
+    before = artifact_told(current) if current and not fresh else {} if apart or not current else {"own_text": True}
     try:
-        told = brain_artifacts.told({} if fresh else artifact_told(current), body,
-                                    current["revision"] + 1 if current else 1, today, apart, fresh)
+        told = brain_artifacts.told(before, body,
+                                    current["revision"] + 1 if current else 1, today,
+                                    apart or "own_text" in before, fresh or not current)
         return {**(current["props"] if current else {}), "artifact": told}
     except brain_artifacts.Stale as error:
         raise Fail(409, str(error)) from None
@@ -4591,8 +4599,8 @@ def tell_artifact(cur, caller, query, body):
         if fresh:
             if current["kind"] != "note":
                 raise Fail(409, f"this names {current['kind']} {nid}, which is no artifact and no note")
-            if "sources" in current["props"]:
-                raise Fail(409, f"note {nid} is projected from its file by edwind: it stays a note")
+            if current["props"].keys() & {"sources", "journal"}:
+                raise Fail(409, f"note {nid} is of the journal, or projected from its file by edwind: it stays a note")
             if not held and not (holder and "title" in body):
                 raise Fail(409, f"note {nid} is no HTML page: it becomes an artifact, with its text, when you give the"
                            " address that names it, and a title")
@@ -4614,13 +4622,9 @@ def tell_artifact(cur, caller, query, body):
             body = {key: value for key, value in body.items() if key not in ("url", "host", "path")}
         elif not name and body.keys() & {"version", "provider"}:
             check_place(current, place_named(body["id"]))
-        # The text of a note stays, beside the line on what the thing is.
-        apart = bool(held or ((current["body"] or "").strip() if fresh else "about" in artifact_told(current)))
-        if fresh and apart and not held:
-            body = {"about": first_paragraph(current["body"]), **body}
-        props = artifact_props(cur, current, body, apart=apart, fresh=fresh)
+        props = artifact_props(cur, current, body, apart=bool(held), fresh=fresh)
         change = {key: body[key] for key in ("title", "tags", "add_tags", "remove_tags") if key in body}
-        if "about" in body and not apart:
+        if "about" in body and not held and "own_text" not in props["artifact"]:
             change["body"] = about
         if fresh:
             change["kind"] = "artifact"

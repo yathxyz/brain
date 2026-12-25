@@ -301,7 +301,7 @@ def test_a_plain_note_with_the_address_becomes_the_artifact(api):
     before = api.ok("GET", f"/v1/nodes/{note['id']}/history")
     assert "Samples: to judge" in json.dumps(before)
     # The line on what it is and the text are two things from now on.
-    for about, shown in (("Another line", "Another line"), (None, None), ("Back", "Back")):
+    for about, shown in (("Another line", "Another line"), (None, "Samples of the look and the sound."), ("Back", "Back")):
         assert tell(api, url=url, about=about)["about"] == shown
         assert tell(api, url=url, about=about)["told"] == "unchanged"
         assert api.ok("GET", f"/v1/nodes/{note['id']}")["body"] == TEXT
@@ -311,7 +311,10 @@ def test_a_plain_note_with_the_address_becomes_the_artifact(api):
     old = tell(api, url=address(), title="Before")
     tell(api, url=url, replaces=[old["id"]])
     assert of(api, old)["state"] == "replaced"
-    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": url}})
+    page = {"kind": "note", "html": PAGE, "source": {"url": url}}
+    no = api("POST", "/v1/nodes", token="agents", body=page)
+    assert no.status == 409 and "force" in no.json()["error"]
+    api.ok("POST", "/v1/nodes", token="agents", body={**page, "force": True})
     entry = of(api, made)
     assert entry["about"] == "Back" and entry["open"] == {"url": url, "held": True}
 
@@ -320,10 +323,46 @@ def test_what_a_plain_note_says_when_nothing_else_is_told(api):
     url, note = pointer(api)
     made = tool(api, "brain_artifact", url=url, title="Samples")
     assert (made["id"], made["about"], made["state"]) == (note["id"], "Samples of the look and the sound.", "current")
-    # One without a text is as any other artifact: what it is, is its text.
+    # One without a text yet: what is written there later stays too.
     url, note = pointer(api, body=None)
     assert tell(api, url=url, title="Empty", about="A line")["id"] == note["id"]
-    assert api.ok("GET", f"/v1/nodes/{note['id']}")["body"] == "A line"
+    api.ok("PATCH", f"/v1/nodes/{note['id']}", token="agents", body={"body": TEXT})
+    assert tell(api, url=url, about="Another")["about"] == "Another"
+    assert api.ok("GET", f"/v1/nodes/{note['id']}")["body"] == TEXT
+    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": url}, "force": True})
+    assert of(api, note)["about"] == "Another"
+    url, _ = pointer(api, body="One\r\n \r\nTwo")
+    assert tell(api, url=url, title="By its first paragraph")["about"] == "One"
+
+
+def test_nothing_of_a_text_is_kept_when_it_is_replaced(api):
+    secret = word()
+    url, note = pointer(api, tags=["prv"], body=f"{secret}\n\nmore")
+    tell(api, url=url, title="Launch")
+    api.ok("PATCH", f"/v1/nodes/{note['id']}", body={"body": "Open to all", "remove_tags": ["prv"]})
+    assert of(api, note, token="chatbots")["about"] == "Open to all"
+    nowhere(api, secret)
+
+
+def test_the_links_in_the_text_of_a_note_that_became_one(api):
+    one, two = (api.ok("POST", "/v1/nodes", body={"kind": "note", "title": title}) for title in ("One", "Two"))
+    url, note = pointer(api, body=f"[One](brain:{one['id']})")
+    tell(api, url=url, title="Linking")
+    changed = api.ok("PATCH", f"/v1/nodes/{note['id']}", token="agents",
+                     body={"body": f"[One](brain:{one['id']}) [Two](brain:{two['id']})"})
+    assert {link["id"] for link in changed["links"]} == {one["id"], two["id"]}
+
+
+def test_a_page_told_again_without_a_line_is_unchanged(api):
+    url = address()
+    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": url}})
+    tell(api, url=url)
+    assert tell(api, url=url, about=None)["told"] == "unchanged"
+    # The first page of an artifact leaves all that was said of it.
+    made = tell(api, url=address(), title="Later held")
+    api.ok("PATCH", f"/v1/nodes/{made['id']}", token="agents", body={"body": "Overview.\n\nOn ARM only."})
+    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": made["open"]["url"]}})
+    assert of(api, made)["about"] == "Overview. On ARM only."
 
 
 def test_a_plain_note_that_stays_one(api):
@@ -335,6 +374,8 @@ def test_a_plain_note_that_stays_one(api):
     assert api.ok("GET", f"/v1/nodes/{note['id']}")["revision"] == note["revision"]
     url, _ = pointer(api, token="agents", tags=["closing-record"])
     assert "stays a note" in refused(api, 409, url=url, title="Closing")
+    url, _ = pointer(api, props={"journal": {"date": "2026-12-01", "tz": "UTC"}}, occurred_at="2026-12-01T10:00:00Z")
+    assert "stays a note" in refused(api, 409, url=url, title="Journal")
     url, _ = pointer(api, kind="memory", title="A fact", body=None)
     assert "no note" in refused(api, 409, url=url, title="Memory")
     url, note = pointer(api, token="owner")
@@ -356,11 +397,15 @@ def test_a_hidden_plain_note_is_not_shown_by_its_address(api):
 
 def test_what_nobody_has_judged_is_no_news(api):
     made = [tell(api, url=address(), title=f"Old {n}", state=None, changed_at="2026-10-01T12:00:00Z") for n in range(3)]
+    assert not {entry["id"] for entry in news(api)["artifacts"]} & {entry["id"] for entry in made}
+    # That it took the place of another is, also where the two were linked while it was a note.
     old = tell(api, url=address(), title="Older still")
-    tell(api, id=made[0]["id"], replaces=[old["id"]])
-    group = {entry["id"] for entry in news(api)["artifacts"]}
-    assert not group & {entry["id"] for entry in made}
-    assert old["id"] in group  # That it was replaced is told, for its successor does not tell it.
+    url, note = pointer(api)
+    api.ok("POST", "/v1/edges", token="agents", body={"src": note["id"], "dst": old["id"], "type": "supersedes"})
+    caught_up(api)
+    tell(api, url=url, title="Newer", state=None, replaces=[old["id"]])
+    assert {note["id"]: "changed"} == {entry["id"]: entry["news"] for entry in news(api)["artifacts"]
+                                       if entry["id"] in (note["id"], old["id"])}
     assert listing(api)["counts"]["unjudged"] >= 3
     tell(api, id=made[1]["id"], state="current")
     assert made[1]["id"] in {entry["id"] for entry in news(api)["artifacts"]}

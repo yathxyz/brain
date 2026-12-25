@@ -2041,9 +2041,9 @@ can keep it true, as with a task: it is stored with agent trust at most.
 A note that holds an HTML page and is told of keeps its id, page, text, tags,
 links and history, and its kind becomes `artifact`; an owner's note only at the
 owner's word. So does any other note (since 0.28.1), when the address given is one of
-its identifiers and a `title` comes with it: its text stays the record's `body`, and `about`,
-its first paragraph if none is given, stands beside it. A note that is projected from a file (§11) and a closing
-record stay notes (409). When the page is brought in anew (§11), the artifact's version
+its identifiers and a `title` comes with it: its text stays the record's `body`, and `about`
+stands beside it, or is its first paragraph as it is now, while none is given. Such a text gives way to an imported page only with
+`force`. A journal entry, a note that is projected from a file (§11) and a closing record stay notes (409). When the page is brought in anew (§11), the artifact's version
 goes with it. An artifact may be an item's parent or document (§12) as a note may. A new artifact sent without `tags` takes those of what it
 replaces (`inherited_tags` in the answer), so a hidden one is not opened by
 a forgotten tag. 409: the address names a deleted record, one that is no
@@ -2136,8 +2136,8 @@ for anything but an artifact in the state `waits`, within clearance. An acknowle
 - `news` is `new`, `changed`, `replaced` or `null`, `news_at` when. It
   counts from the owner's position (§6), and from when they marked this one as seen:
   `POST /v1/catchup/acknowledged` with its `id` and the list's `cursor`. A write
-  after that is news again. One that nobody has judged is no news (since 0.28.1), but for a
-  question on it that was withdrawn. A replaced one has no news while the one in its place has and is in the same list.
+  after that is news again. One that nobody has judged is no news (since 0.28.1), unless a
+  question on it was withdrawn or it replaces another. A replaced one has no news while the one in its place has and is in the same list.
 
 A record, successor or project hidden from the caller is in no list, count,
 name or state it gets: what a hidden artifact replaced shows to it as it was before.

@@ -143,7 +143,7 @@ def judgement(body, revision):
 
 def told(props, body, revision, today, apart=False, fresh=False):
     """What is told of an artifact after BODY, a request, is written over PROPS, what was told before. APART: the
-    record's text is its page's or that of the note it was, so the line on what it is stands here. FRESH: the record is
+    record's text is its page's or that of the note it was (own_text), so the line on what it is stands here. FRESH: the record is
     an artifact only with this request."""
     new = dict(props)
     location, _ = place(body)
@@ -157,7 +157,7 @@ def told(props, body, revision, today, apart=False, fresh=False):
     if "source" in body:
         new["source"] = body["source"] and made_from(body["source"])
     if apart and "about" in body:
-        new["about"] = line(body, "about") or ""  # Also when empty it says that the text is not this line.
+        new["about"] = line(body, "about")
     if not new.get("type"):
         new["type"] = usual_type(new.get("location"))
     if not new.get("provider") and (new.get("location") or {}).get("kind") == "url":
