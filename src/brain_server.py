@@ -2343,11 +2343,13 @@ def save_zotero_item(cur, caller, query, body):
         return cur.fetchone()
 
     def referred(field):
-        """The reference that says this address or DOI in its props but does not have the identifier."""
-        # A DOI is the same in any case.
-        same = "lower(props->>'DOI') = lower(%s)" if field == "DOI" else "props->>'URL' = %s"
+        """The reference that says this address or DOI, but not in the identifier asked for."""
+        same = "props->>'URL' = %(value)s"
+        if field == "DOI":  # the same in any case
+            same = ("(lower(props->>'DOI') = lower(%(value)s) OR id IN (SELECT node_id FROM identifier"
+                    " WHERE scheme = 'doi' AND lower(value) = lower(%(value)s)))")
         cur.execute(f"SELECT id, kind, deleted_at FROM node WHERE kind = 'reference' AND {same}"
-                    " ORDER BY deleted_at IS NOT NULL, id LIMIT 1", (props[field],))
+                    " ORDER BY deleted_at IS NOT NULL, id LIMIT 1", {"value": props[field]})
         return cur.fetchone()
 
     identifiers = []

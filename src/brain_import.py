@@ -140,9 +140,10 @@ def project_of(cwd):
     path = Path(cwd)
     top = next((p for p in (path, *path.parents) if (p / ".git").exists()), path)
     try:  # a linked worktree is its repository, as for `brain remember`
-        shared = re.fullmatch(r"gitdir: (.+)/\.git/worktrees/[^/]+\s*", (top / ".git").read_text(errors="replace"))
+        pointer = (top / ".git").read_text(errors="replace") if (top / ".git").is_file() else ""
+        shared = re.fullmatch(r"gitdir: (.+)/\.git/worktrees/[^/]+\s*", pointer)
         top = Path(os.path.normpath(top / shared[1])) if shared else top
-    except OSError:  # a folder, as in most repositories, or gone
+    except OSError:  # gone since, or not to be read
         pass
     return re.sub(r"[^a-z0-9_-]+", "-", top.name.lower()).strip("-") or None
 

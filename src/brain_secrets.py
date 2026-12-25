@@ -32,7 +32,9 @@ PRIVATE_KEY = re.compile(
 # that fetches the value.
 NO_VALUE = (r"(?!\\?[\"']?(?-i:\$[{(]|\$[A-Z_][A-Z0-9_]*+(?![\w-])|<[a-zA-Z]))"
             r"(?![a-z_][a-z_.]*+(?:\[[\w\"'.:-]*+\]|\(\)))(?![a-z]++[._][a-z_.]*+\()")
-VALUE = (r"(?:(\")(?:[^\"\\\n]|\\.){8,}+(?=\")|(')[^'\n]{8,}+(?=')"
+# In quotes, a quote after a backslash is the value's own; or else the first ends it.
+VALUE = (r"(?:(\")(?:(?:[^\"\\\n]|\\.){8,}+(?=\")|[^\"\n]{8,}+(?=\"))"
+         r"|(')(?:(?:[^'\\\n]|\\.){8,}+(?=')|[^'\n]{8,}+(?='))"
          r"|(\\?[\"']?)(?:[^\s\"'&,;\\]|\\(?![\"'])){8,})")
 
 # What only looks like a credential. Too broad to refuse a note over, but

@@ -3,6 +3,7 @@ out found (0.25.0), and what their repairs must keep. Every log, card, key and
 password here is invented."""
 
 import json
+import os
 import re
 import threading
 import time
@@ -589,8 +590,28 @@ def test_a_key_in_short_lines_is_masked():
     assert brain_secrets.redact(text) == "[redacted]"
 
 
-def test_a_password_with_a_quote_in_it_is_masked():
-    assert "ferns" not in brain_secrets.redact('{"password": "abc\\"only-ferns-and-moss"}')
+@pytest.mark.parametrize("text", [
+    r'{"password": "abc\"only-ferns-and-moss"}', r"password='12345678\'ferns-and-moss'",
+    r'password="ab,\\ferns"', r'password="ab,ferns\"', r"password='ab,\\ferns'",
+])
+def test_a_password_with_a_backslash_in_it_is_masked_whole(text):
+    assert "ferns" not in brain_secrets.redact(text)
+
+
+def test_a_pipe_named_as_a_repository_stops_no_import(tmp_path):
+    os.mkfifo(tmp_path / ".git")
+    assert brain_import.project_of(str(tmp_path))
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_a_reference_with_its_doi_only_as_an_identifier_is_found(save, api, deleted):  # noqa: F811
+    doi = f"10.5555/FERN.ONLY.{deleted}"
+    kept = api.ok("POST", "/v1/nodes", body={"kind": "reference", "title": f"Ferns by name {deleted}",
+                                             "identifiers": [{"scheme": "doi", "value": doi}]})
+    if deleted:
+        api.ok("PATCH", f"/v1/nodes/{kept['id']}", body={"deleted": True})
+    out = save({"itemType": "journalArticle", "title": f"Ferns by name {deleted}", "DOI": doi.lower()})
+    assert out.status == 409 if deleted else out.json()["items"][0]["id"] == kept["id"]
 
 
 def test_a_deleted_reference_is_found_by_its_doi_in_any_case(save, api):  # noqa: F811
