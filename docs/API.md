@@ -355,26 +355,31 @@ The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
 
 | Written | Finds |
 |---|---|
-| `growth cone`, `"growth cone"`, `-dish` | full text, as a web search reads it: both words stemmed, a phrase, not a word |
+| `growth cone`, `"growth cone"`, `-dish` | full text: both words stemmed, a phrase, not a word |
 | `tag:home` | records that carry the tag |
 | `kind:task` | records of that kind |
 | `task:20261201-151207` | one task by its time ID or old numeric alias |
 | `date:2026-12-10`, `date:2026-12-10..2026-12-13` | `occurred_at` on a UTC day or inclusive range of UTC days |
 | `a b`, `a and b` | both |
 | `a or b` | either; `and` binds tighter |
-| `not a`, `-tag:x` | all but |
+| `not a`, `-tag:x`, `-(a or b)` | all but |
 | `( … )` | grouping |
 | `*` | everything |
 
 A word with a colon that is none of these prefixes (e.g. `10:30`)
-is a word. An empty query, or one that cannot be read, answers 400 with
-the reason. `/v1/search` alone is kinder to a sentence: three or more plain
+is a word. A dash between blanks and a single `"` (`27"`) say nothing;
+typographic quotes count as `"`. Words that full text passes over (`the`,
+`to`) neither find nor exclude anything, but a query of nothing else finds
+everything. Full text reads the title, the first 100,000 characters of the
+body, and a reference's authors and editors. An empty query, or one that
+cannot be read, is nested more than 50 deep or is longer than 4,000
+characters, answers 400 with the reason. `/v1/search` alone is kinder to a sentence: three or more plain
 words that are no query because an `and`, `or` or `not` among them joins
 nothing (`is it worth it or not`) are read without those, and among plain
 words a `not` after a helping verb (`the server does not boot`) excludes nothing. Results are
 ranked by the words outside any `not`, then newest first. Messages, and
 the memory log's lines and summaries (§13), are left out unless the query
-names a kind.
+asks for a kind (`-kind:task` asks for none).
 Date operands require exactly `YYYY-MM-DD` in ASCII and a real Gregorian
 date. No open ends, reversed ranges, times or relative dates. The end
 must have a representable following day. The comparison includes the
@@ -393,7 +398,7 @@ host does this, and no text leaves it (`schema.md`). `by=words` or
   `"phrases"` and everything under a `not` or `-` hold exactly in both ways.
   A query of nothing else is not looked for by meaning (400 with
   `by=meaning`), nor are messages and the memory log. Phrases and
-  exclusions read the title and body, as the search by words does, and not
+  exclusions read what the search by words does, and not
   the props that are also read for meaning (a card's `front` and `back`, a
   reference's `abstract`). The loose words of all branches of an `or` are
   looked for together, among the records that any branch admits.

@@ -2963,7 +2963,7 @@ def retag(cur, caller, query, body):
     return out
 
 
-TITLE_WORDS = 8
+TITLE_WORDS = 100
 
 
 def titles(cur, caller, query, body):
@@ -2971,7 +2971,7 @@ def titles(cur, caller, query, body):
     of q is in the title, or every word is in one alias, in any order and
     whatever the case. A name that starts with q comes first, then shorter
     names; without q, the nodes changed last."""
-    words = query.get("q", [""])[0].split()[:TITLE_WORDS]
+    words = unicodedata.normalize("NFC", query.get("q", [""])[0]).split()[:TITLE_WORDS]
     quote = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
     clauses, params = ["n.title IS NOT NULL"], []
     filters(query, clauses, params)

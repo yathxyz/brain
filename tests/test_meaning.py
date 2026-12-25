@@ -423,7 +423,7 @@ def test_like_lists_the_nearest_and_marks_the_linked(home, worker):
     failed, text = mcp(home, "brain_search", query="fahrrad spoke", by="words")
     assert not failed and text == "nothing found"
     fresh = add(home, "Not read yet")
-    assert "not read for its meaning yet" in mcp(home, "brain_like", id=fresh)[1]
+    assert "not read for its meaning" in mcp(home, "brain_like", id=fresh)[1]
 
 
 def test_the_command_line(home, worker, cluster, tmp_path):
@@ -541,10 +541,10 @@ def test_a_vector_is_cut_and_of_length_one():
     ("power cut", "true", "power cut"),
     ("tag:home power cut", "(n.tags @> %s::text[] AND true)", "power cut"),
     ('"exact phrase" loose -not', "TEXT", "exact phrase loose"),
-    ("not milk eggs", "((NOT TEXT) AND true)", "eggs"),
+    ("not milk eggs", "(NOT_TEXT AND true)", "eggs"),
     ("(milk or tag:x) kind:note", "((true OR n.tags @> %s::text[]) AND n.kind = %s)", "milk"),
     ("tag:home", "n.tags @> %s::text[]", ""), ("-dish", "TEXT", ""), ('"a phrase"', "TEXT", ""),
 ])
 def test_only_loose_words_are_left_to_the_meaning(query, exact, words):
     clause, _, asked, _ = brain_query.parse_meaning(query)
-    assert (clause.replace(brain_query.TEXT, "TEXT"), asked) == (exact, words)
+    assert (clause.replace(brain_query.TEXT, "TEXT").replace(brain_query.NOT_TEXT, "NOT_TEXT"), asked) == (exact, words)

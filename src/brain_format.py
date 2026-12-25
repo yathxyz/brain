@@ -67,7 +67,8 @@ def search_lines(out):
 def like_lines(out):
     """The records like one, each with how near it is and how it is linked already."""
     if not out["embedded"]:
-        yield "this record is not read for its meaning yet; a new or changed one is within about a minute"
+        yield ("this record is not read for its meaning: it is new or was just changed, says nothing, is a log, "
+               "or this service has no model")
     elif not out["results"]:
         yield "nothing like it"
     for node in out["results"]:

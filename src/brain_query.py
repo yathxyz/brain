@@ -29,11 +29,25 @@ from datetime import date, datetime, time, timedelta, timezone
 PREFIXES = ("tag", "kind", "task", "date")
 OPERATORS = ("and", "or", "not")
 HELPING = set("am is are was were be been do does did has have had can could may might must shall should will would".split())
-TOKEN = re.compile(r'\s*(\(|\)|-?"[^"]*"|[^\s()]+)')
+TOKEN = re.compile(r'\(|\)|-(?=\()|-?"[^"]*"|[^\s()]+')
+PHRASE = re.compile(r'-?"[^"]*"')
+# The quotation marks a phone or a word processor puts for ".
+QUOTES = str.maketrans("“”„‟", '""""')
+QUERY_CHARS = 4000
+NESTED = 50  # brackets and `not`s inside one another
 # What a full-text leaf asks: a search of only stop words ("the") matches
 # everything rather than nothing.
 TEXT = ("(numnode(websearch_to_tsquery('english', %s)) = 0"
         " OR n.search @@ websearch_to_tsquery('english', %s))")
+# What excludes it: a word that full text passes over excludes nothing.
+NOT_TEXT = ("(numnode(websearch_to_tsquery('english', %s)) = 0"
+            " OR NOT n.search @@ websearch_to_tsquery('english', %s))")
+NEGATED = {TEXT: NOT_TEXT, NOT_TEXT: TEXT}
+# As one side of an `or`, words that say nothing add nothing.
+IN_EITHER = {TEXT: ("(numnode(websearch_to_tsquery('english', %s)) > 0"
+                    " AND n.search @@ websearch_to_tsquery('english', %s))"),
+             NOT_TEXT: ("(numnode(websearch_to_tsquery('english', %s)) > 0"
+                        " AND NOT n.search @@ websearch_to_tsquery('english', %s))")}
 
 
 def fold(tag):
@@ -102,11 +116,33 @@ def operator(token):
     return token.lower() if token is not None and token.lower() in OPERATORS else None
 
 
+def plain_words(token):
+    """The words of a TOKEN that is neither a phrase nor of this language, so
+    that websearch_to_tsquery, which has a grammar of its own, reads them as
+    words: it takes a lone `-` for an exclusion of what follows, the inch mark
+    in 27" for the start of a phrase, and the start of `or,` for an operator."""
+    excluded = token.startswith("-") and not token.startswith("--")
+    words = [re.sub(r"(?i)^or(?![\w-])", "", piece.lstrip("-")) for piece in re.split(r'["!&|]+', token)]
+    words = [word for word in words if word]
+    if excluded and words:
+        return ["-" + (words[0] if len(words) == 1 else f'"{" ".join(words)}"')]
+    return words
+
+
 def tokens(text):
     out = []
-    for token in TOKEN.findall(text):
-        # -tag:x reads as not tag:x, as -word does in the full text.
-        out += ["not", token[1:]] if token.startswith("-") and prefixed(token[1:]) else [token]
+    text = unicodedata.normalize("NFC", text).translate(QUOTES)
+    for found in TOKEN.finditer(text):
+        token = found[0]
+        if token == "-" and text.startswith("(", found.end()):
+            out.append("not")
+        elif token.startswith("-") and prefixed(token[1:]):
+            # -tag:x reads as not tag:x, as -word does in the full text.
+            out += ["not", token[1:]]
+        elif token in ("(", ")") or PHRASE.fullmatch(token) or prefixed(token):
+            out.append(token)
+        else:
+            out += [token] if operator(token) else plain_words(token)
     return out
 
 
@@ -120,7 +156,7 @@ class Parser:
         self.params = []
         self.kinds = False
         self.by_meaning = by_meaning
-        self.negated = 0
+        self.negated = self.depth = 0
         self.asked = []
         self.loose = []
 
@@ -157,6 +193,7 @@ class Parser:
             self.at += 1
         if len(clauses) == 1:
             return clauses[0], ranked[0]
+        clauses = [IN_EITHER.get(clause, clause) for clause in clauses]
         return "(" + " OR ".join(clauses) + ")", " or ".join(w for w in ranked if w)
 
     def both(self):
@@ -193,6 +230,14 @@ class Parser:
         return "(" + " AND ".join(clauses) + ")", " ".join(w for w in ranked if w)
 
     def one(self):
+        self.depth += 1
+        if self.depth > NESTED:
+            raise Invalid(f"the query is nested more than {NESTED} deep")
+        found = self.leaf()
+        self.depth -= 1
+        return found
+
+    def leaf(self):
         token = self.peek()
         self.at += 1
         if operator(token) == "not":
@@ -207,7 +252,7 @@ class Parser:
                 self.at += 1
                 clause = self.text([following])
             self.negated -= 1
-            return f"(NOT {clause})", ""
+            return NEGATED.get(clause) or f"(NOT {clause})", ""
         if token == "(":
             clause, words = self.either()
             if self.peek() != ")":
@@ -218,6 +263,10 @@ class Parser:
             return "true", ""
         prefix, _, value = token.partition(":")
         prefix = prefix.lower()
+        if '"' in value:
+            value = value[1:-1] if re.fullmatch(r'"[^"]+"', value) else ""
+        if not value:
+            raise Invalid(f"{prefix}: takes one word, without quotes")
         if prefix == "tag":
             self.params.append([fold(value)])
             return "n.tags @> %s::text[]", ""
@@ -229,7 +278,8 @@ class Parser:
             self.params.extend(occurrence_bounds(value))
             # A two-valued leaf keeps undated nodes in `not date:…`.
             return "(n.occurred_at IS NOT NULL AND n.occurred_at >= %s AND n.occurred_at < %s)", ""
-        self.kinds = True
+        # `not kind:task` asks for no kind.
+        self.kinds = self.kinds or self.negated % 2 == 0
         self.params.append(value.lower())
         return "n.kind = %s", ""
 
@@ -237,6 +287,8 @@ class Parser:
 def _parsed(text, by_meaning):
     if not isinstance(text, str):
         raise Invalid("the query must be text")
+    if len(text) > QUERY_CHARS:
+        raise Invalid(f"the query is longer than {QUERY_CHARS} characters")
     parser = Parser(text, by_meaning)
     clause, words = parser.either()
     if parser.peek() is not None:
@@ -247,7 +299,7 @@ def _parsed(text, by_meaning):
 def parse(text):
     """(clause, params, words, kinds): a WHERE clause over `node n` with its
     parameters; the words to rank and quote results by, '' when the query has
-    none; and whether it names a kind."""
+    none; and whether it asks for a kind."""
     parser, clause, words = _parsed(text, False)
     return clause, parser.params, words, parser.kinds
 

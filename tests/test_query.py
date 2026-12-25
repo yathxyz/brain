@@ -10,12 +10,15 @@ def test_a_tag_is_folded_as_it_is_stored():
 
 import pytest
 
-TEXT = brain_query.TEXT
+TEXT, NOT_TEXT = brain_query.TEXT, brain_query.NOT_TEXT
+IN_EITHER = brain_query.IN_EITHER
 
 
 def parse(text):
     clause, params, words, kinds = brain_query.parse(text)
-    return clause.replace(TEXT, "TEXT"), params, words, kinds
+    for shown, sql in (("TEXT", TEXT), ("NOT_TEXT", NOT_TEXT), ("SOME", IN_EITHER[TEXT]), ("NOT_SOME", IN_EITHER[NOT_TEXT])):
+        clause = clause.replace(sql, shown)
+    return clause, params, words, kinds
 
 
 def test_words_are_one_full_text_search():
@@ -47,9 +50,32 @@ def test_words_around_a_tag_are_searched_and_ranked_together():
 def test_not_takes_one_thing_and_its_words_rank_nothing():
     assert parse("not tag:a") == ("(NOT n.tags @> %s::text[])", [["a"]], "", False)
     assert parse("-tag:a") == parse("not tag:a")
-    assert parse("not milk eggs") == ("((NOT TEXT) AND TEXT)", ["milk", "milk", "eggs", "eggs"], "eggs", False)
-    assert parse("not (tag:a or milk)")[0] == "(NOT (n.tags @> %s::text[] OR TEXT))"
+    assert parse("not milk eggs") == ("(NOT_TEXT AND TEXT)", ["milk", "milk", "eggs", "eggs"], "eggs", False)
+    assert parse("not (tag:a or milk)")[0] == "(NOT (n.tags @> %s::text[] OR SOME))"
     assert parse("not not tag:a")[0] == "(NOT (NOT n.tags @> %s::text[]))"
+
+
+@pytest.mark.parametrize("text,tokens", [
+    ("server - outage -- now", ["server", "outage", "now"]), ("--force", ["force"]), ("well-known", ["well-known"]),
+    ('27" -samsung', ["27", "-samsung"]), ('27"-inch', ["27", "inch"]), ('-27"x', ['-"27 x"']), ('"', []),
+    ("a or, b", ["a", ",", "b"]), ("or-gate oracle", ["or-gate", "oracle"]), ("R&-D |-x !or y", ["R", "D", "x", "y"]),
+    ("-(a b)", ["not", "(", "a", "b", ")"]), ("-(", ["not", "("]), ("f-(a)", ["f-", "(", "a", ")"]),
+    ("“growth cone” -„old one“", ['"growth cone"', '-"old one"']), ("cafe\u0301", ["caf\u00e9"]),
+    ("a" + " " * 100_000, ["a"]),
+])
+def test_words_are_handed_on_as_words(text, tokens):
+    assert brain_query.tokens(text) == tokens
+
+
+def test_a_quoted_tag_is_that_tag():
+    assert parse('-tag:"done"') == parse("not tag:done")
+    for text in ('tag:"two words"', 'tag:""', 'kind:"a'):
+        with pytest.raises(brain_query.Invalid, match="without quotes"):
+            brain_query.parse(text)
+
+
+def test_only_a_kind_that_is_asked_for_counts():
+    assert [parse(text)[3] for text in ("kind:a", "-kind:a", "not not kind:a", "b or kind:a")] == [True, False, True, True]
 
 
 def test_a_colon_that_is_no_prefix_is_a_word():
