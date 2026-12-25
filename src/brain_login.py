@@ -251,7 +251,7 @@ def _verify_account(config, token):
 
 def login(config):
     if config is None:
-        raise LoginError("Sign-in is not configured; set BRAIN_LOGIN_CONFIG.")
+        raise LoginError("Sign-in is not configured; set BRAIN_LOGIN_CONFIG, or BRAIN_OWNER_TOKEN_FILE to the file with your token.")
     verifier = secrets.token_urlsafe(32)
     state = secrets.token_urlsafe(32)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
@@ -281,8 +281,7 @@ def login(config):
 
 
 def signed_in():
-    """Whether a sign-in is stored here, one that has ended included: only `brain logout`
-    lets the static token, another author, take its place."""
+    """Whether a sign-in is stored here, one that has ended included."""
     with _locked() as path:
         try:
             return _read(path) is not None
@@ -304,7 +303,7 @@ def access_token(config):
         if saved.get("binding") != config:
             raise LoginError(f"Sign-in configuration has changed; {_HINT}.")
         if not _valid_refresh(saved.get("refresh_token")):
-            raise LoginError(f"The stored sign-in has ended; {_HINT}, or brain logout to go on without it.")
+            raise LoginError(f"The stored sign-in has ended; {_HINT}.")
         if _usable_access(saved):
             return saved["access_token"]
         # The old token stays until the provider has given a new one or refused:
@@ -317,7 +316,7 @@ def access_token(config):
         except (_ProtocolError, OSError):
             with suppress(OSError):  # a full disk: the provider then refuses the old token next time
                 _save(path, {"binding": config})
-            raise LoginError(f"Could not refresh the sign-in; {_HINT}, or brain logout to go on without it.") from None
+            raise LoginError(f"Could not refresh the sign-in; {_HINT}.") from None
         if not _usable_access(session):
             raise LoginError(f"Provider returned no usable access token; try the command again or {_HINT}.")
         return session["access_token"]

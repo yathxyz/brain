@@ -316,8 +316,8 @@ cluster-wide, and each item below needs handling.
   is configured in `modules/brain.nix` with an actor (the node its writes
   are attributed to), a clearance (the hiding tags it sees past, of those
   `modules/brain.nix` declares) and a trust ceiling. The desktop has two: the
-  owner's (`brain --owner`) and one shared by every agent there, with
-  agent trust. Both are readable by the same Unix user, so that split
+  owner's and one shared by every agent there (`brain` uses it where
+  `BRAIN_AGENT` is set), with agent trust. Both are readable by the same Unix user, so that split
   guards against mistakes, not against a hostile agent.
 - **The database enforces it.** The service sets `brain.actor`,
   `brain.hiding` (every hiding tag), `brain.hidden` (those the caller is
@@ -468,7 +468,7 @@ until pages of that size are many.
   New patterns do not reach a message already held.
   A new session and its messages carry the tags given; a session brain
   already holds keeps its tags, and its new messages carry them too. The
-  sessions in brain carry prv; the owner imports with `brain --owner
+  sessions in brain carry prv; the owner imports with `brain
   import -t prv`. A host that sets `programs.brain.importSessions.user`
   (no host does) imports hourly with its agent token under
   `importSessions.tags`, prv in `modules/brain-client.nix`: brain refuses

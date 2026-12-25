@@ -316,7 +316,7 @@ def test_task_batch_limits_expanded_operations_before_reading_bodies(tmp_path, m
 
     client = Mock()
     client.call.return_value = {"results": []}
-    monkeypatch.setattr(brain_cli, "Client", lambda owner: client)
+    monkeypatch.setattr(brain_cli, "Client", lambda: client)
     monkeypatch.chdir(tmp_path)
     stdin = StringIO("body from stdin")
     monkeypatch.setattr(sys, "stdin", stdin)
@@ -838,10 +838,10 @@ def test_zotero_connector(brain, service, cluster):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     token = cluster["root"] / "owner.token"
-    env = {**os.environ, "BRAIN_URL": service, "BRAIN_TOKEN_FILE": str(token), "BRAIN_OWNER_TOKEN_FILE": str(token)}
+    env = {**os.environ, "BRAIN_URL": service, "BRAIN_OWNER_TOKEN_FILE": str(token)}
     server = subprocess.Popen([sys.executable, "-I", "-c",
                                f"import sys; sys.path.insert(0, {str(SRC)!r}); import brain_cli; brain_cli.main()",
-                               "--owner", "zotero-connector", "--port", str(port), "--tag", "ref"],
+                               "zotero-connector", "--port", str(port), "--tag", "ref"],
                               env=env, stderr=subprocess.PIPE, text=True)
 
     def post(path, data, origin="chrome-extension://abcdef"):
@@ -951,7 +951,7 @@ def test_new_writes_a_note_in_the_editor(editing, api, tmp_path):
 def test_new_with_a_tag_the_token_is_not_cleared_for_keeps_the_text(editing, api, tmp_path):
     status, output, seen = editing("new", "Refused", "held", write="private text", token="chatbots",
                                    BRAIN_NOTE_TAGS="prv")
-    assert status == 1 and seen["path"] in output and "brain --owner new" in output, output
+    assert status == 1 and seen["path"] in output and "if the note is private, it is the owner's to make" in output, output
     assert "not saved" in output and "may not" not in output, output
     assert Path(seen["path"]).read_text() == "private text"
     assert not made(api, "Refused held")
@@ -961,10 +961,10 @@ def test_new_with_a_tag_the_token_is_not_cleared_for_keeps_the_text(editing, api
     assert (seen["dir_mode"], drafts.stat().st_mode & 0o777) == (0o700, 0o700)
     # Refused for another reason than the token: no hint of it.
     status, output, seen = editing("new", "x" * 1001, write="a long title's text")
-    assert status == 1 and "HTTP 400" in output and seen["path"] in output and "--owner" not in output, output
+    assert status == 1 and "HTTP 400" in output and seen["path"] in output and "BRAIN_AGENT" not in output, output
     # Not answered at all: it may have been saved, so look first; the text is kept, and the token is not the reason.
     status, output, seen = editing("new", "Unsent", "held", write="unsent text", BRAIN_URL="http://127.0.0.1:9")
-    assert status == 1 and seen["path"] in output and "--owner" not in output, output
+    assert status == 1 and seen["path"] in output and "BRAIN_AGENT" not in output, output
     assert "may not have been saved" in output and "brain recent" in output, output
     assert Path(seen["path"]).read_text() == "unsent text"
 

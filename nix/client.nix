@@ -1,10 +1,9 @@
 # The brain command line on a host where the owner and their agents work,
-# pointed at a brain service elsewhere (server.nix). `brain` prefers a stored
-# sign-in at the terminal. Agent launchers, including the wake hook below,
-# set BRAIN_AGENT so `brain` uses only the agent token. `brain --owner` uses
-# the owner's token where the host has it, or the stored sign-in otherwise.
-# If both are readable by the same user, that split guards against mistakes,
-# not against a hostile agent.
+# pointed at a brain service elsewhere (server.nix). BRAIN_AGENT alone decides
+# who acts: whatever starts an agent, the wake hook below included, sets it, and
+# `brain` uses the agents' token. Where it is not set the owner acts, with their
+# token where the host has it, or else the stored sign-in. If the same user can
+# read both, that split guards against mistakes, not against a hostile agent.
 {
   config,
   lib,
@@ -72,16 +71,14 @@ in {
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = ''
-        A file holding the token `brain` uses: the agents', where the owner
-        has one of their own (ownerTokenFile). Whoever runs `brain` must be
-        able to read it. A stored sign-in (login) comes before it, except
-        under BRAIN_AGENT.
+        A file holding the agents' token, which `brain` uses where BRAIN_AGENT
+        is set and nowhere else. The agents must be able to read it.
       '';
     };
     ownerTokenFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "A file holding the owner's token, for `brain --owner`. The owner must be able to read it.";
+      description = "A file holding the owner's token, which `brain` uses where BRAIN_AGENT is not set, before a stored sign-in (login). The owner must be able to read it.";
     };
     login = lib.mkOption {
       default = null;
@@ -165,7 +162,7 @@ in {
         Type = "oneshot";
         User = user;
         ExecStart = "${brainCommand}/bin/brain import" + lib.concatMapStrings (tag: " --tag ${lib.escapeShellArg tag}") cfg.importSessions.tags;
-        # Unattended: BRAIN_AGENT keeps it on the static token, not a sign-in that expires.
+        # It sends as an agent.
         Environment = ["XDG_STATE_HOME=${config.users.users.${user}.home}/.local/state" "BRAIN_AGENT=1"];
         Nice = 10;
         IOSchedulingClass = "idle";

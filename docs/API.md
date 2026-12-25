@@ -1,4 +1,4 @@
-# brain API (0.28)
+# brain API (0.29)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -220,16 +220,38 @@ requests and CLI sign-in requests bypass environment proxies. Before saving a
 new sign-in, the CLI checks its bearer at `/v1/whoami`; if brain refuses the
 account, the previous sign-in stays in place.
 
-A stored sign-in comes before `BRAIN_TOKEN_FILE` (`programs.brain.tokenFile`):
-signed in, the person at the terminal acts as themselves. Agent launchers
-set `BRAIN_AGENT` (anything but empty or `0`): there the CLI uses
-`BRAIN_TOKEN_FILE` and never the sign-in, even if the file is missing or
-cannot be read. `--owner` uses `BRAIN_OWNER_TOKEN_FILE` when it is set and
-the stored sign-in otherwise, also under `BRAIN_AGENT`. A command without the
-sign-in's settings (`BRAIN_LOGIN_CONFIG`) knows only the token files. Static tokens go
-to `BRAIN_URL`; stored sign-ins go only to their configured `publicBaseUrl`.
-Neither follows a redirect: the CLI names the address it was sent to.
-`brain whoami` reports the method and actor.
+### Who acts at the command line
+
+`BRAIN_AGENT` alone decides (0.29), and no option changes it. The profile that
+starts an agent harness sets it.
+
+| `BRAIN_AGENT` | also in the environment | who acts | with |
+|---|---|---|---|
+| set (not empty, not `0`) | anything | an agent | `BRAIN_TOKEN_FILE` (`programs.brain.tokenFile`); without it, or if it cannot be read, the command stops |
+| not set | a harness's mark | nobody: the command stops and names the harness | |
+| not set | `BRAIN_OWNER_TOKEN_FILE` (`programs.brain.ownerTokenFile`) | the owner | that token; if it cannot be read, the command stops |
+| not set | a stored sign-in | the owner | the sign-in |
+| not set | neither, `BRAIN_TOKEN_FILE` or not | nobody: the command stops and asks for `brain login` | |
+
+The marks are `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` (Claude Code), `OMPCODE`
+and `OMP_BRAIN` (omp), `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CODEX_CI`,
+`CODEX_SANDBOX` and `CODEX_SANDBOX_NETWORK_DISABLED` (Codex), `ANTIGRAVITY_AGENT`
+(Antigravity), and `AI_AGENT`, whose value is the harness's name.
+An agent under a harness that leaves none of them, whose profile forgot
+`BRAIN_AGENT`, acts as the owner. `brain login` is refused to an agent;
+`brain logout` needs no identity and works everywhere.
+
+This prevents mistakes and is no lock: a program that runs as the same user can
+unset the variable, and can read the owner's token file and sign-in.
+
+`brain whoami` says first who acts and why, then the token's actor and trust.
+Where an agent has an owner's token, or the owner an agent's, it says that before
+anything else.
+Static tokens go to `BRAIN_URL`; stored sign-ins go only to their configured
+`publicBaseUrl`. Neither follows a redirect: the CLI names the address it was
+sent to.
+
+### The stored sign-in
 
 The CLI stores tokens in `$XDG_STATE_HOME/brain/login.json` (default
 `~/.local/state/brain/login.json`, mode `0600`), bound to these client settings.
@@ -241,9 +263,8 @@ provider omits `expires_in`, the CLI assumes 900 seconds. It saves the new
 refresh token even if the accompanying access token is unusable. A provider
 that cannot be reached, or answers without deciding (5xx, 429, a redirect),
 leaves the sign-in as it is: try again. A refusal, or an answer that was
-lost, ends it, and every command then says so until `brain login`, or
-`brain logout` to go on with `BRAIN_TOKEN_FILE`: the CLI never changes from
-the person to the agent by itself. `brain logout` removes local
+lost, ends it, and every command then says so until `brain login`: the CLI
+never changes from the owner to an agent. `brain logout` removes local
 credentials (including leftover temporary files) and requests revocation when
 configured; it does not modify static token files.
 
@@ -1982,8 +2003,8 @@ one title stop it before it writes anything (add the cards to one with
 than one line) is reported, with its cards, and left out; the rest go on
 (`--json` lists them under `skipped`).
 
-Run it once, with a token cleared for every card (`brain --owner
-decks-from-props`), and not twice at once. A less-cleared caller sees a
+Run it once, with a token cleared for every card (the
+owner's), and not twice at once. A less-cleared caller sees a
 card in a deck hidden from it as in no deck, and would make it a second
 deck; cards hidden from the caller wait for a token that sees them; two
 runs at once can both make the same deck.

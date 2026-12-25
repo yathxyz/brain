@@ -43,10 +43,11 @@ in
         everything = "\n".join(said)
         assert "agents (token agents): trust agent" in everything, everything
         assert "Ada (token me): trust owner" in everything, everything
+        assert "the owner, because BRAIN_AGENT is not set" in everything and "an agent, because BRAIN_AGENT is set" in everything
         assert everything.count("What the pump cost") == 2, "once when added, once for its owner, never for the agents"
         # After the restore, as before it.
         assert "Pump house: the valve order" in ada("brain search valve")
-        assert "What the pump cost" in ada("brain --owner search tag:private")
+        assert "What the pump cost" in ada("brain search tag:private")
         ada("brain zoom | grep squeaks")
         # The database is closed to other roles again.
         grants = machine.succeed("sudo -u postgres psql -Atc \"select datacl from pg_database where datname = 'brain'\"")

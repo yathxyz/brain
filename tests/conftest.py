@@ -8,6 +8,7 @@ or the check in brain/nix/tests.nix).
 
 import base64
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,12 @@ import pytest
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
+import brain_cli  # noqa: E402
 import brain_server  # noqa: E402
+
+# The tests may themselves run under an agent harness: each says for itself who acts.
+for name in ("BRAIN_AGENT", *brain_cli.HARNESS_MARKS):
+    os.environ.pop(name, None)
 
 # The tags that hide a record here, as a deployment would configure them.
 # Every other tag in the tests is free: brain's code names only log, the

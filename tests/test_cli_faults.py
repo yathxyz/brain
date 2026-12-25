@@ -366,16 +366,17 @@ def test_ctrl_c_while_connecting_does_not_sign_the_owner_out(monkeypatch, signed
 
 def test_a_sign_in_that_ended_is_not_replaced_by_the_agent_in_silence(brain, signed_in):
     """The provider really refuses (a session that expired). That command says so; the next one, in the same script,
-    writes as the agent and says nothing. `brain logout` is how one chooses the agents' token."""
+    wrote as the agent and said nothing. After `brain logout` neither does it."""
     with answering(lambda handler, _: reply(handler, b'{"error": "invalid_grant"}', 400)) as server:
         with serving(server) as provider:
             store, here = signed_in(provider + "/token")
             assert "brain login" in brain("agenda", **here).stderr
             after = brain("--json", "add", "note", "Written after the session expired", **here)
-    assert after.returncode != 0 or "agents@test" in after.stderr, json.loads(after.stdout)["created_by_title"]
+    assert after.returncode != 0 and not after.stdout
     assert not store.exists() or "still-good" not in store.read_text()
     assert brain("logout", **here).returncode == 0
-    assert json.loads(brain("--json", "whoami", **here).stdout)["token"] == "agents"
+    signed_out = brain("--json", "whoami", **here)
+    assert signed_out.returncode == 1 and not signed_out.stdout and "run `brain login` once" in signed_out.stderr
 
 
 @pytest.mark.parametrize("command", ["new", "edit"])

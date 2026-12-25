@@ -369,7 +369,7 @@ async function toastsFor(
 for (const [command, stdout, toast] of [
   ['brain add memory "Ferns like shade" -t plants', ADD, 'Saved memory 90c400c7: Ferns like shade'],
   ['cd /work/repo && brain add memory "Ferns like shade"', ADD, 'Saved memory 90c400c7: Ferns like shade'],
-  ['BRAIN_PROJECT=x brain --owner add note "Ferns like shade"', ADD, 'Saved memory 90c400c7: Ferns like shade'],
+  ['BRAIN_PROJECT=x brain add note "Ferns like shade"', ADD, 'Saved memory 90c400c7: Ferns like shade'],
   ['echo body | /run/current-system/sw/bin/brain add note T --body-file -', ADD, 'Saved memory 90c400c7: Ferns like shade'],
   ["brain add note T --body-file - <<'EOF'\nbrain search x\nEOF", ADD, 'Saved memory 90c400c7: Ferns like shade'],
   ['brain task add "Water the ferns" --due 2026-01-09 -p A', TASK, 'Saved task:20260109-101500: Water the ferns'],

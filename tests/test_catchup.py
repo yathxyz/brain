@@ -557,7 +557,8 @@ def test_an_agents_token_is_told_who_may(api, brain):
     make(api, word())
     brain("catchup", token="agents")
     refused = brain("catchup", "--seen", token="agents", code=1)
-    assert "only the owner" in refused and "brain login" in refused and "brain --owner catchup --seen" in refused
+    assert "only the owner" in refused and "BRAIN_AGENT is set" in refused
+    assert "in their own terminal: brain catchup --seen" in refused
 
 
 def test_ready_answers_blocked_and_names_the_record(api, brain):
