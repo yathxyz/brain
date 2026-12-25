@@ -353,7 +353,8 @@ def test_an_edit_leaves_what_brain_says_of_a_kept_file(files):
     made = keep(files, PNG, tags=[], props={"filename": "a.png"})
     url, own = f"/v1/nodes/{made['id']}", {k: v for k, v in made["props"].items() if k != "filename"}
     for change in ({"kind": "note"}, {"set_props": {"sha256": "0" * 64}},
-                   {"set_props": {"location": {"kind": "unknown"}}}, {"unset_props": ["location"]}, {"props": {"mime": "text/html"}}, {"set_props": {"size": True}}):
+                   {"set_props": {"location": {"kind": "unknown"}}}, {"unset_props": ["location"]},
+                   {"props": {"mime": "text/html"}}, {"set_props": {"size": True}}):
         assert files.api("PATCH", url, body=change).status == 400, change
     assert files.api.ok("PATCH", url, body={"props": {"filename": "b.png"}})["props"] == {**own, "filename": "b.png"}
     assert files.api.ok("PATCH", url, body={"props": made["props"], "title": "New"})["props"] == made["props"]
