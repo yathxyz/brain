@@ -237,8 +237,8 @@ in {
         (brain-embed.service), reached over a Unix socket, that turns the
         records' text into vectors. No text leaves the host. It takes up to
         1.5 GB of memory; Nix downloads the model and compiles its server
-        (llama.cpp) on this host. Without it, or while it is down, search goes
-        by words'';
+        (llama.cpp) on this host, which takes more than 4 GB while it builds.
+        Without it, or while it is down, search goes by words'';
       threads = lib.mkOption {
         type = lib.types.ints.positive;
         default = 2;

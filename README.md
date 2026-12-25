@@ -113,7 +113,8 @@ pkgs.postgresql_18;` to `configuration.nix`; with one, upgrade that first
    sudo systemctl restart brain
    ```
 
-5. Check it, after a few seconds: the first start makes the tables. `brain` acts as your agents, `brain --owner` as you:
+5. Check it, after a few seconds (the first start makes the tables). `brain`
+   acts as your agents, `brain --owner` as you:
 
    ```sh
    brain whoami
@@ -121,6 +122,9 @@ pkgs.postgresql_18;` to `configuration.nix`; with one, upgrade that first
    ```
 
    If it cannot reach the service, `journalctl -u brain -n 20` says why.
+
+An agent that runs as you can read both files. Two tokens keep your agents
+from passing for you by mistake, not on purpose.
 
 The service listens on `127.0.0.1:7676` only. To use it from other machines,
 set `services.brain.listen.address` to an address in a private network and
@@ -171,8 +175,10 @@ the example. A token without it gets `no memory log within your clearance`.
 
 **Search by meaning** finds records that say the same in other words. It is
 off; `services.brain.meaning.enable = true;` switches it on. Nix then
-downloads a model of @MODEL@ and compiles llama.cpp, which @COMPILE@. The model runs on your
-machine, takes up to 1.5 GB of memory, and no text leaves it.
+downloads a model of 310 MB and compiles llama.cpp, which needs more than 4 GB
+of memory (with less, the build fails at `npm run build`) and takes a long
+time on a small machine. The model runs on your machine, takes up to 1.5 GB of
+memory, and no text leaves it.
 
 ## Backup and restore
 
@@ -196,6 +202,8 @@ sudo systemctl start brain
 
 For a dump every night in `/var/backup/postgresql`, NixOS has
 `services.postgresqlBackup = { enable = true; databases = [ "brain" ]; };`.
+Those are SQL: in place of the `pg_restore` line, use `sudo zcat
+/var/backup/postgresql/brain.sql.gz | sudo -u postgres psql -v ON_ERROR_STOP=1`.
 Copy the dumps to another machine.
 
 ## Layout
@@ -232,7 +240,8 @@ context at its start and after a compaction; a failed wake is said there, not
 left as silence.
 
 - The Claude Code mod (`plugin.json` name `brain`): name its folder in
-  `CLAUDE_CODE_PLUGIN_DIRS`. The wake is a section of the system prompt;
+  `CLAUDE_CODE_PLUGIN_DIRS`; on NixOS that is
+  `${config.programs.brain.package}/share/brain/claude-code`. The wake is a section of the system prompt;
   `/brain` opens the agenda or a search in a pane, and a toast says when a
   `brain add` or `brain task add` saved something. Where `brain` is not
   installed it does nothing.
