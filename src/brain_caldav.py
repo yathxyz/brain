@@ -66,8 +66,8 @@ COLLECTION = (
     f"      OR (n.props->>'closed')::timestamptz > now() - interval '{CLOSED_DAYS} days')"
 )
 HREF_COLUMNS = (
-    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-uid' ORDER BY i.value LIMIT 1) AS uid"
-    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-href' ORDER BY i.value LIMIT 1) AS href_name"
+    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-uid' ORDER BY i.created_at, i.value LIMIT 1) AS uid"
+    ", (SELECT i.value FROM identifier i WHERE i.node_id = n.id AND i.scheme = 'ical-href' ORDER BY i.created_at, i.value LIMIT 1) AS href_name"
 )
 
 

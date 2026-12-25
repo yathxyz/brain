@@ -314,7 +314,8 @@ def _configured_caller(cur, config, label, token):
         raise SystemExit(f"token {label}: its clearance lists tags that hide nothing;"
                          f" those that do are {', '.join(sorted(config['hiding'])) or 'none'}")
     cur.execute(
-        "SELECT node_id FROM identifier WHERE scheme = 'brain-actor' AND value = %s",
+        "SELECT i.node_id, n.trust::text AS trust FROM identifier i JOIN node n ON n.id = i.node_id"
+        " WHERE i.scheme = 'brain-actor' AND i.value = %s",
         (token["actor"]["name"],),
     )
     row = cur.fetchone()
@@ -330,6 +331,9 @@ def _configured_caller(cur, config, label, token):
         )
     else:
         actor = row["node_id"]
+        if row["trust"] != "owner":  # taken before 0.25.1, when any writer could
+            print(f"token {label}: its author is record {actor}, which a client made: look at it, and give"
+                  " the token's actor another name if it is not meant", file=sys.stderr, flush=True)
     if token.get("projector") and token.get("readOnly"):
         raise SystemExit(f"token {label}: a projector writes, so it cannot be read-only")
     if token.get("tasks") and (token.get("projector") or token.get("readOnly")):
@@ -677,6 +681,8 @@ def similar_memories(cur, title, but=()):
     cur.execute(
         "SELECT id, title, trust::text AS trust, round(similarity(title, %s)::numeric, 2) AS similarity"
         " FROM node WHERE kind = 'memory' AND deleted_at IS NULL AND title %% %s AND id <> ALL (%s::uuid[])"
+        " AND NOT EXISTS (SELECT 1 FROM edge e JOIN node newer ON newer.id = e.src AND newer.deleted_at IS NULL"
+        "  WHERE e.dst = node.id AND e.type = 'supersedes' AND e.retracted_at IS NULL)"
         " ORDER BY similarity DESC, id LIMIT 5",
         (title, title, list(but)),
     )
@@ -1967,7 +1973,9 @@ def recall(cur, caller, query, body):
     try:
         # Checked on its own, as a log with no line would not read it.
         cur.execute("SELECT '' ~* %s", (pattern,))
-        cur.execute(f"SELECT * FROM ({LINE_ROWS}) l WHERE '#' || pos || ' ' || date || ' ' || text ~* %s"
+        # As brain_format prints it, with a space before a star that is the text's own.
+        cur.execute(f"SELECT * FROM ({LINE_ROWS}) l WHERE '#' || pos || ' ' || date"
+                    " || CASE WHEN text LIKE '*%%' THEN '  ' ELSE ' ' END || text ~* %s"
                     " ORDER BY pos DESC LIMIT %s", (pattern, limit))
         found = cur.fetchall()
     except errors.InvalidRegularExpression as error:
@@ -3041,9 +3049,12 @@ def recent(cur, caller, query, body):
 PINNED = "coalesce(n.trust = 'owner' AND n.props->'pinned' = 'true'::jsonb, false)"
 WAKE_LIVE = (
     "n.kind = 'memory' AND n.deleted_at IS NULL AND NOT EXISTS ("
-    " SELECT 1 FROM edge e JOIN node newer ON newer.id = e.src AND newer.deleted_at IS NULL"
-    " WHERE e.dst = n.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
-    f"  AND (e.trust = 'owner' OR NOT {PINNED}))"
+    " WITH RECURSIVE newer (id, deleted_at) AS ("
+    "  SELECT n.id, now() UNION SELECT m.id, m.deleted_at FROM newer"
+    "  JOIN edge e ON e.dst = newer.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
+    f"   AND (e.trust = 'owner' OR NOT {PINNED})"
+    "  JOIN node m ON m.id = e.src AND m.id <> n.id WHERE newer.deleted_at IS NOT NULL)"
+    " SELECT 1 FROM newer WHERE deleted_at IS NULL)"
 )
 WAKE_ROWS = (
     "SELECT id, title, trust, project, dated, pinned, rank FROM ("
@@ -4619,8 +4630,11 @@ def mcp_show_rows(cur, caller, args, start):
     if group <= 2:
         index = position if group == 2 else 0
         sql = SHOW_LINKS.format(tags="") + " LIMIT %s OFFSET %s"
-        with closing(mcp_db_rows(cur, sql, (nid, 500 - index, index))) as rows:
+        with closing(mcp_db_rows(cur, sql, (nid, 501 - index, index))) as rows:
             for i, link in enumerate(rows, index):
+                if i == 500:
+                    yield [2, i], "  (more links than these 500 are not shown)"
+                    break
                 yield [2, i], brain_format.link_text(link)
     if args.get("history"):
         before = " AND r.revision <= %s" if group == 3 else ""

@@ -53,7 +53,7 @@ def results(nodes):
 def result(node):
     found = {"meaning": "  [by meaning]", "some words": "  [some of the words]"}.get(node.get("by"), "")
     line = (f"{record_ref(node)}  {node['kind']:<9} "
-            f"{mark(node)}{node.get('title') or '(untitled)'}{tag_list(node)}{found}" + warning(node))
+            f"{mark(node)}{one_line(node.get('title') or '(untitled)')}{tag_list(node)}{found}" + warning(node))
     return line + "\n    " + " ".join(node["snippet"].split()) if node.get("snippet") else line
 
 
@@ -87,7 +87,7 @@ def tag_list(node):
 def link_text(link):
     arrow = "->" if link["forward"] else "<-"
     return (f"  {arrow} {link['rel']:<14} {record_ref(link)}  {link['kind']:<9} "
-            f"{link['title'] or '(untitled)'}  [edge {link['edge_id']}]")
+            f"{one_line(link['title'] or '(untitled)')}  [edge {link['edge_id']}]")
 
 
 def field_hint(record, name):
@@ -293,7 +293,7 @@ def compress_prompt(prompt):
 
 
 def similar(nodes):
-    return "\n".join(f"  {short_id(n['id'])}  ({n['trust']}, similarity {n['similarity']})  {n['title']}"
+    return "\n".join(f"  {short_id(n['id'])}  ({n['trust']}, similarity {n['similarity']})  {one_line(n['title'])}"
                      for n in nodes)
 
 

@@ -49,7 +49,8 @@ learns, the next can find.
 - Link what belongs together: `--link about:<id>` when adding, or
   `brain link <src> <type> <dst>`. `brain kinds` lists node kinds and edge
   types. A newer fact that replaces an older one: `brain link <new>
-  supersedes <old>` rather than deleting the old one.
+  supersedes <old>` rather than deleting the old one. Deleting the new one
+  brings the old one back: if neither holds, delete both.
 - External identifiers make records findable and stop duplicates:
   `--id url:https://...`, `--id doi:10...`, `--id commit:<sha>`.
   `brain show doi:10...` resolves them.
