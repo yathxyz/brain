@@ -204,6 +204,21 @@ so and stop: do not close the other task to get free.
 acknowledges each one (`brain catchup`). Until then its task, and what waits for
 it, is blocked: `finished, not read yet`. Acknowledging is the owner's alone.
 
+**Tell brain of what you made for the owner:** each page, film, build or report, once
+it is finished, with what it is made of and its state:
+
+    brain artifact https://claude.ai/... "Tide board" --about "High and low water" --project tides --from page
+    brain artifact films/new.mp4 "Launch film" --waits "Is it loud enough?"
+    brain artifact ID --current        --outdated "why"        --parked "why"
+    brain artifact https://... "New board" --replaces ID
+
+The address names the thing: tell the same one again to change its record, never make a
+second one. `--from` names the files or the subfolder it is made of, not the whole repository:
+when those change, `brain artifacts --check` finds it out of date. Ask one
+question at a time with `--waits`, and say `--current` once you have the answer.
+`brain artifacts` lists them all. Leave out pages about private matters, titles included,
+unless a hiding tag (`-t`) covers them. Only the owner says `--answered`.
+
 A task body links to other records just like a note: write
 `[label](task:20261201-151207)` or `[label](brain:<id>)`. When you change the body,
 brain updates the links within your clearance and trust. A task-only
@@ -338,7 +353,14 @@ contacting a server or reading a token.
     brain changes [--after CURSOR|now] [--kind K] [--follow]
     brain catchup [--kind K] [--tag T]      what is new to the owner: finished agents, then day by day
     brain catchup --seen [CURSOR]           the owner has read the last list shown here
-    brain catchup --ack ID... [--cursor C]  the owner has read these closing records
+    brain catchup --ack ID... [--cursor C]  the owner has read these closing records, or seen these pages
+    brain artifact ADDRESS|ID ["<title>"] [--about TEXT] [--project P] [--from PATH]... [--type T]
+                   [--waits QUESTION | --outdated WHY | --parked [WHY] | --current] [--replaces ID]...
+                   [--version V] [--version-now V] [--at ADDRESS] [--changed WHEN] [-t TAG]...
+                                       tell brain of a page, film or build made for the owner
+    brain artifacts [--state S,S] [--project P] [--all]      all of them, what waits for the owner first
+    brain artifacts --check                 see whether what they are made of here has changed since
+    brain artifacts --answered ID... | --not-needed ID...    the owner has dealt with what these asked
     brain import -t TAG... [--harness claude|codex|omp] [--dry-run]
     brain kinds      brain whoami      brain --json <command> ...
 

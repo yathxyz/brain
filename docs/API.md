@@ -1,4 +1,4 @@
-# brain API (0.27)
+# brain API (0.28)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -120,12 +120,13 @@ A token declared with `reviews = true` (0.19.1) is for a review client
 membership, nodes, edges, tasks, MCP and CalDAV. Clearance holds as for
 any token: it sees and reviews only the cards its clearance reaches.
 
-A token declared with `acknowledge = true` (0.25) is for a button that
-acknowledges closing records (§6) and nothing else: it is good for
-`POST /v1/catchup/acknowledged` and refused (403) on every other route,
+A token declared with `acknowledge = true` (0.25) is for the owner's buttons
+on what agents finished, and nothing else: it is good for
+`POST /v1/catchup/acknowledged` (closing records, §6, and artifacts, §15) and,
+since 0.28, `POST /v1/artifacts/answered` (§15), and refused (403) on every other route,
 every read, `POST /v1/catchup/seen`, MCP and CalDAV included. It needs
 `trust = "owner"`, without which brain refuses to start, and its `actor` is
-who acknowledged. Any reference but a live closing record within its
+who acknowledged. Any reference but a live record of those within its
 clearance answers the same 404, whether a record is there or not.
 
 A token has at most one of `projector`, `readOnly`, `tasks`, `notes`,
@@ -345,7 +346,10 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/changes?after=&wait=&kind=&limit=` | the change feed (§6) |
 | `GET /v1/catchup?new=1&kind=&tag=&limit=&before=&after=` | what changed, newest first, and what of it is new to the owner (§6) |
 | `POST /v1/catchup/seen` | the owner has caught up to a cursor (§6) |
-| `POST /v1/catchup/acknowledged` | the owner has read an agent's closing record (§6) |
+| `POST /v1/catchup/acknowledged` | the owner has read an agent's closing record (§6), or seen one artifact (§15) |
+| `GET /v1/artifacts?state=&project=&news=1&limit=&offset=` | pages, films and builds made for the owner, each with its state (§15) |
+| `POST /v1/artifacts` | tell brain of one, or what is now true of it (§15) |
+| `POST /v1/artifacts/answered` | the owner has dealt with what one waited for (§15) |
 | `POST /v1/log/lines` | add a line to the memory log (§13) |
 | `GET /v1/log/blocks`, `POST /v1/log/blocks` | the compressions due, the next one's prompt; answer one (§13) |
 | `POST /v1/log/redo` | drop a summary and those above it, to compress them again (§13) |
@@ -927,6 +931,14 @@ clearance for every hiding tag declared but the memory log's (403
 otherwise), since it covers every write, those hidden from a lesser
 token too.
 
+**Pages and builds (0.28).** The first page of what is new (`new=1` without
+`before`, and without a `kind` that leaves them out) has the key `artifacts`:
+the entries of §15 that are new to the owner or wait for them, one for each
+thing however often it was written to. `tag` holds for them too.
+`more_artifacts` is true when they did not all fit; `GET /v1/artifacts?news=1`
+has the rest. Their writes stay in `changes`, with the kind `artifact`: a
+client that shows the group leaves them out of its days.
+
 **Closing records.** An agent that finishes leaves a note tagged
 `closing-record`. The owner acknowledges each by itself; the position does
 not. On a live one `node.acknowledged` is `{"at": "…"}` or `null` (the key is
@@ -934,7 +946,7 @@ absent on every other record). While it is `null`, the record's newest write
 is `new`, however old, and its earlier writes are not, so it is listed as new
 once. `POST /v1/catchup/acknowledged` with `{"id": REF, "cursor": "19102"}` acknowledges it and
 answers `{"id", "at"}`, nothing more; it takes owner trust (403
-otherwise). Anything but a live closing record within clearance answers 404.
+otherwise). Anything but a live closing record (or artifact, §15) within clearance answers 404.
 `cursor` is that of the list the owner read it in. It is required, so that no
 text is acknowledged unseen: a record written to since is refused (409) and
 should be shown again.
@@ -967,7 +979,8 @@ position, so it never tells of a hidden one.
 one), `brain_task_batch` (the structured list of §5, not command lines),
 `brain_item`, `brain_journal_add`, `brain_journal_list` (§12), `brain_read_field`,
 `brain_changes` (`GET /v1/catchup` of §6, with `new` a boolean; it reads only, no tool moves the
-owner's position or acknowledges), and `brain_decks`, `brain_due` and `brain_review` (§14); these four answer in JSON.
+owner's position or acknowledges), `brain_artifacts` and `brain_artifact` (§15: the list, and telling of one), and `brain_decks`,
+`brain_due` and `brain_review` (§14); these six answer in JSON.
 The single task tool declares `body`, `state`, `priority`, `due`, `scheduled`,
 `recur` and `waiting_on` as strings. Only the batch tool also accepts `null`
 in its schema for those fields. On a change, `brain_edit` and `brain_task` refuse `null` for what they
@@ -1197,6 +1210,8 @@ Over MCP, `brain_edit` refuses a new body for a note (or any record)
 whose body is longer than `brain_show` shows (§7); `brain edit` changes it.
 
 ### HTML pages
+
+An artifact (§15) may be an HTML page as a note may, and all of this holds for it.
 
 A held note may be a whole HTML page with its scripts, as assistants make
 them, instead of Markdown. A write gives `html` in place of `body`:
@@ -1988,6 +2003,137 @@ A chatbot adds a card with `brain_add` and puts it in a deck with
 read-only token reads decks, cards, reviews and what is due; a review token (0.19.1,
 §2) reads them and writes reviews and nothing else; a task or note token
 does neither (403).
+
+## 15. Pages, films and builds (0.28)
+
+What agents made for the owner is a record of the kind `artifact`, wherever
+the thing is: a page on claude.ai or any other address, a file or folder on a
+machine, a page brain holds (§11). brain points at films and builds and
+does not store them. There is one record for one address, its identifier:
+`url:https://…` or `path:HOST:/whole/path`.
+
+### Telling
+
+`POST /v1/artifacts` makes the record, or changes the one its address names.
+Only the fields given change; the answer is the entry below, with `told`:
+`new`, `updated` or `unchanged`. Any client that sees the record and may write
+can keep it true, as with a task: it is stored with agent trust at most.
+
+| Field | |
+|---|---|
+| `url`, or `host` and `path` | where it is. With `id`, where it is **now**: the old address goes on naming the record |
+| `id` | a record instead of an address: an artifact, or a note that is an HTML page, which becomes one |
+| `title` | what it is called; needed for a new one |
+| `about` | what it is, in one line |
+| `type` | one word: `page`, `film`, `picture`, `sound`, `build`, `report`, … Without it, by the address |
+| `project` | the short name of the project that made it, that of its task `project:NAME` |
+| `source` | what it is made of: `{"host", "paths": […], "commit", "whole"}`. `paths` are the files or the subfolder it is made of; `whole: true` says they are a whole repository |
+| `provider`, `version` | who serves it, and its version there |
+| `state`, `question`, `why` | what the teller says of its state (below) |
+| `moved` | what was found to have moved on (below) |
+| `replaces` | a list of the older artifacts it takes the place of: an edge `supersedes` to each |
+| `tags`, `add_tags`, `remove_tags` | as for any record; a new one takes `tags` only |
+| `changed_at` | when the thing last changed. Without it, now, for a new one and when its version, commit or address changes |
+
+A note that holds an HTML page and is told of keeps its id, page, text, tags,
+links and history, and its kind becomes `artifact`; an owner's note only at the
+owner's word. When the page is brought in anew (§11), the artifact's version
+goes with it. A new artifact sent without `tags` takes those of what it
+replaces (`inherited_tags` in the answer), so a hidden one is not opened by
+a forgotten tag. 409: the address names a deleted record, one that is no
+artifact and no page, or another than `id`; or the artifacts would replace each other in a circle.
+
+`POST /v1/nodes` makes no artifacts and `PATCH /v1/nodes/{ref}` leaves their
+kind and props alone (400); title, body, tags, page and deletion are changed there as for
+any record.
+
+### The state
+
+The first of these that holds:
+
+| `state` | Holds when |
+|---|---|
+| `replaced` | a live artifact the caller sees supersedes it; `replaced_by` is the newest in the chain |
+| `parked` | a teller said so, or the task `project:NAME` the caller sees is `hold` or `cancelled` |
+| `waits` | a teller said so, with `question`, the one thing the owner is asked |
+| `outdated` | a teller said so, with `why`; or a fact in `moved` |
+| `current` | a teller said so, as is taken of a new one that says nothing |
+| `unjudged` | nobody has judged it (`"state": null` when told) |
+
+brain knows by itself what replaced it and how its project's task stands. The
+rest it is told, and it never guesses from age: `changed_at` is there to be
+shown. A teller cannot say `replaced`; it names the older one in `replaces`.
+
+`moved` tells a fact, which the record keeps beside what it says of itself:
+
+- `{"commit": ID, "at": "YYYY-MM-DD"}`, the **first** commit since the noted
+  one that touched `source.paths`, and its day; `{"commit": null}` when nothing
+  of them differs after all. Sending the first one makes each later check say
+  the same, so it is news once. Of a whole repository this makes no state, only a `remark`: notes and tests
+  change there too.
+- `{"version": V}`, the version found at the address; another than the noted
+  one makes it `outdated`, the same one clears that.
+
+Telling a new version, commit or address ends `outdated`, whoever said it,
+and clears what was found of the earlier one.
+
+`POST /v1/artifacts/answered` with `{"id", "cursor", "answer"}` is the owner's one press on
+what waits: `answer` is `answered` (without it) or `not needed`, and `cursor`
+that of the list shown. The artifact is then `current` and its `why` has the question. It
+does not carry the answer, which goes where the question came from. It gives `{"id", "at"}`
+and nothing more; 409 when the record was written to since that list, 404
+for anything but an artifact that waits, within clearance. An acknowledging token is good for it.
+
+### Listing
+
+`GET /v1/artifacts`:
+
+```json
+{"results": [{"id": "…", "title": "Tide board", "about": "High and low water", "type": "page",
+              "state": "outdated", "question": null, "why": "commits to page since 2026-12-24", "remark": null,
+              "state_at": "2026-12-24", "state_by": null,
+              "replaced_by": null, "replaces": [{"id": "…", "title": "Tide table"}], "project": "tides",
+              "source": {"host": "alpha", "paths": ["/srv/tides/page"], "commit": "4f1c…", "whole": false},
+              "provider": "pages.example.org", "version": "3", "open": {"url": "https://pages.example.org/tides"},
+              "changed_at": "2026-12-23T10:00:00Z", "tags": ["tides"],
+              "news": "changed", "news_at": "2026-12-24T18:00:00Z"}],
+ "counts": {"waits": 0, "current": 4, "outdated": 1, "unjudged": 0, "replaced": 1, "parked": 0},
+ "more": false, "cursor": "19102", "seen": {"cursor": "19000", "at": "…"}}
+```
+
+- Order: what waits, then what is in use (`current`, `outdated`, `unjudged`) by `changed_at`,
+  newest first, then what is replaced, then what is parked. A page folds the last two.
+- `state=waits,current` lists only those, `project=NAME` only that project's,
+  `news=1` only what is new and what waits. `counts` are of all the caller
+  sees, or of the `project` given. `limit` is 1 to 200, 100 without it; an answer
+  stops at 64 KiB: go by `more`, and ask on with `offset` the number you have.
+- `why` says why the state is what it is, wherever there is something to say.
+  `state_by` is `{"actor", "owner"}` of the write that said it, `null` where
+  brain worked it out (but for `replaced`, where it is who linked the two) or that write
+  is hidden from the caller; `state_at` is when, a time, or a day for a fact in `moved`, or `null`.
+  `remark` is a fact beside the state that does not decide it.
+- `open` has `url`, or `host` and `path`; `held: true`, alone or beside them, means that
+  `GET /v1/nodes/{id}/html` gives the page.
+- `news` is `new`, `changed`, `replaced` or `null`, `news_at` when. It
+  counts from the owner's position (§6), and from when they marked this one as seen:
+  `POST /v1/catchup/acknowledged` with its `id` and the list's `cursor`. A write
+  after that is news again. A replaced one has no news while the one in its place has.
+
+A record, successor or project hidden from the caller is in no list, count,
+name or state it gets: what a hidden artifact replaced shows to it as it was before.
+
+Over MCP, `brain_artifacts` is this list and `brain_artifact` the telling, both in JSON. On the command line:
+
+    brain artifact https://pages.example.org/tides "Tide board" --about "High and low water" --project tides --from page
+    brain artifact ID --waits "Which blue?"     --outdated "the numbers are old"   --parked "no sea yet"   --current
+    brain artifact films/new.mp4 "Launch film, second cut" --replaces ID
+    brain artifacts [--state S,S] [--project NAME] [--all]
+    brain artifacts --check
+    brain artifacts --answered ID...            --not-needed ID...
+
+A path is on this machine, `HOST:/path` on another. `--from` notes the machine,
+the paths and the commit that is out there. `--check` looks, for each artifact
+made on this machine, whether its source differs from that commit, and tells brain.
 
 ## Known limits
 

@@ -36,6 +36,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -305,9 +306,9 @@ def page_options(args):
 
 
 def is_page(node):
-    """Whether NODE is a note that is an HTML page."""
+    """Whether NODE is an HTML page brain holds, a note or an artifact."""
     page = node["props"].get("page")
-    return node["kind"] == "note" and isinstance(page, dict) and page.get("format") == "html"
+    return node["kind"] in ("note", "artifact") and isinstance(page, dict) and page.get("format") == "html"
 
 
 def page_bytes(client, nid, revision=None):
@@ -636,14 +637,27 @@ def wait_command(client, args):
     return fetch_task(client, task["id"])
 
 
-def last_list(client):
-    """Where the cursor of the last list shown is kept, for --seen to mean that
+def last_list(client, name="catchup"):
+    """Where the cursor of the last list NAME shown is kept, for --seen to mean that
     list and not what came since. One for each token: an agent that lists
     under the same user does not move what the owner was shown."""
     who = "sign-in" if client.login_config else client.token
-    name = hashlib.sha256(f"{client.url}\n{who}".encode()).hexdigest()[:16]
+    key = hashlib.sha256(f"{client.url}\n{who}".encode()).hexdigest()[:16]
     home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    return home / "brain" / f"catchup-{name}"
+    return home / "brain" / f"{name}-{key}"
+
+
+def shown_cursor(client, *names):
+    """The newest cursor of the last lists shown under NAMES, or None."""
+    kept = [last_list(client, name) for name in names]
+    return max((path.read_text().strip() for path in kept if path.exists()), key=lambda cursor: int(cursor or 0),
+               default=None)
+
+
+def keep_cursor(client, name, cursor):
+    kept = last_list(client, name)
+    kept.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    kept.write_text(cursor + "\n")
 
 
 def show_closing_records(client, args):
@@ -665,8 +679,7 @@ def show_closing_records(client, args):
 
 def catchup_command(client, args):
     """brain catchup, --seen and --ack. Listing moves nothing in brain."""
-    kept = last_list(client)
-    shown = kept.read_text().strip() if kept.exists() else None
+    shown = shown_cursor(client, "catchup")
     try:
         if args.seen is not None:
             cursor = args.seen or shown
@@ -698,18 +711,177 @@ def catchup_command(client, args):
         page = client.call("GET", "/v1/catchup", {**query, "before": page["changes"][-1]["cursor"]})
         out["changes"] += page["changes"]
     out["more"] = False
+    if out.pop("more_artifacts", False):
+        out["artifacts"] = [entry for entry in artifact_pages(client, {"news": "1"})["results"]
+                            if not args.tag or args.tag in entry["tags"]]
     if args.json:
         return out
     say(brain_format.catchup(out))
     if args.kind or args.tag:
         print("\nThis is a part of what is new, so it does not count for --seen.")
         return out
-    kept.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    kept.write_text(out["cursor"] + "\n")
+    keep_cursor(client, "catchup", out["cursor"])
     if out["changes"]:
         print("\nRead it all? brain catchup --seen", end="")
-        print(";  a finished agent: brain catchup --ack ID" if any(
+        print(";  a finished agent or one page: brain catchup --ack ID" if out.get("artifacts") or any(
             "acknowledged" in change["node"] for change in out["changes"]) else "")
+    return out
+
+
+def artifact_pages(client, query):
+    """The whole list of artifacts, page after page."""
+    out = page = client.call("GET", "/v1/artifacts", query)
+    while page["more"]:
+        page = client.call("GET", "/v1/artifacts", {**query, "offset": len(out["results"])})
+        out["results"] += page["results"]
+    out["more"] = False
+    return out
+
+
+def artifacts_command(client, args):
+    """brain artifacts: the list, --check, and the owner's --answered and --not-needed."""
+    if args.check:
+        return check_sources(client, args)
+    if done := args.answered or args.not_needed:
+        cursor = shown_cursor(client, "artifacts", "catchup")
+        if not cursor:
+            raise BrainError("nothing was listed here yet: run brain artifacts first")
+        out = []
+        for ref in done:
+            out.append(client.call("POST", "/v1/artifacts/answered", body={
+                "id": ref, "cursor": cursor, "answer": "answered" if args.answered else "not needed"}))
+            if not args.json:
+                say(f"{brain_format.short_id(out[-1]['id'])} no longer waits", flush=True)
+        return out
+    out = artifact_pages(client, {"state": args.state, "project": args.project})
+    if not args.json:
+        say(brain_format.artifacts(out, folded=not args.all and not args.state))
+        if not args.state and not args.project:
+            keep_cursor(client, "artifacts", out["cursor"])
+            if out["counts"]["waits"]:
+                print("\nAnswered one? brain artifacts --answered ID (or --not-needed ID)")
+    return out
+
+
+def this_host():
+    return socket.gethostname().partition(".")[0].lower()
+
+
+def git(folder, *words):
+    """What git says in FOLDER, or None where it refuses or there is no repository."""
+    try:
+        done = subprocess.run(["git", "-C", str(folder), *words], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def folder_of(path):
+    return path if path.is_dir() else path.parent
+
+
+def made_of(names):
+    """The source of an artifact made of the files or folders NAMES here, at the commit that is out."""
+    paths = [Path(name).resolve() for name in names]
+    if missing := [str(path) for path in paths if not path.exists()]:
+        raise BrainError(f"--from names nothing here: {', '.join(missing)}")
+    source = {"host": this_host(), "paths": [str(path) for path in paths]}
+    top = git(folder_of(paths[0]), "rev-parse", "--show-toplevel")
+    commit = top and git(top, "rev-parse", "--verify", "HEAD")
+    if not commit:
+        return source
+    if not all(path.is_relative_to(top) for path in paths):
+        raise BrainError("--from names paths of more than one repository")
+    if git(top, "status", "--porcelain", "--", *source["paths"]):
+        print("brain: what it is made of has changes that are not committed; the commit noted does not have them",
+              file=sys.stderr)
+    return {**source, "commit": commit, **({"whole": True} if Path(top) in paths else {})}
+
+
+def moved_since(source):
+    """(id, day) of the first commit here that changed what SOURCE names since its commit; None when it is as it
+    was, False when that cannot be told here."""
+    folder = folder_of(Path(source["paths"][0]))
+    top = git(folder, "rev-parse", "--show-toplevel")
+    if not top or git(top, "cat-file", "-e", source["commit"] + "^{commit}") is None:
+        return False
+    # The content first: the same change can stand there as another commit, after a squash or a rebase.
+    if git(top, "diff", "--quiet", "--no-ext-diff", "--no-textconv", source["commit"], "HEAD", "--",
+           *source["paths"]) is not None:
+        return None
+    since = git(top, "rev-list", "--reverse", "--timestamp", f"{source['commit']}..HEAD", "--", *source["paths"])
+    if since is None:
+        return False
+    if not since:
+        return None
+    stamp, commit = since.splitlines()[0].split()
+    return commit, f"{datetime.fromtimestamp(int(stamp), timezone.utc):%Y-%m-%d}"
+
+
+def check_sources(client, args):
+    """Tell brain which artifacts made on this machine have a source that has moved on, or has not after all."""
+    out = []
+    for entry in artifact_pages(client, {"project": args.project})["results"]:
+        source = entry["source"]
+        if not source or not source["commit"] or source["host"] != this_host() or entry["state"] in ("replaced", "parked"):
+            continue
+        moved = moved_since(source)
+        if moved is False:
+            say(f"{brain_format.short_id(entry['id'])}  not checked, its source or commit is not here: {entry['title']}",
+                file=sys.stderr)
+            continue
+        told = client.call("POST", "/v1/artifacts", body={
+            "id": entry["id"], "moved": {"commit": moved[0], "at": moved[1]} if moved else {"commit": None}})
+        out.append(told)
+        if not args.json and told["told"] != "unchanged":
+            say(brain_format.artifact(told))
+    if not args.json:
+        print(f"{len(out)} checked, {sum(told['told'] != 'unchanged' for told in out)} changed")
+    return out
+
+
+def artifact_address(name):
+    """How NAME, as given on the command line, names an artifact: the fields of a request."""
+    if re.match(r"https?://", name):
+        return {"url": name}
+    host, colon, path = name.partition(":")
+    if colon and path.startswith("/") and brain_location.valid_host(host):
+        return {"host": host, "path": path}
+    if "/" in name or Path(name).exists():
+        path = Path(name).resolve()
+        if not path.exists():
+            raise BrainError(f"{name} is nothing here; on another machine it is HOST:/path")
+        return {"host": this_host(), "path": str(path)}
+    return {"id": name}
+
+
+def tell_artifact(client, args):
+    """brain artifact: tell brain of a finished thing, or what is now true of one."""
+    body = artifact_address(args.address)
+    if "id" in body and args.at:
+        body = {**artifact_address(args.at), **body}
+    task = os.environ.get("BRAIN_TASK", "")
+    project = args.project or (task.removeprefix("project:") if task.startswith("project:") and args.title else None)
+    for name, value in (("title", args.title), ("about", args.about), ("type", args.type), ("project", project),
+                        ("provider", args.provider), ("version", args.version), ("changed_at", args.changed),
+                        ("replaces", args.replaces), ("tags", [] if args.public else args.tags)):
+        if value is not None:
+            body[name] = value
+    if args.source:
+        body["source"] = made_of(args.source)
+    if args.version_now:
+        body["moved"] = {"version": args.version_now}
+    if args.waits:
+        body |= {"state": "waits", "question": args.waits}
+    elif args.outdated:
+        body |= {"state": "outdated", "why": args.outdated}
+    elif args.parked is not None:
+        body |= {"state": "parked", "why": args.parked or None}
+    elif args.current:
+        body["state"] = "current"
+    out = client.call("POST", "/v1/artifacts", body=body)
+    if not args.json:
+        say(f"{out['told']}\n{brain_format.artifact(out)}")
     return out
 
 
@@ -1251,8 +1423,40 @@ def command():
     what = p.add_mutually_exclusive_group()
     what.add_argument("--seen", nargs="?", const="", metavar="CURSOR",
                       help="you have read the last whole list shown here, or up to CURSOR (`cursor` with --json)")
-    what.add_argument("--ack", nargs="+", metavar="ID", help="you have read these closing records")
+    what.add_argument("--ack", nargs="+", metavar="ID", help="you have read these closing records, or seen these pages and builds")
     p.add_argument("--cursor", help="with --ack: that of the list you read them in, if not the last one shown here")
+
+    p = commands.add_parser("artifact", help="tell brain of a page, film or build made for the owner, or of its state")
+    p.add_argument("address", help="where it is: a web address, a path here, HOST:/path, or the id of a record")
+    p.add_argument("title", nargs="?", help="what it is called (needed the first time)")
+    p.add_argument("--about", metavar="TEXT", help="what it is, in one line")
+    p.add_argument("--at", metavar="ADDRESS", help="with an id: where it is now")
+    p.add_argument("--project", metavar="NAME", help="the project that made it (default: that of BRAIN_TASK)")
+    p.add_argument("--from", action="append", dest="source", metavar="PATH",
+                   help="a file or subfolder here that it is made of (repeatable); its commit is noted")
+    p.add_argument("--type", help="one word: page, film, picture, build, report, ... (default: by its address)")
+    p.add_argument("--provider", help="who serves it, if the address does not say")
+    p.add_argument("--version", help="its version at that address")
+    p.add_argument("--version-now", metavar="VERSION", help="the version you found there; another makes it out of date")
+    what = p.add_mutually_exclusive_group()
+    what.add_argument("--current", action="store_true", help="it is as it should be (what a new one is)")
+    what.add_argument("--waits", metavar="QUESTION", help="it waits for the owner, with the one question")
+    what.add_argument("--outdated", metavar="WHY", help="it is out of date")
+    what.add_argument("--parked", nargs="?", const="", metavar="WHY", help="it is put aside")
+    p.add_argument("--replaces", action="append", metavar="ID", help="an older artifact it takes the place of (repeatable)")
+    p.add_argument("--changed", metavar="WHEN", help="when the thing last changed, if not now (ISO, with offset)")
+    tags = p.add_mutually_exclusive_group()
+    tags.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG", help="the tags it has (repeatable)")
+    tags.add_argument("--public", action="store_true", help="no tags, also when what it replaces has some")
+
+    p = commands.add_parser("artifacts", help="pages, films and builds made for the owner, each with its state")
+    p.add_argument("--state", help="only these, with commas: waits, current, outdated, unjudged, replaced, parked")
+    p.add_argument("--project", metavar="NAME", help="only this project's")
+    p.add_argument("--all", action="store_true", help="the replaced and the parked too, which are only counted otherwise")
+    what = p.add_mutually_exclusive_group()
+    what.add_argument("--answered", nargs="+", metavar="ID", help="you have answered what these waited for")
+    what.add_argument("--not-needed", nargs="+", metavar="ID", help="what these waited for needs no answer")
+    what.add_argument("--check", action="store_true", help="see here whether what each is made of has changed since")
 
     p = commands.add_parser("export", help="tasks as an Org file, or references as BibLaTeX (read-only copies)")
     p.add_argument("format", choices=["org", "bib"])
@@ -1709,6 +1913,10 @@ def command():
                 return
     elif args.command == "catchup":
         out = catchup_command(client, args)
+    elif args.command == "artifact":
+        out = tell_artifact(client, args)
+    elif args.command == "artifacts":
+        out = artifacts_command(client, args)
     elif args.command == "export":
         if args.format == "bib":
             # The change feed is never pruned, so from the start it holds every reference, each as

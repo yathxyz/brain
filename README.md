@@ -220,6 +220,7 @@ Copy the dumps to another machine.
 | `src/brain_schedule.py` | when a flashcard is due: FSRS-6 over its reviews |
 | `src/brain_meaning.py` | search by meaning: what is embedded, the model's client, the worker |
 | `src/brain_files.py` | the folder of the files it keeps, and the check of it |
+| `src/brain_artifacts.py` | what the record of a page, film or build says of it, and the state that follows |
 | `src/brain_page.py` | an HTML page kept as a note: its text, links and warnings, and the sandbox it is shown in (shared) |
 | `src/brain_cli.py` | the `brain` command (standard library only) |
 | `src/brain_import.py`, `brain_task_import.py` | the session importer, the one-time task importer |

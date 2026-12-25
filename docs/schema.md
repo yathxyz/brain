@@ -145,6 +145,15 @@ Decisions taken:
    backup before real files go in; that backup is not built yet.** The
    migration adds this one table and changes no row or table there was: to undo it,
    drop the table and remove the folder.
+10. **What agents made is a kind, its state is in no column** (migration 025).
+   An `artifact` is a node whose address is its identifier (`url:` or
+   `path:HOST:`), so one thing has one record, and what replaced it an edge
+   `supersedes`. The props hold what was told (`judged`, with the revision in
+   which it was said, whose row in `change` says who and when) and the facts
+   found (`moved`); the service works the state out from these, the edges and the project's task when
+   asked (`src/brain_artifacts.py`), so nothing goes stale and each caller gets the state that follows
+   from what it may see. It may hold an HTML page as a note does. That the owner has seen one is a row
+   of `acknowledged`, whose `digest` is then the last change they had seen (`docs/API.md` §15).
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,
@@ -417,7 +426,7 @@ Chatbots without a shell reach brain through the public gateway
 
 ## HTML pages as notes
 
-A note may be an HTML page (migration 018, `API.md` §11). It is a property
+A note, or an artifact (decision 10), may be an HTML page (migration 018, `API.md` §11). It is a property
 of the note, not a kind: tags, links, history, trust and search are the same.
 
 The note's `body` holds the page's readable text and `props.page` its hash,
