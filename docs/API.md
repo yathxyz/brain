@@ -437,7 +437,7 @@ Errors are JSON `{"error": "…"}` with the status that fits: 400 a bad
 request, 401 no or unknown token, 403 trust, or a route the token is not
 for, 404 not found or hidden from the token, 409 a conflict (stale revision, duplicate), 411 a
 body without a `Content-Length`, 413 one over 2 MiB (these two close the
-connection). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
+connection, once the rest of the body, up to 64 MiB, has been read and dropped). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
 HTML page (§11), once the token is known to be good for them.
 A duplicate live edge returns 409 naming the submitted endpoints, type and
 key (empty if omitted). Retracting the edge frees that combination.
@@ -927,7 +927,9 @@ one), `brain_task_batch` (the structured list of §5, not command lines),
 owner's position or acknowledges), and `brain_decks`, `brain_due` and `brain_review` (§14); these four answer in JSON.
 The single task tool declares `body`, `state`, `priority`, `due`, `scheduled`,
 `recur` and `waiting_on` as strings. Only the batch tool also accepts `null`
-in its schema for those fields.
+in its schema for those fields. On a change, `brain_edit` and `brain_task` refuse `null` for what they
+could only clear with it: leave out what should stay, and send an empty text to clear a field.
+An argument of the wrong shape (a list for a text, a text for a boolean) is a tool error; a number may come as text.
 The batch tool takes the task's own fields, tags, revision checks, deletion
 and client ids, not arbitrary props, identifiers or links. The tools that
 write take `tags`, and their descriptions name the hiding tags the caller

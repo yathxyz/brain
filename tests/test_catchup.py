@@ -601,18 +601,13 @@ def test_the_upgrade_leaves_nothing_new_and_nothing_held(cluster, service_config
         deleted = {"id": cur.fetchone()["id"]}
     config["migrations"] = str(SRC / "migrations")
     brain_server.migrate(config)
-    listening = dict(brain_server.LISTEN_DATABASE)
-    try:
-        with brain_server.make_server(config) as server, serving(server) as url:
-            api = client(url, config)
-            assert listing(api, new=1)["changes"] == [] and listing(api)["seen"] is not None
-            held = look(api, {"id": task}, "owner")
-            assert held["may"] == "go" and held["unread"] == []
-            closing(api, held)
-            assert look(api, held)["may"] == "wait" and len(listing(api, new=1)["changes"]) == 1
-            # One that was deleted then was not there to be read.
-            patch(api, deleted, deleted=False)
-            assert [u["title"] for u in look(api, held)["unread"]][:1] == ["deleted record"]
-    finally:
-        brain_server.LISTEN_DATABASE.clear()
-        brain_server.LISTEN_DATABASE.update(listening)
+    with brain_server.make_server(config) as server, serving(server) as url:
+        api = client(url, config)
+        assert listing(api, new=1)["changes"] == [] and listing(api)["seen"] is not None
+        held = look(api, {"id": task}, "owner")
+        assert held["may"] == "go" and held["unread"] == []
+        closing(api, held)
+        assert look(api, held)["may"] == "wait" and len(listing(api, new=1)["changes"]) == 1
+        # One that was deleted then was not there to be read.
+        patch(api, deleted, deleted=False)
+        assert [u["title"] for u in look(api, held)["unread"]][:1] == ["deleted record"]

@@ -307,49 +307,44 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
                                                                   "020-catching-up.sql"]
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None
-    listening = dict(brain_server.LISTEN_DATABASE)
-    try:
-        with brain_server.make_server(config) as server, serving(server) as url:
-            def ok(method, path, token="owner", **kwargs):
-                response = request(url, method, path, token=token, **kwargs)
-                assert 200 <= response.status < 300, (response.status, response.body)
-                return response.json()
+    with brain_server.make_server(config) as server, serving(server) as url:
+        def ok(method, path, token="owner", **kwargs):
+            response = request(url, method, path, token=token, **kwargs)
+            assert 200 <= response.status < 300, (response.status, response.body)
+            return response.json()
 
-            assert request(url, "GET", "/v1/health", token=None).status == 200
-            numbers = {}
-            for title, alias in aliases.items():
-                task = ok("GET", f"/v1/nodes/task:{alias}")
-                assert task["title"] == title and re.fullmatch(r"[0-9]{8}-[0-9]{6}", task["number"])
-                assert [i["value"] for i in task["identifiers"] if i["scheme"] == "task"] == [task["number"]]
-                assert ok("GET", f"/v1/nodes/task:{task['number']}")["id"] == task["id"]
-                numbers[title] = task["number"]
-            assert len(set(numbers.values())) == 3
-            # Backfilled in creation order, from the creation second on.
-            assert numbers["open task"] < numbers["hidden task"] < numbers["later task"]
+        assert request(url, "GET", "/v1/health", token=None).status == 200
+        numbers = {}
+        for title, alias in aliases.items():
+            task = ok("GET", f"/v1/nodes/task:{alias}")
+            assert task["title"] == title and re.fullmatch(r"[0-9]{8}-[0-9]{6}", task["number"])
+            assert [i["value"] for i in task["identifiers"] if i["scheme"] == "task"] == [task["number"]]
+            assert ok("GET", f"/v1/nodes/task:{task['number']}")["id"] == task["id"]
+            numbers[title] = task["number"]
+        assert len(set(numbers.values())) == 3
+        # Backfilled in creation order, from the creation second on.
+        assert numbers["open task"] < numbers["hidden task"] < numbers["later task"]
 
-            # The hidden task stays hidden by either spelling.
-            for ref in (aliases["hidden task"], numbers["hidden task"]):
-                assert request(url, "GET", f"/v1/nodes/task:{ref}", token="laptop").status == 404
-            # An old number still links, and a write through it works.
-            note = ok("POST", "/v1/nodes", body={"kind": "note", "title": "New note",
-                                                 "body": f"[later](task:{aliases['later task']})"})
-            link, = note["links"]
-            assert (link["title"], link["number"]) == ("later task", numbers["later task"])
-            changed = ok("PATCH", f"/v1/tasks/task:{aliases['open task']}", body={"state": "next"})
-            assert changed["number"] == numbers["open task"] and changed["props"]["state"] == "next"
-            hit, = ok("GET", "/v1/search?q=task:" + aliases["open task"])["results"]
-            assert hit["number"] == numbers["open task"]
+        # The hidden task stays hidden by either spelling.
+        for ref in (aliases["hidden task"], numbers["hidden task"]):
+            assert request(url, "GET", f"/v1/nodes/task:{ref}", token="laptop").status == 404
+        # An old number still links, and a write through it works.
+        note = ok("POST", "/v1/nodes", body={"kind": "note", "title": "New note",
+                                             "body": f"[later](task:{aliases['later task']})"})
+        link, = note["links"]
+        assert (link["title"], link["number"]) == ("later task", numbers["later task"])
+        changed = ok("PATCH", f"/v1/tasks/task:{aliases['open task']}", body={"state": "next"})
+        assert changed["number"] == numbers["open task"] and changed["props"]["state"] == "next"
+        hit, = ok("GET", "/v1/search?q=task:" + aliases["open task"])["results"]
+        assert hit["number"] == numbers["open task"]
 
-            fresh = ok("POST", "/v1/tasks", body={"title": "New after upgrade"})
-            assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", fresh["number"]) and fresh["number"] > numbers["later task"]
-            batch = ok("POST", "/v1/tasks/batch", body={"operations": [
-                {"op": "add", "title": "Batched", "client_id": "deployed-batch"},
-                {"op": "done", "ref": f"task:{aliases['later task']}"}]})
-            added, done = batch["results"]
-            assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", added["number"]) and done["number"] == numbers["later task"]
-    finally:
-        brain_server.LISTEN_DATABASE.clear()
-        brain_server.LISTEN_DATABASE.update(listening)
+        fresh = ok("POST", "/v1/tasks", body={"title": "New after upgrade"})
+        assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", fresh["number"]) and fresh["number"] > numbers["later task"]
+        batch = ok("POST", "/v1/tasks/batch", body={"operations": [
+            {"op": "add", "title": "Batched", "client_id": "deployed-batch"},
+            {"op": "done", "ref": f"task:{aliases['later task']}"}]})
+        added, done = batch["results"]
+        assert re.fullmatch(r"[0-9]{8}-[0-9]{6}", added["number"]) and done["number"] == numbers["later task"]
 
     # The pre-011 link event keeps the clearance 011 gave it: only readers
     # cleared for every hiding tag see it.

@@ -130,14 +130,8 @@ def module_api(cluster, service_config, request):
     cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)
     config = {**service_config, "database": f"host={cluster['sockets']} dbname={db} user=brain"}
     brain_server.migrate(config)
-    # make_server points the change feed's listener at this database: point it back after.
-    listening = dict(brain_server.LISTEN_DATABASE)
-    try:
-        with brain_server.make_server(config) as server, serving(server) as url:
-            yield client(url, config)
-    finally:
-        brain_server.LISTEN_DATABASE.clear()
-        brain_server.LISTEN_DATABASE.update(listening)
+    with brain_server.make_server(config) as server, serving(server) as url:
+        yield client(url, config)
 
 
 def client(url, config=None):

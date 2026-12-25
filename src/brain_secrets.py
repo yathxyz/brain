@@ -14,7 +14,7 @@ SECRETS = re.compile(
     r"|\bsk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{32,}"
     r"|\bxox[abposr]-[A-Za-z0-9-]{10,}"
     r"|\bhf_[A-Za-z0-9]{30,}"
-    r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."
+    r"|(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{13,}\.eyJ[A-Za-z0-9_-]{10,}\."
 )
 
 

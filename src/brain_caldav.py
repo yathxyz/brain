@@ -24,6 +24,7 @@ ctag), MKCALENDAR, MOVE, writing an event.
 import re
 import uuid
 import xml.etree.ElementTree as ET
+from datetime import timezone
 from email.utils import format_datetime
 from urllib.parse import quote, unquote, urlsplit
 
@@ -233,7 +234,8 @@ def task_props(task, which=None):
         q(DAV, "getcontenttype"): lambda: element(q(DAV, "getcontenttype"),
                                                   text=EVENT_CONTENT_TYPE if which else CONTENT_TYPE),
         q(DAV, "getlastmodified"): lambda: element(q(DAV, "getlastmodified"),
-                                                   text=format_datetime(task["updated_at"], usegmt=True)),
+                                                   text=format_datetime(task["updated_at"].astimezone(timezone.utc),
+                                                                        usegmt=True)),
         q(CAL, "calendar-data"): data,
     }
 
@@ -258,7 +260,7 @@ def wanted_props(body):
     prop = root.find(q(DAV, "prop"))
     if prop is None:
         return None
-    return [child.tag for child in prop]
+    return list(dict.fromkeys(child.tag for child in prop))
 
 
 # --- the requests ---------------------------------------------------------------
@@ -341,7 +343,7 @@ def report(cur, caller, path, body):
         raise Fail(400, "the request body is not XML") from None
     wanted = wanted_props(body) or [q(DAV, "getetag"), q(CAL, "calendar-data")]
     if request.tag == q(CAL, "calendar-multiget"):
-        out = []
+        out, named = [], set()
         for ref in request.iter(q(DAV, "href")):
             target = urlsplit(ref.text or "").path
             try:
@@ -350,6 +352,9 @@ def report(cur, caller, path, body):
                 found = resource(cur, member, name) if member == ("event" if events else "task") else None
             except Fail:
                 found = None
+            if (target if found is None else found[0]) in named:
+                continue
+            named.add(target if found is None else found[0])
             if found is None:
                 node = element(q(DAV, "response"), href(target),
                                element(q(DAV, "status"), text="HTTP/1.1 404 Not Found"))
@@ -548,8 +553,7 @@ def serve(handler, method):
                 raise failure from error
         if status == 207:
             headers = {"Content-Type": 'application/xml; charset="utf-8"'}
-        send(handler, status, b"" if method == "HEAD" else data, headers,
-             length=len(data) if method == "HEAD" else None)
+        send(handler, status, data, headers)
     except core.Fail as failure:
         status = failure.status
         headers = {"WWW-Authenticate": 'Basic realm="brain"'} if status == 401 else {}
@@ -561,13 +565,13 @@ def serve(handler, method):
         print(f"{method} {route} {status} {label}", flush=True)
 
 
-def send(handler, status, data, headers, length=None):
+def send(handler, status, data, headers):
     handler.send_response(status)
     for key, value in headers.items():
         handler.send_header(key, value)
-    handler.send_header("Content-Length", str(len(data) if length is None else length))
+    handler.send_header("Content-Length", str(len(data)))
     if handler.close_connection:
         handler.send_header("Connection", "close")
     handler.end_headers()
-    if data:
+    if data and handler.command != "HEAD":
         handler.wfile.write(data)
