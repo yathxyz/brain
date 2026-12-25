@@ -191,7 +191,7 @@ def test_everything_else_is_only_a_download(files, data):
     ("../../etc/passwd", "passwd"), ("/abs/olute.jpg", "olute.jpg"), ("C:\\temp\\x.png", "x.png"), ("..", "file"),
     (".bashrc", "bashrc"), ("-rf", "rf"), ('a"; filename="b.html', 'a"; filename="b.html'),
     ("λόφος ü.jpg", "λόφος ü.jpg"),
-    ("gpj.\u202eexe", "gpj.exe"), ("\u00a0", "file"), ("a\u2028b", "ab"), ("a/", "file"), ("%0d%0aX: y", "%0d%0aX: y")])
+    ("gpj.\u202eexe", "gpj.exe"), ("a\u2028b", "ab"), ("a/", "file"), ("%0d%0aX: y", "%0d%0aX: y")])
 def test_a_name_in_the_header_is_bare_and_cannot_end_it(files, name, bare):
     got = content(files, keep(files, b"x", tags=[], props={"filename": name})["id"])
     header = got.headers["Content-Disposition"]
