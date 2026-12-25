@@ -90,6 +90,15 @@ def test_a_phrase_after_a_colon_stays_a_phrase(module_api):
     assert by_words(api, f'{w} title:"growth cone"') == [phrase]
 
 
+def test_an_excluded_phrase_after_a_colon_excludes_the_phrase(module_api):
+    """`brain tag 'moss -title:"growth cone"'` marked records it was told to leave out."""
+    api, w = module_api, word()
+    add(api, f"{w} title: the growth cone")
+    apart, other = add(api, f"{w} title: growth of the cone"), add(api, f"{w} cone")
+    assert set(by_words(api, f'{w} -title:"growth cone"')) == {apart, other}
+    assert dry(api, f'{w} -title:"growth cone"') == 2
+
+
 # --- the limit of a query (find 10) -----------------------------------------
 
 def test_a_long_list_of_ors_is_refused_and_not_read_as_ands(module_api):
@@ -110,6 +119,8 @@ def test_the_title_finder_finds_a_title_whose_accents_are_typed_apart(module_api
     api, w = module_api, word()
     nid = add(api, f"{w} cafe\u0301")
     assert in_title(api, f"{w} {asked}") == [nid]
+    exactly = api.ok("GET", "/v1/titles?" + urlencode({"title": f"{w} {asked}"}))["results"]
+    assert [row["id"] for row in exactly] == [nid]
 
 
 def test_a_memory_whose_accents_are_typed_apart_is_a_near_duplicate(module_api):
@@ -166,13 +177,28 @@ def test_a_heap_of_accents_in_a_text_does_not_hold_the_other_writers(module_api)
 
 
 @pytest.mark.parametrize("fields", [{"body": "a" + MARKS * 200}, {"title": "a" + MARKS * 200},
-                                    {"set_props": {"author": [{"family": "a" + MARKS * 200}]}}])
+                                    {"set_props": {"author": [{"family": "a" + MARKS * 200}]}},
+                                    {"body": "\u0f40" + "\u0f73" * 150}])  # one letter that is two accents
 def test_a_heap_of_accents_is_refused_before_it_is_written(module_api, monkeypatch, fields):
     """An edit is looked at whole only after the write, which would be too late."""
     note = add(module_api, word())
     monkeypatch.setattr(brain_server, "check_content", None)
     refused = module_api("PATCH", f"/v1/nodes/{note}", body=fields)
     assert refused.status == 400 and "accents in a row" in refused.json()["error"]
+
+
+def test_a_heap_of_accents_in_a_new_memory_is_refused_before_it_is_compared(module_api, monkeypatch):
+    monkeypatch.setattr(brain_server, "similar_memories", None)
+    refused = module_api("POST", "/v1/nodes", body={"kind": "memory", "title": "a" + MARKS * 200})
+    assert refused.status == 400 and "accents in a row" in refused.json()["error"]
+
+
+def test_a_record_that_held_a_heap_before_can_still_be_changed(module_api, monkeypatch):
+    with monkeypatch.context() as before:
+        before.setattr(brain_server, "check_marks", lambda fields: None)
+        note = add(module_api, word(), body="a" + MARKS * 200)
+    for fields in ({"add_tags": ["old"]}, {"deleted": True}):
+        module_api.ok("PATCH", f"/v1/nodes/{note}", body=fields)
 
 
 def test_ordinary_accents_are_kept(module_api):

@@ -643,17 +643,18 @@ def reject_secret(field, text):
 def check_marks(fields):
     """Refuse a heap of accents, before the write: PostgreSQL's normalize (022) takes time that grows with the square
     of the accents in a row, holds up all other writers meanwhile, and no statement limit stops it."""
-    for piece in re.findall(r"[^\x00-\u02ff]{201,}", json.dumps(fields, ensure_ascii=False, default=str)):
+    # A few letters are two accents in one; no letter is more.
+    for piece in re.findall(r"[^\x00-\u02ff]{100,}", json.dumps(fields, ensure_ascii=False, default=str)):
         run = 0
-        for c in piece:
-            run = run + 1 if unicodedata.combining(c) else 0
+        for letter in piece:
+            for c in unicodedata.normalize("NFD", letter):
+                run = run + 1 if unicodedata.combining(c) else 0
             if run > 200:
                 raise Fail(400, "more than 200 accents in a row")
 
 
 def check_content(node, *, previous_file_props=None, creating=False, journal_write=True):
     """Validate the node as a whole; fill an omitted journal occurrence on creation."""
-    check_marks([node["title"], node["body"], node["props"]])
     title = node["title"] or ""
     if "\n" in title or "\r" in title:
         raise Fail(400, "title must be one line; put the rest in the body")
@@ -691,13 +692,10 @@ def similar_memories(cur, title, but=()):
     """The live memories whose title is close to TITLE, but for the ids in BUT."""
     cur.execute("SELECT set_config('pg_trgm.similarity_threshold', %s, true)", (str(DUPLICATE_SIMILARITY),))
     cur.execute(
-        "SELECT id, title, trust::text AS trust,"
-        " round(similarity(normalize(title), normalize(%s))::numeric, 2) AS similarity"
-        " FROM node WHERE kind = 'memory' AND deleted_at IS NULL"
-        " AND normalize(title) %% normalize(%s) AND id <> ALL (%s::uuid[])"
-        " AND NOT EXISTS (SELECT 1 FROM edge e JOIN node newer ON newer.id = e.src AND newer.deleted_at IS NULL"
-        "  WHERE e.dst = node.id AND e.type = 'supersedes' AND e.retracted_at IS NULL)"
-        " ORDER BY similarity DESC, id LIMIT 5",
+        "SELECT n.id, n.title, n.trust::text AS trust,"
+        " round(similarity(normalize(n.title), normalize(%s))::numeric, 2) AS similarity"
+        f" FROM node n WHERE {WAKE_LIVE} AND normalize(n.title) %% normalize(%s) AND n.id <> ALL (%s::uuid[])"
+        " ORDER BY similarity DESC, n.id LIMIT 5",
         (title, title, list(but)),
     )
     return cur.fetchall()
@@ -1104,14 +1102,6 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
         raise Fail(400, SOURCES_ARE_PROJECTED)
     if body.get("kind") == "note" and names_org_id(body.get("identifiers")):
         raise Fail(400, ORG_ID_IS_PROJECTED)
-    if body.get("kind") == "memory" and isinstance(body.get("title"), str) and not flag_field(body, "force"):
-        replaced = [ref for outgoing, ref, fields in link_fields(body.get("links") or [], batch=batch)
-                    if outgoing and fields[0] == "supersedes"]
-        similar = similar_memories(cur, body["title"], [row["id"] for row in live_edge_ends(cur, replaced).values()])
-        if similar:
-            raise Fail(409, "similar memories exist: edit one of them, link the new one with "
-                       "supersedes, or add it with force if it is a distinct fact",
-                       {"similar": similar})
     kind = text_field(body, "kind", 64, True)
     title = text_field(body, "title", 1000, required=kind == "task")
     if batch and not title.strip():
@@ -1135,7 +1125,15 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
     identifiers = list(identifier_fields(raw_ids))
     links = list(link_fields(raw_links, batch=batch))
     record = {"kind": kind, "title": title, "body": text, "props": props, "occurred_at": occurred}
+    check_marks(record)
     check_content(record, creating=True)
+    if kind == "memory" and not flag_field(body, "force"):
+        replaced = [ref for outgoing, ref, fields in links if outgoing and fields[0] == "supersedes"]
+        similar = similar_memories(cur, title, [row["id"] for row in live_edge_ends(cur, replaced).values()])
+        if similar:
+            raise Fail(409, "similar memories exist: edit one of them, link the new one with "
+                       "supersedes, or add it with force if it is a distinct fact",
+                       {"similar": similar})
 
     # A retry may skip the write, never the checks on the submitted create.
     if task_client_id:
@@ -3017,7 +3015,7 @@ def titles(cur, caller, query, body):
     filters(query, clauses, params)
     if "title" in query:
         # This title exactly, case and all.
-        clauses.append("n.title = %s")
+        clauses.append("normalize(n.title) = normalize(%s)")
         params.append(query["title"][0])
     if not query.get("kind", [None])[0]:
         # As in search.

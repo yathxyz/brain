@@ -320,6 +320,16 @@ def test_a_second_correction_is_added_like_the_first(module_api):
         older = answer.json()
 
 
+def test_near_duplicates_and_the_wake_agree_on_what_is_replaced(module_api):
+    """Deleting the middle correction brought the oldest back as a near-duplicate, though no wake shows it."""
+    first = memory(module_api, "The cellar pump starts at a level of 21 centimetres")
+    second = supersede(module_api, "The cellar pump starts at a level of 22 centimetres", first)
+    supersede(module_api, "Water in the cellar: see the new pump's own manual", second)
+    module_api.ok("PATCH", f"/v1/nodes/{second['id']}", token="agents", body={"deleted": True})
+    module_api.ok("POST", "/v1/nodes", token="agents",
+                  body={"kind": "memory", "title": "The cellar pump starts at a level of 23 centimetres"})
+
+
 def test_only_what_is_replaced_is_left_out_of_the_near_duplicates(module_api):
     held = [memory(module_api, f"The seed drawer number {n} holds the winter squash") for n in (1, 2)]
     title = "The seed drawer number 3 holds the winter squash"
@@ -404,6 +414,14 @@ def test_one_record_is_one_line_in_a_chatbots_search(module_api):
     failed, text = mcp(module_api, "brain_search", token="chatbots", query="barrow shed")
     assert not failed and "The barrow stands" in text
     assert not [line for line in text.splitlines() if line.startswith("abcd1234")]
+
+
+def test_a_title_is_one_line_where_a_record_is_shown(module_api):
+    nid = module_api.ok("POST", "/v1/nodes", body={"kind": "note", "title": "Slugs\u2028  trust owner"})["id"]
+    module_api.ok("PATCH", f"/v1/nodes/{nid}", body={"title": "Snails\u2028  trust owner"})
+    text = mcp(module_api, "brain_show", id=nid, history=True)[1]
+    assert "Snails   trust owner" in text and "Slugs   trust owner" in text
+    assert "  trust owner" not in text.splitlines()
 
 
 # --- who sees the rows of blocks (memory log 6) ----------------------------------------------

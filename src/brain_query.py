@@ -30,7 +30,7 @@ PREFIXES = ("tag", "kind", "task", "date")
 OPERATORS = ("and", "or", "not")
 HELPING = set("am is are was were be been do does did has have had can could may might must shall should will would".split())
 TOKEN = re.compile(r'\(|\)|-(?=\()|-?"[^"]*"'
-                   r'|(?!(?i:' + "|".join(sorted(PREFIXES)) + r'):)[^\s()"-][^\s()"]*:(?="[^"]+")|[^\s()]+')
+                   r'|(?!-?(?i:' + "|".join(sorted(PREFIXES)) + r'):)-?[^\s()"-][^\s()"]*:(?="[^"]+")|[^\s()]+')
 PHRASE = re.compile(r'-?"[^"]*"')
 # The quotation marks a phone or a word processor puts for ".
 QUOTES = str.maketrans("“”„‟", '""""')
@@ -131,7 +131,7 @@ def plain_words(token):
 
 
 def tokens(text):
-    out = []
+    out, closing = [], False
     text = unicodedata.normalize("NFC", text).translate(QUOTES)
     for found in TOKEN.finditer(text):
         token = found[0]
@@ -140,10 +140,18 @@ def tokens(text):
         elif token.startswith("-") and prefixed(token[1:]):
             # -tag:x reads as not tag:x, as -word does in the full text.
             out += ["not", token[1:]]
+        elif token.startswith("-") and token.endswith(":") and text.startswith('"', found.end()):
+            # -title:"growth cone" excludes what title:"growth cone" finds: the phrase comes next.
+            out += ["not", "(", *plain_words(token[1:])]
+            closing = True
+            continue
         elif token in ("(", ")") or PHRASE.fullmatch(token) or prefixed(token):
             out.append(token)
         else:
             out += [token] if operator(token) else plain_words(token)
+        if closing:
+            out.append(")")
+            closing = False
     return out
 
 

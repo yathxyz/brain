@@ -108,13 +108,13 @@ def tags_text(record):
 def revision_text(rev, body_limit=None):
     header = (f"--- revision {rev['revision']} written {rev['written_at']} by {rev['written_by_title']}"
               f" (tags {tags_text(rev) or 'none'}, trust {rev['trust']}" + (", deleted" if rev["deleted_at"] else "") + ")")
-    return "\n".join([header, rev["title"] or "(untitled)", *([body_text(rev, body_limit)] if rev["body"] else [])])
+    return "\n".join([header, one_line(rev["title"] or "(untitled)"), *([body_text(rev, body_limit)] if rev["body"] else [])])
 
 
 def node(record, history=(), body_limit=None):
     """One record with its identifiers, links, body and, if given, earlier versions."""
     lines = [
-        record["title"] or "(untitled)",
+        one_line(record["title"] or "(untitled)"),
         f"  node id   {record['id']}" if record.get("number") else f"  id        {record['id']}",
         f"  kind      {record['kind']}    trust {record['trust']}    revision {record['revision']}",
         f"  tags      {tags_text(record) or '(none)'}",
