@@ -154,7 +154,7 @@ def test_a_review_id_tells_nothing_of_a_card_hidden_since(api):
 
 def test_migration_016_keeps_keys_and_every_other_name_unique(cluster, service_config, tmp_path, monkeypatch):
     # The service of now on tables of then, which have no closing records to ask for (020).
-    monkeypatch.setattr(brain_server, "unread_records", lambda cur, ids: {})
+    monkeypatch.setattr(brain_server, "unread_records", lambda cur, caller, ids: {})
     db = "brain_before_retry_keys"
     cluster["psql"](f"CREATE DATABASE {db} OWNER brain")
     cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)

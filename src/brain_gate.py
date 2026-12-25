@@ -14,6 +14,7 @@ import brain_format
 
 EDITS = ("Edit", "Write", "NotebookEdit")
 HELPERS = ("Agent", "Task", "Workflow")
+SHELLS = ("Bash", "Monitor")
 DOCUMENTS = (".md", ".org", ".txt")
 DRAWINGS = (".html", ".svg")
 GIT_READS_AND_SAVES = ("status", "log", "diff", "show", "add", "commit")
@@ -51,7 +52,7 @@ def refusal(task, tool, given):
             return None
         rest = "Until then read, research and write documents, but change no code."
     else:
-        if tool not in (*EDITS, *HELPERS, "Bash") or tool == "Bash" and only_records(given.get("command") or ""):
+        if tool not in (*EDITS, *HELPERS, *SHELLS) or tool in SHELLS and only_records(given.get("command") or ""):
             return None
         rest = ("Until then you can read, answer messages, use brain, and commit what you have; do not get round this."
                 " Say that you are blocked and stop.")

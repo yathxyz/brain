@@ -754,13 +754,13 @@ SHOW_LINKS = (f"SELECT nb.rel, nb.forward, nb.edge_id, n.id, n.kind, n.title{{ta
 
 
 def show(cur, caller, query, body, nid):
-    return node_details(cur, fetch_node(cur, find_node(cur, nid)))
+    return node_details(cur, caller, fetch_node(cur, find_node(cur, nid)))
 
 
 SHOWN_LINKS = 500
 
 
-def node_details(cur, node):
+def node_details(cur, caller, node):
     nid = node["id"]
     cur.execute(SHOW_IDENTIFIERS + " AND (scheme <> 'task' OR value = %s) ORDER BY scheme, value",
                 (nid, node["number"]))
@@ -771,7 +771,7 @@ def node_details(cur, node):
     if len(links) > SHOWN_LINKS:
         node["more_links"] = True
     if node["kind"] == "task":
-        add_waits(cur, [node])
+        add_waits(cur, caller, [node])
     return node
 
 
@@ -1166,7 +1166,7 @@ def add_node(cur, caller, query, body):
         return add_page(cur, caller, query, body)
     if body.get("kind") == "note" and "page" in (object_field(body, "props") or {}):
         raise Fail(400, PAGE_IS_BRAINS)
-    return node_details(cur, create_node(cur, caller, query, body))
+    return node_details(cur, caller, create_node(cur, caller, query, body))
 
 
 PAGE_IS_BRAINS = "props.page is brain's: it says which HTML page a note is; send the page itself as html"
@@ -1272,7 +1272,7 @@ def add_page(cur, caller, query, body):
         fields["props"] = {**(object_field(body, "props") or {}), "page": held}
         node = create_node(cur, caller, query, fields, named=page.names)
         keep_page(cur, node["id"], page)
-        return {**node_details(cur, node), "warnings": page.warnings, **({"imported": "new"} if source else {})}
+        return {**node_details(cur, caller, node), "warnings": page.warnings, **({"imported": "new"} if source else {})}
 
     current = fetch_node(cur, nid)
     held = held_page(current)
@@ -1636,7 +1636,7 @@ def remember(cur, caller, query, body):
             if (str(row["actor"]), line["title"], sorted(map(str, row["about"]))) != (
                     str(caller.actor), text, sorted(targets)):
                 raise refused(cur, f"client_id {client_id} is another line's")
-            return {**node_details(cur, line), "existing": True, **log_state(cur)}
+            return {**node_details(cur, caller, line), "existing": True, **log_state(cur)}
 
     cur.execute(LOG_LENGTH)
     props["pos"] = pos = cur.fetchone()["lines"]
@@ -1658,7 +1658,7 @@ def remember(cur, caller, query, body):
     while end % width == 0:
         cur.execute("INSERT INTO log_block (width, lo) VALUES (%s, %s)", (width, end - width))
         width *= 2
-    return {**node_details(cur, fetch_node(cur, nid)), **log_state(cur)}
+    return {**node_details(cur, caller, fetch_node(cur, nid)), **log_state(cur)}
 
 
 def due_count(cur):
@@ -1746,7 +1746,7 @@ def compress(cur, caller, query, body):
         block = fetch_node(cur, row["live_id"])
         if block["title"] != text:
             raise refused(cur, f"#{lo}-{hi} is already settled")
-        return {**node_details(cur, block), "existing": True, **log_state(cur)}
+        return {**node_details(cur, caller, block), "existing": True, **log_state(cur)}
     if width == 2:
         cur.execute("SELECT id FROM node WHERE kind = 'line' AND (props->>'pos')::int IN (%s, %s)", (lo, lo + 1))
     else:
@@ -1765,7 +1765,7 @@ def compress(cur, caller, query, body):
         cur.execute("INSERT INTO edge (src, dst, type, method, trust)"
                     " VALUES (%s, %s, 'summarizes', 'manual', 'agent')", (nid, target))
     cur.execute("UPDATE log_block SET live_id = %s WHERE width = %s AND lo = %s", (nid, width, lo))
-    return {**node_details(cur, fetch_node(cur, nid)), **log_state(cur)}
+    return {**node_details(cur, caller, fetch_node(cur, nid)), **log_state(cur)}
 
 
 def redo(cur, caller, query, body):
@@ -3269,23 +3269,25 @@ READ_TEXT = "k.node_id = n.id AND k.digest = brain_text_digest(n.title, n.body)"
 UNREAD = f"{CLOSING} AND NOT EXISTS (SELECT FROM acknowledged k WHERE {READ_TEXT})"
 
 
-def unread_records(cur, ids):
+def unread_records(cur, caller, ids):
     """The closing records about each task that the owner has yet to read, of those the caller sees."""
     cur.execute("SELECT DISTINCT e.dst, n.created_at AS since, n.id, n.title FROM edge e JOIN node n ON n.id = e.src"
                 f" WHERE e.dst = ANY(%s::uuid[]) AND e.type = 'about' AND e.retracted_at IS NULL AND {UNREAD}"
                 " ORDER BY n.created_at, n.id", (list(ids),))
     unread = {}
     for row in cur.fetchall():
+        if caller.tasks:  # it reads tasks, and no note
+            row.update(id=None, title=None)
         unread.setdefault(row.pop("dst"), []).append(row)
     return unread
 
 
-def add_waits(cur, tasks):
+def add_waits(cur, caller, tasks):
     """Give each task waits_for, what it waits for, unread, its closing records
     the owner has not read, and may, what it may do now."""
     cur.execute(WAITS, ([task["id"] for task in tasks],))
     rows = cur.fetchall()
-    unread = unread_records(cur, {record["id"] for record in (*tasks, *rows)})
+    unread = unread_records(cur, caller, {record["id"] for record in (*tasks, *rows)})
     waits = {}
     for row in rows:
         row["unread"] = unread.get(row["id"], [])
@@ -3299,13 +3301,13 @@ def add_waits(cur, tasks):
     return tasks
 
 
-def open_waiters(cur, nid):
+def open_waiters(cur, caller, nid):
     """The open tasks that wait for this one."""
     cur.execute(f"SELECT n.id, n.title, {TASK_NUMBER} FROM edge e JOIN node n ON n.id = e.src"
                 " WHERE e.dst = %s AND e.type = 'waits_for' AND e.retracted_at IS NULL AND n.deleted_at IS NULL"
                 " AND coalesce(n.props->>'state', 'todo') = ANY(%s) ORDER BY e.created_at, e.id",
                 (nid, list(brain_tasks.OPEN)))
-    return add_waits(cur, cur.fetchall())
+    return add_waits(cur, caller, cur.fetchall())
 
 
 def waiting_tasks(cur, caller, query, body):
@@ -3315,7 +3317,7 @@ def waiting_tasks(cur, caller, query, body):
                 " WHERE n.kind = 'task' AND n.deleted_at IS NULL AND coalesce(n.props->>'state', 'todo') = ANY(%s)"
                 " AND EXISTS (SELECT FROM edge e WHERE e.src = n.id AND e.type = 'waits_for' AND e.retracted_at IS NULL)"
                 " ORDER BY n.created_at, n.id", (list(brain_tasks.OPEN),))
-    return {"tasks": add_waits(cur, cur.fetchall())}
+    return {"tasks": add_waits(cur, caller, cur.fetchall())}
 
 
 # What a task token may send to a task route: the task's own fields and how
@@ -3415,6 +3417,13 @@ def create_task(cur, caller, query, body, *, batch=False, derived_client_id=Fals
             raise Fail(400, f"{stamp} is brain's: it is stamped on completion")
     props = {k: v for k, v in props.items() if v is not None}
     props.setdefault("state", "todo")
+    if props.get("closed") is not None:
+        try:
+            if not re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}([T ][0-9]{2}:[0-9]{2}[^,]*)?", props["closed"]):
+                raise ValueError  # Python reads spellings that PostgreSQL does not
+            datetime.fromisoformat(props["closed"]).astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            raise Fail(400, "closed must be a time, e.g. 2026-10-20T10:00:00Z") from None
     if props["state"] in brain_tasks.CLOSED:
         props.setdefault("closed", brain_tasks.utcnow().isoformat(timespec="seconds").replace("+00:00", "Z"))
     source = requested_source(cur, body["checklist_source"]) if body.get("checklist_source") is not None else None
@@ -3427,7 +3436,7 @@ def create_task(cur, caller, query, body, *, batch=False, derived_client_id=Fals
     }, task_client_id=client_id, batch=batch, submitted_links=body_links(text) if source else None)
     if source and not node.get("existing"):
         set_checklist_source(cur, node["id"], source)
-    add_waits(cur, [node])
+    add_waits(cur, caller, [node])
     if props["state"] == "next" and not node.get("existing"):
         refuse_next(node)
     return node
@@ -3446,12 +3455,12 @@ def task_state(row):
             **{key: row["props"].get(key) for key in brain_tasks.FIELDS}}
 
 
-def update_task(cur, caller, query, body, ref):
-    task, _ = _change_task(cur, caller, query, body, ref)
+def update_task(cur, caller, query, body, ref, *, occurrence_checked=False):
+    task, _ = _change_task(cur, caller, query, body, ref, occurrence_checked=occurrence_checked)
     return task
 
 
-def _change_task(cur, caller, query, body, ref, *, batch=False):
+def _change_task(cur, caller, query, body, ref, *, batch=False, occurrence_checked=False):
     """Change a task. expect_revision refuses the write if the task moved on;
     base_revision merges it field by field with what changed since."""
     own_fields_only(caller, body, TASK_TOKEN_CHANGES)
@@ -3473,8 +3482,9 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
     for key in ("title", "body"):
         if key in body:
             incoming[key] = body[key]
-    if any(key in body for key in TAG_CHANGES):
-        incoming["tags"] = retagged(body, current["tags"])
+    retagging = retagged(body, current["tags"]) if any(key in body for key in TAG_CHANGES) else None
+    if "tags" in body:
+        incoming["tags"] = retagging
     clashes = []
     if base_rev is not None and base_rev != current["revision"]:
         cur.execute(
@@ -3485,6 +3495,12 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
         if base is None:
             raise Fail(409, f"task {nid} has no revision {base_rev} to merge from")
         incoming, clashes = brain_tasks.merge(task_state(base), task_state(current), incoming)
+        if (not occurrence_checked and incoming.get("state") in brain_tasks.CLOSED
+                and incoming.get("recur", current["props"].get("recur"))
+                and base["props"].get("last_done") != current["props"].get("last_done")):
+            del incoming["state"]  # the occurrence the writer saw has been completed since
+    if retagging is not None and "tags" not in body:
+        incoming["tags"] = retagging
 
     changes = {k: v for k, v in incoming.items() if k in brain_tasks.FIELDS}
     # Other props a writer keeps on a task (a CalDAV client's extra lines, an
@@ -3505,10 +3521,10 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
     except brain_tasks.Invalid as error:
         raise Fail(400, f"task: {error}") from None
     if props["state"] == "next" and current["props"].get("state") != "next":
-        add_waits(cur, [current])
+        add_waits(cur, caller, [current])
         refuse_next(current)
     completes = current["props"].get("state", "todo") != "done" and (repeated or props["state"] == "done")
-    held = [task["id"] for task in open_waiters(cur, nid) if task["may"] != "go"] if completes else []
+    held = [task["id"] for task in open_waiters(cur, caller, nid) if task["may"] != "go"] if completes else []
     patch = {"props": props}
     for key in ("title", "body"):
         if key in incoming:
@@ -3549,9 +3565,9 @@ def _change_task(cur, caller, query, body, ref, *, batch=False):
     elif copy_steps and current["body"] != node["body"]:
         link_body(cur, caller, node, submitted=set(), previous=current["body"] or "")
     result = {**fetch_task(cur, nid), "clashes": clashes}
-    add_waits(cur, [result])
+    add_waits(cur, caller, [result])
     if held and (freed := [{key: task[key] for key in ("id", "number", "title")}
-                           for task in open_waiters(cur, nid) if task["id"] in held and task["may"] == "go"]):
+                           for task in open_waiters(cur, caller, nid) if task["id"] in held and task["may"] == "go"]):
         result["freed"] = freed
     if unavailable:
         result["warning"] = SOURCE_UNAVAILABLE
@@ -3710,7 +3726,7 @@ def list_tasks(cur, caller, query, body, *, columns=NODE_COLUMNS):
                 " coalesce(least(n.props->>'due' COLLATE \"C\", n.props->>'scheduled' COLLATE \"C\"), '9999'),"
                 " coalesce(n.title, '') COLLATE \"C\", n.updated_at DESC, n.id LIMIT %s OFFSET %s",
                 (*params, list(brain_tasks.CLOSED), limit_param(query, 100), offset))
-    return {"tasks": add_waits(cur, cur.fetchall())}
+    return {"tasks": add_waits(cur, caller, cur.fetchall())}
 
 
 def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
@@ -3731,7 +3747,7 @@ def agenda(cur, caller, query, body, *, columns=NODE_COLUMNS):
     order = " ORDER BY n.id" if columns == MCP_TASK_COLUMNS else ""
     cur.execute(f"SELECT {columns} {NODE_FROM} WHERE {' AND '.join(clauses)}{order}", params)
     overdue, dated, undated, waiting = [], {}, [], []
-    for task in add_waits(cur, cur.fetchall()):
+    for task in add_waits(cur, caller, cur.fetchall()):
         props = task["props"]
         occurrences = {} if project else None
         placed = shown = False
@@ -4502,14 +4518,14 @@ def mcp_db_rows(cur, sql, params):
         yield from rows
 
 
-def mcp_show_rows(cur, args, start):
+def mcp_show_rows(cur, caller, args, start):
     nid = find_node(cur, args.get("id"))
     group, position = start or (0, 0)
     record = fetch_node(cur, nid, MCP_COLUMNS if group == 0 else "n.id")
     if group == 0:
         if record["number"] is not None:
             record["identifiers"] = [{"scheme": "task", "value": record["number"]}]
-            add_waits(cur, [record])
+            add_waits(cur, caller, [record])
         yield [0, 0], brain_format.node(record, body_limit=MCP_BODY_LIMIT)
     if group <= 1:
         index = position if group == 1 else 0
@@ -4576,7 +4592,7 @@ def mcp_read_rows(cur, caller, name, args, start):
         yield from mcp_keyed_rows(cur, caller, name, args, start)
         return
     if name == "brain_show":
-        yield from mcp_show_rows(cur, args, start)
+        yield from mcp_show_rows(cur, caller, args, start)
         return
     if name == "brain_wake":
         query = {"lines": [args.get("lines", WAKE_LINES)], "project": [args.get("project")]}

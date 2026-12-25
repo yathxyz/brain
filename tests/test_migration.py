@@ -188,7 +188,7 @@ def test_reserving_date_list_exhaustion_does_not_trust_legacy_props(cluster, tmp
 
 def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path, monkeypatch):
     # The service of now on tables of then, which have no closing records to ask for (020).
-    monkeypatch.setattr(brain_server, "unread_records", lambda cur, ids: {})
+    monkeypatch.setattr(brain_server, "unread_records", lambda cur, caller, ids: {})
     db = "brain_before_time_ids"
     cluster["psql"](f"CREATE DATABASE {db} OWNER brain")
     cluster["psql"]("CREATE EXTENSION ltree; CREATE EXTENSION vector; CREATE EXTENSION pg_trgm", db=db)

@@ -17,6 +17,7 @@ times as Org does, local unless they say otherwise.
 
 import re
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import brain_query
 import brain_tasks
@@ -120,6 +121,9 @@ def parse_rrule(value, exact):
     return exact if exact in (recur, "+" + recur, "." + recur) else recur
 
 
+STATUS = {"done": "COMPLETED", "cancelled": "CANCELLED", "next": "IN-PROCESS"}
+
+
 class VTodo:
     """Parse once, then interpret a PUT's recurrence against the task identified by its UID."""
 
@@ -130,9 +134,15 @@ class VTodo:
             todos.extend(calendar.children("VTODO"))
         if not todos:
             raise Invalid("no VTODO in the calendar object")
-        self.todo = todos[0]
-        self.detached = any(name == "RECURRENCE-ID" for todo in todos for name, _, _, _ in todo.properties())
-        self.first = {}
+        # The task is the one that is not a moved occurrence of another.
+        whole = [t for t in todos if not any(p[0] == "RECURRENCE-ID" for p in t.properties())]
+        self.detached = len(whole) < len(todos)
+        first, *self.others = whole or todos
+        self.take(first)
+
+    def take(self, todo):
+        """Read TODO, one of the file's."""
+        self.todo, self.first = todo, {}
         for name, params, value, _ in self.todo.properties():
             self.first.setdefault(name, (params, value))
         self.uid = self.text_of("UID")
@@ -141,7 +151,8 @@ class VTodo:
         status = (self.text_of("STATUS") or "NEEDS-ACTION").upper()
         self.state = {"COMPLETED": "done", "CANCELLED": "cancelled", "IN-PROCESS": "next"}.get(status, "todo")
         exact = (self.text_of("X-BRAIN-STATE") or "").lower()
-        if exact in brain_tasks.STATES and (exact in brain_tasks.CLOSED) == (self.state in brain_tasks.CLOSED):
+        if exact in brain_tasks.STATES and (STATUS.get(exact, "NEEDS-ACTION") == status if "STATUS" in self.first
+                                            else exact in brain_tasks.OPEN):
             self.state = exact
 
     def text_of(self, name):
@@ -150,11 +161,19 @@ class VTodo:
     def when_of(self, name):
         return parse_when(*self.first[name]) if name in self.first else None
 
-    def fields(self, *, stored_list=None):
+    def moment_of(self, name):
+        """The moment of a time that the client wrote in a zone of its own."""
+        params, value = self.first.get(name, ({}, ""))
+        try:
+            return datetime.strptime(value.strip(), "%Y%m%dT%H%M%S").replace(tzinfo=ZoneInfo(params["TZID"].strip('"')))
+        except (KeyError, ValueError, OSError):  # none given, or none that is known here
+            return None
+
+    def fields(self, *, stored_list=None, had=None):
         if stored_list is not None and self.detached:
             raise Invalid("RECURRENCE-ID is not supported for weekday or date-list tasks")
         priority = None
-        if "PRIORITY" in self.first and self.first["PRIORITY"][1].strip().isdigit():
+        if "PRIORITY" in self.first and re.fullmatch(r"\s*[0-9]{1,9}\s*", self.first["PRIORITY"][1]):
             number = int(self.first["PRIORITY"][1])
             priority = None if number == 0 else "A" if number <= 4 else "B" if number == 5 else "C"
         dates = {}
@@ -162,7 +181,7 @@ class VTodo:
             dates = {"scheduled": self.when_of("DTSTART"), "due": self.when_of("DUE"),
                      "recur": parse_rrule(self.first["RRULE"][1], self.text_of("X-BRAIN-RECUR"))
                      if "RRULE" in self.first else None}
-        defaults = default_triggers(dates if stored_list is None else stored_list)
+        defaults = default_triggers(dates if stored_list is None else stored_list) + default_triggers(had or {})
         extra = "\n".join(extra_lines(self.lines, self.todo, stored_list is not None, defaults))
         categories = [unescape(c).strip() for name, _, value, _ in self.todo.properties() if name == "CATEGORIES"
                       for c in re.split(r"(?<!\\),", value) if c.strip()]
@@ -171,7 +190,7 @@ class VTodo:
         return {
             "extra": extra if 0 < len(extra) <= EXTRA_LIMIT else None,
             "uid": self.uid,
-            "title": self.text_of("SUMMARY") or "(untitled)",
+            "title": " ".join((self.text_of("SUMMARY") or "").splitlines()) or "(untitled)",
             "body": self.text_of("DESCRIPTION"),
             "state": self.state,
             "priority": priority,
@@ -180,6 +199,16 @@ class VTodo:
             "waiting_on": self.text_of("X-BRAIN-WAITING-ON"),
             "completed": self.when_of("COMPLETED"),
         }
+
+
+def todos(text):
+    """Every VTODO of a file, as todo() reads one."""
+    todo = VTodo(text)
+    found = [todo.fields()]
+    for other in todo.others:
+        todo.take(other)
+        found.append(todo.fields())
+    return found
 
 
 def todo(text):
@@ -209,7 +238,7 @@ EXTRA_LIMIT = 20000
 
 ALARM_MARK = "X-BRAIN-ALARM"
 ALARM_DAY_SECONDS = 9 * 3600
-DURATION = re.compile(r"^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
+DURATION = re.compile(r"^([+-])?P(?:([0-9]{1,9})W)?(?:([0-9]{1,9})D)?(?:T(?:([0-9]{1,9})H)?(?:([0-9]{1,9})M)?(?:([0-9]{1,9})S)?)?$")
 
 
 def default_triggers(props):
@@ -287,8 +316,12 @@ def list_fragment(extra):
 
 # --- writing ----------------------------------------------------------------
 
+# What neither a TEXT value (RFC 5545, 3.1) nor XML 1.0 can hold.
+CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f\ufffe\uffff]")
+
+
 def escape(value):
-    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    value = CONTROLS.sub("", value.replace("\r\n", "\n").replace("\r", "\n"))
     return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
 
@@ -343,7 +376,7 @@ def calendar(task, uid):
     """A task as a VCALENDAR holding one VTODO."""
     props = task["props"]
     state = props.get("state", "todo")
-    status = {"done": "COMPLETED", "cancelled": "CANCELLED", "next": "IN-PROCESS"}.get(state, "NEEDS-ACTION")
+    status = STATUS.get(state, "NEEDS-ACTION")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//brain//tasks//EN", "BEGIN:VTODO",
              f"UID:{escape(uid)}", f"DTSTAMP:{stamp(task['updated_at'])}",
              f"CREATED:{stamp(task['created_at'])}", f"LAST-MODIFIED:{stamp(task['updated_at'])}",
@@ -428,7 +461,8 @@ def event(task, which):
         lines.append(f"DURATION:PT{EVENT_MINUTES}M")
     if task.get("body"):
         lines.append(f"DESCRIPTION:{escape(task['body'])}")
-    if recurrence := recurrence_line(props, which):
+    hourly_day = props.get("recur", "").endswith("h") and "T" not in props[which]  # brain leaves such a date in place
+    if not hourly_day and (recurrence := recurrence_line(props, which)):
         lines.append(recurrence)
     if task.get("number") is not None:
         lines.append(f"X-BRAIN-TASK:task:{task['number']}")
