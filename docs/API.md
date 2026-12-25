@@ -367,8 +367,9 @@ is a word. An empty query, or one that cannot be read, answers 400 with
 the reason. `/v1/search` alone is kinder to a sentence: three or more plain
 words that are no query because an `and`, `or` or `not` among them joins
 nothing (`is it worth it or not`) are read without those. Results are
-ranked by the words outside any `not`, then newest first. Messages, and the memory log's lines and summaries (§13), are left
-out unless the query names a kind.
+ranked by the words outside any `not`, then newest first. Messages, and
+the memory log's lines and summaries (§13), are left out unless the query
+names a kind.
 Date operands require exactly `YYYY-MM-DD` in ASCII and a real Gregorian
 date. No open ends, reversed ranges, times or relative dates. The end
 must have a representable following day. The comparison includes the
