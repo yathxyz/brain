@@ -447,6 +447,8 @@ def test_import_and_export(brain, tmp_path):
     assert "Buy stamps: state 'todo' vs 'done'" in applied.stdout
     again = brain("import-tasks", *sources, "--apply")
     assert "0 added, 8 already in brain" in again.stdout, again.stdout
+    bump = json.loads(brain("--json", "show", "control-task:task-abc").stdout)
+    assert bump["tags"] == ["control", "import", "prv"]
 
     passport = json.loads(brain("--json", "show", "org-entry:" + str((work / "todo.org").resolve())
                                 + "::Inbox / Renew passport").stdout)

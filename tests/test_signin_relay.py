@@ -35,7 +35,6 @@ def start(monkeypatch):
     monkeypatch.setattr(brain_server, "load_callers", callers)
     monkeypatch.setattr(brain_server, "connect", lambda *_: pytest.fail("relay opened DB connection"))
     monkeypatch.setattr(brain_server.Handler, "caller", lambda *_: pytest.fail("relay checked authorization"))
-    monkeypatch.setattr(brain_server, "LISTEN_DATABASE", {})
 
     @contextmanager
     def run(oidc=True):

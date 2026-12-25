@@ -260,6 +260,7 @@ Identifier schemes in use:
 | `task` | the task's UTC creation-time ID, or a legacy numeric alias for lookup | brain only; refused from writers |
 | `line` | a line's position in the memory log (§13) | brain only; refused from writers |
 | `block` | a summary of the memory log, `block:A-B:G` (§13) | brain only; refused from writers |
+| `brain-actor` | the person or agent a token writes as | brain only; refused from writers |
 | `org-id` | an Org `:ID:` | the task importer; the projector (§11), the only writer that gives a note one |
 | `ical-uid`, `ical-href` | a CalDAV client's UID and resource name | CalDAV, the task importer |
 | `org-entry` | an Org heading without an ID, by file and outline path | the task importer |
@@ -267,6 +268,7 @@ Identifier schemes in use:
 | `client` | a client's id for a create, so a retry is not a second create | any client (`client_id`) |
 | `claude-session`, `codex-session`, `omp-session`, `…-message` | coding sessions | `brain import` |
 
+An identifier's value takes 2048 bytes of UTF-8 at most.
 Every identifier but `client:KEY` is unique across the whole store, so a
 write that gives one a hidden record holds answers 409, which tells the
 caller that it is in use. Reading a hidden identifier gives 404, as for a
@@ -315,10 +317,10 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/recent?kind=&tag=&session=` | recently written nodes; session messages and the memory log only with their `kind`, as in search |
 | `GET /v1/wake?project=&lines=&max_bytes=` | the memories a session starts with; with the memory log for a token cleared for it (§13) |
 | `POST /v1/nodes` | add a node, with identifiers and links; answered as `GET` shows it (a task as `POST /v1/tasks` answers) |
-| `GET /v1/nodes/{ref}`, `…/history` | a node, its links; its earlier versions |
+| `GET /v1/nodes/{ref}`, `…/history` | a node, its links (500 at most; `more_links` is `true` when there are more); its earlier versions |
 | `GET /v1/nodes/{ref}/like?limit=&kind=&tag=` | the nodes nearest to one in meaning, those already linked to it marked (below) |
 | `GET /v1/nodes/{ref}/html?revision=` | the source of a note that is an HTML page, as plain text (§11) |
-| `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition |
+| `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition; `deleted` is `true` or `false`, and `null` leaves it as it is |
 | `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
 | `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has |
 | `GET /v1/tasks?state=&tag=&q=&limit=&offset=` | tasks (§5) |
@@ -437,8 +439,9 @@ Errors are JSON `{"error": "…"}` with the status that fits: 400 a bad
 request, 401 no or unknown token, 403 trust, or a route the token is not
 for, 404 not found or hidden from the token, 409 a conflict (stale revision, duplicate), 411 a
 body without a `Content-Length`, 413 one over 2 MiB (these two close the
-connection). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
+connection, once the rest of the body, up to 64 MiB, has been read and dropped). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
 HTML page (§11), once the token is known to be good for them.
+503 means that another write was still running after 30 seconds: nothing was written, try again.
 A duplicate live edge returns 409 naming the submitted endpoints, type and
 key (empty if omitted). Retracting the edge frees that combination.
 A request returns 400 if the agenda window's exclusive end or a repeating
@@ -927,7 +930,9 @@ one), `brain_task_batch` (the structured list of §5, not command lines),
 owner's position or acknowledges), and `brain_decks`, `brain_due` and `brain_review` (§14); these four answer in JSON.
 The single task tool declares `body`, `state`, `priority`, `due`, `scheduled`,
 `recur` and `waiting_on` as strings. Only the batch tool also accepts `null`
-in its schema for those fields.
+in its schema for those fields. On a change, `brain_edit` and `brain_task` refuse `null` for what they
+could only clear with it: leave out what should stay, and send an empty text to clear a field.
+An argument of the wrong shape (a list for a text, a text for a boolean) is a tool error; a number may come as text.
 The batch tool takes the task's own fields, tags, revision checks, deletion
 and client ids, not arbitrary props, identifiers or links. The tools that
 write take `tags`, and their descriptions name the hiding tags the caller

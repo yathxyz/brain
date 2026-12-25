@@ -82,9 +82,9 @@ def control_candidates(path, tags):
         if item.get("status") == "trash":
             continue
         state = STATES.get(item.get("status"), "todo")
-        tags = ["control"] + (["failed"] if item.get("status") == "failed" else [])
+        own = ["control"] + (["failed"] if item.get("status") == "failed" else [])
         yield {"fields": {"title": item.get("title") or "(untitled)", "body": item.get("prompt"),
-                          "state": state, "tags": tags},
+                          "state": state, "tags": own},
                "tags": tags, "identifiers": [("control-task", item["id"])],
                "closed": item.get("dispatchedAt") if state == "done" else None,
                "props": {k: v for k, v in (("target_session", item.get("targetSession")),
