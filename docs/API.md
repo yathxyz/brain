@@ -728,6 +728,8 @@ that would lead there: hide the waiting task first, or show it last.
 documents (`.md`, `.org`, `.txt`, and `.html` and `.svg` in a `docs` folder or
 the temporary one). Without an answer from brain it lets the call through and says so;
 where `BRAIN_TASK` names no task, it lets it through in silence.
+Claude Code asks it only for the tools that the hook's matcher names; it judges
+`Edit|Write|NotebookEdit|Agent|Task|Workflow|Bash|Monitor`.
 
 ### Task ownership and listing
 
