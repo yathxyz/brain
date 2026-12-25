@@ -235,15 +235,18 @@ starts an agent harness sets it.
 
 The marks are `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` (Claude Code), `OMPCODE`
 and `OMP_BRAIN` (omp), `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CODEX_CI`,
-`CODEX_SANDBOX` and `CODEX_SANDBOX_NETWORK_DISABLED` (Codex), and `AI_AGENT`.
+`CODEX_SANDBOX` and `CODEX_SANDBOX_NETWORK_DISABLED` (Codex), `ANTIGRAVITY_AGENT`
+(Antigravity), and `AI_AGENT`, whose value is the harness's name.
 An agent under a harness that leaves none of them, whose profile forgot
-`BRAIN_AGENT`, acts as the owner. `brain logout` needs no identity and works
-everywhere.
+`BRAIN_AGENT`, acts as the owner. `brain login` is refused to an agent;
+`brain logout` needs no identity and works everywhere.
 
 This prevents mistakes and is no lock: a program that runs as the same user can
 unset the variable, and can read the owner's token file and sign-in.
 
 `brain whoami` says first who acts and why, then the token's actor and trust.
+Where an agent has an owner's token, or the owner an agent's, it says that before
+anything else.
 Static tokens go to `BRAIN_URL`; stored sign-ins go only to their configured
 `publicBaseUrl`. Neither follows a redirect: the CLI names the address it was
 sent to.

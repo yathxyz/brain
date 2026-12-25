@@ -147,6 +147,8 @@ github:yathxyz/brain -- whoami`; without, a clone of this repository and
 Python (tried with 3.13), `python3 src/brain_cli.py whoami`. Both read the
 server's address from `BRAIN_URL` and the path of a token file from
 `BRAIN_OWNER_TOKEN_FILE`, or where `BRAIN_AGENT` is set from `BRAIN_TOKEN_FILE`.
+Instead of a token file the owner can sign in with `brain login`
+([docs/API.md](docs/API.md)).
 
 ## First steps
 

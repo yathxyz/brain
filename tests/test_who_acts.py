@@ -19,7 +19,13 @@ HARNESSES = {
     "Claude Code": {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "74a0", "AI_AGENT": "claude-code_2-1_agent"},
     "omp": {"OMPCODE": "1", "CLAUDECODE": "1"},
     "Codex": {"CODEX_THREAD_ID": "0199", "CODEX_SESSION_ID": "0199", "CODEX_CI": "1"},
+    "Antigravity": {"ANTIGRAVITY_AGENT": "1"},
 }
+# docs/API.md names the same.
+MARKS = {"CLAUDECODE": "Claude Code", "CLAUDE_CODE_SESSION_ID": "Claude Code", "OMPCODE": "omp", "OMP_BRAIN": "omp",
+         "CODEX_THREAD_ID": "Codex", "CODEX_SESSION_ID": "Codex", "CODEX_CI": "Codex", "CODEX_SANDBOX": "Codex",
+         "CODEX_SANDBOX_NETWORK_DISABLED": "Codex", "ANTIGRAVITY_AGENT": "Antigravity",
+         "AI_AGENT": "the agent harness some-name"}
 
 
 @pytest.fixture
@@ -102,10 +108,36 @@ def test_a_harness_whose_profile_sets_it_acts_as_an_agent(brain, name):
     assert done.returncode == 0 and done.stdout.startswith("an agent, because"), done.stderr
 
 
-@pytest.mark.parametrize("mark", brain_cli.HARNESS_MARKS)
+@pytest.mark.parametrize("mark", MARKS)
 def test_each_mark_is_enough(brain, mark):
-    done = brain("whoami", owner=True, **{mark: "1"})
-    assert done.returncode == 1 and f"({mark} is set)" in done.stderr
+    done = brain("whoami", owner=True, **{mark: "some-name"})
+    assert done.returncode == 1 and not done.stdout
+    assert f"this runs under {MARKS[mark]} ({mark} is set)" in done.stderr, done.stderr
+
+
+def test_the_tests_know_every_mark():
+    assert MARKS.keys() == brain_cli.HARNESS_MARKS.keys()
+
+
+def test_an_agent_does_not_sign_in(brain, tmp_path):
+    done = brain("login", BRAIN_AGENT="1")
+    assert done.returncode == 1 and not done.stdout and "only the owner signs in" in done.stderr, done.stderr
+    assert not (tmp_path / "state-False" / "brain" / "login.json").exists()
+
+
+def test_without_the_settings_for_a_sign_in_it_says_so(brain):
+    done = brain("whoami", BRAIN_LOGIN_CONFIG="")
+    assert done.returncode == 1 and "BRAIN_LOGIN_CONFIG, which `brain login` needs, is not set" in done.stderr
+    assert done.stderr.count("\n") == 1
+
+
+@pytest.mark.parametrize("env,file,token,holds", [
+    ({"BRAIN_AGENT": "1"}, "BRAIN_TOKEN_FILE", "owner", "an agent's token, but brain gives it the trust owner"),
+    ({}, "BRAIN_OWNER_TOKEN_FILE", "agents", "the owner's token, but brain gives it the trust agent"),
+])
+def test_whoami_says_first_that_a_token_is_in_the_wrong_place(brain, cluster, env, file, token, holds):
+    done = brain("whoami", **env, **{file: str(cluster["root"] / f"{token}.token")})
+    assert done.returncode == 0 and done.stdout.startswith(f"WRONG TOKEN: {file} should hold {holds}\n"), done.stdout
 
 
 def test_a_plain_terminal_in_workbench_is_the_owners(brain):

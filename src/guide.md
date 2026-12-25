@@ -304,7 +304,8 @@ and with the memory log only the rules, the owner's pinned memories;
 the owner pins the ones every session should see (`brain edit <id>
 --trust owner --prop pinned=true`).
 
-Who acts is decided by `BRAIN_AGENT` alone: set, an agent; not set, the owner.
+Who acts is decided by `BRAIN_AGENT` alone: set (not empty, not `0`), an agent;
+else the owner.
 Your harness's profile sets it; never unset or change it. `brain whoami` says
 who acts and why. If `brain` refuses because it is not set, tell the owner
 which profile lacks it rather than setting it yourself.

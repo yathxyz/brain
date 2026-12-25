@@ -127,7 +127,8 @@ HARNESS_MARKS = {
     "CODEX_CI": "Codex",
     "CODEX_SANDBOX": "Codex",
     "CODEX_SANDBOX_NETWORK_DISABLED": "Codex",
-    "AI_AGENT": "an agent harness",
+    "ANTIGRAVITY_AGENT": "Antigravity",
+    "AI_AGENT": None,  # its value is the name
 }
 
 
@@ -138,6 +139,7 @@ def agent_acts():
         return True
     for mark, name in HARNESS_MARKS.items():
         if os.environ.get(mark):
+            name = name or f"the agent harness {os.environ[mark]}"
             sys.exit(f"brain: this runs under {name} ({mark} is set), but BRAIN_AGENT is not set, so nothing was done:"
                      f" the profile that starts {name} must set BRAIN_AGENT=1")
     return False
@@ -171,8 +173,9 @@ class Client:
             config = brain_login.settings()
             # Never the agents' token instead: the owner would write as an agent without knowing it.
             if config is None or not brain_login.signed_in():
-                sys.exit("brain: run `brain login` once on this computer: you act as the owner here"
-                         " (BRAIN_AGENT is not set), and there is no sign-in and no BRAIN_OWNER_TOKEN_FILE")
+                sys.exit("brain: run `brain login` once on this computer: the owner acts here (BRAIN_AGENT is not set)"
+                         " and is not signed in, and BRAIN_OWNER_TOKEN_FILE is not set"
+                         + ("; BRAIN_LOGIN_CONFIG, which `brain login` needs, is not set either" if config is None else ""))
             self.source = "the stored sign-in"
             self.login_config = config
             self.url = config["publicBaseUrl"]
@@ -1549,11 +1552,10 @@ def command():
         if args.command == "logout":
             brain_login.logout()
         else:
-            agent = agent_acts()
+            if agent_acts():
+                sys.exit("brain: BRAIN_AGENT is set, so an agent acts here; only the owner signs in, in their own terminal")
             brain_login.login(brain_login.settings())
-            if agent:
-                print("BRAIN_AGENT is set here: commands in this environment still act as an agent.", file=sys.stderr)
-            elif os.environ.get("BRAIN_OWNER_TOKEN_FILE"):
+            if os.environ.get("BRAIN_OWNER_TOKEN_FILE"):
                 print("BRAIN_OWNER_TOKEN_FILE is set here: commands use that token, not this sign-in.", file=sys.stderr)
         return
 
@@ -1567,6 +1569,9 @@ def command():
     if args.command == "whoami":
         out = client.call("GET", "/v1/whoami")
         if not args.json:
+            if out["trust"] == ("owner" if client.agent else "agent"):
+                print(f"WRONG TOKEN: {client.source} should hold {'an agent' if client.agent else 'the owner'}'s token,"
+                      f" but brain gives it the trust {out['trust']}")
             print(f"{'an agent' if client.agent else 'the owner'}, because BRAIN_AGENT is {'' if client.agent else 'not '}set"
                   f" (credential: {client.source})")
             print(f"{out['actor_name']} (token {out['token']}): trust {out['trust']}")
@@ -1774,7 +1779,7 @@ def command():
         except BrainError as error:
             if may_be_done(error):
                 sys.exit(f"brain: {error}\n{unsure}")
-            hint = ("\nbrain: an agent acts here (BRAIN_AGENT is set); a private note is the owner's to make, in their own terminal"
+            hint = ("\nbrain: an agent acts here (BRAIN_AGENT is set); if the note is private, it is the owner's to make, in their own terminal"
                     if error.status == 403 and client.agent else "")
             sys.exit(f"brain: {error}\nbrain: the note was not saved; its text is in {path}{hint}")
         except BaseException:

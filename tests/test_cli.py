@@ -316,7 +316,7 @@ def test_task_batch_limits_expanded_operations_before_reading_bodies(tmp_path, m
 
     client = Mock()
     client.call.return_value = {"results": []}
-    monkeypatch.setattr(brain_cli, "Client", lambda owner: client)
+    monkeypatch.setattr(brain_cli, "Client", lambda: client)
     monkeypatch.chdir(tmp_path)
     stdin = StringIO("body from stdin")
     monkeypatch.setattr(sys, "stdin", stdin)
@@ -951,7 +951,7 @@ def test_new_writes_a_note_in_the_editor(editing, api, tmp_path):
 def test_new_with_a_tag_the_token_is_not_cleared_for_keeps_the_text(editing, api, tmp_path):
     status, output, seen = editing("new", "Refused", "held", write="private text", token="chatbots",
                                    BRAIN_NOTE_TAGS="prv")
-    assert status == 1 and seen["path"] in output and "a private note is the owner's to make" in output, output
+    assert status == 1 and seen["path"] in output and "if the note is private, it is the owner's to make" in output, output
     assert "not saved" in output and "may not" not in output, output
     assert Path(seen["path"]).read_text() == "private text"
     assert not made(api, "Refused held")

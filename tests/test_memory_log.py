@@ -236,7 +236,7 @@ def cli(service, cluster, cwd):
                        if key not in ("CLAUDE_CODE_SESSION_ID", "OMP_BRAIN", "BRAIN_SESSION", "WB_SESSION",
                                       "BRAIN_HARNESS")}
         environment.update(BRAIN_URL=service, BRAIN_TOKEN_FILE=str(cluster["root"] / f"{token}.token"),
-                           PYTHONPATH=str(SRC), BRAIN_PROJECT="example", **env)
+                           PYTHONPATH=str(SRC), BRAIN_PROJECT="example", **{"BRAIN_AGENT": "1", **env})
         return subprocess.run([sys.executable, "-I", "-c", CLI, *args], capture_output=True, text=True,
                               env=environment, cwd=cwd, input=input,
                               stdin=subprocess.DEVNULL if input is None else None)
