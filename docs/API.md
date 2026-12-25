@@ -281,7 +281,8 @@ Identifier schemes in use:
 | `claude-session`, `codex-session`, `omp-session`, `…-message` | coding sessions | `brain import` |
 
 An identifier's value takes 2048 bytes of UTF-8 at most. A web address (`url`) is kept and looked up with its
-scheme and host in small letters and without the usual port (since 0.28); the rest counts as written.
+scheme and host in small letters, without the usual port and with `/` for no path (since 0.28); the rest counts as
+written.
 Every identifier but `client:KEY` is unique across the whole store, so a
 write that gives one a hidden record holds answers 409, which tells the
 caller that it is in use. Reading a hidden identifier gives 404, as for a
@@ -2023,7 +2024,7 @@ can keep it true, as with a task: it is stored with agent trust at most.
 
 | Field | |
 |---|---|
-| `url`, or `host` and `path` | where it is. With `id`, where it is **now**: the old address goes on naming the record, and moves nothing back. A `version`, `provider` or page from it is refused (409) |
+| `url`, or `host` and `path` | where it is. With `id`, where it is **now**: the old address goes on naming the record, and moves nothing back. A `version`, `provider` or page from it is refused (409), also when it is given as `id` |
 | `id` | a record instead of an address: an artifact, or a note that is an HTML page, which becomes one |
 | `title` | what it is called; needed for a new one |
 | `about` | what it is, in one line |

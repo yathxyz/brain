@@ -15,13 +15,13 @@ _WEB = re.compile(r"(https?)://([^/?#]*@)?([^/?#@]*)(.*)", re.IGNORECASE | re.DO
 
 
 def one_spelling(address):
-    """A web address with its scheme and host in small letters and without the port that goes without saying, the
-    form in which it names a record (also in migrations/025-artifacts.sql). Any other text as it is."""
+    """A web address with its scheme and host in small letters, without the port that goes without saying and with /
+    for no path, the form in which it names a record (also in migrations/025-artifacts.sql). Any other text as it is."""
     if not (parts := _WEB.fullmatch(address)):
         return address
     scheme, user, host, rest = parts.groups()
     usual = "443" if scheme.lower() == "https" else "80"
-    return f"{scheme.lower()}://{user or ''}{re.sub(rf':({usual})?\Z', '', host.lower())}{rest}"
+    return f"{scheme.lower()}://{user or ''}{re.sub(rf':({usual})?\Z', '', host.lower())}{'' if rest.startswith('/') else '/'}{rest}"
 
 
 # Where a file is that brain keeps itself. Only an upload says so of a record (POST /v1/files).

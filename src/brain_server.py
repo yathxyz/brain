@@ -1346,7 +1346,7 @@ def add_page(cur, caller, query, body):
     if "tags" not in body:  # As a new one it would take them from the item it is part of.
         links = list(link_fields(body.get("links") or [], batch=False))
         tags = part_parent_tags("note", links, live_edge_ends(cur, (ref for _, ref, _ in links), with_tags=True))
-    if closed := HIDING.keys() & set(tags or ()) - set(current["tags"]):
+    if closed := {*HIDING, LOG_TAG} & set(tags or ()) - set(current["tags"]):
         raise Fail(409, f"{current['kind']} {nid} is open to who may not see {', '.join(sorted(closed))}: "
                    "give it that tag first, then send the page")
     check_place(current, {"kind": "url", "url": source["url"]})
@@ -1470,6 +1470,8 @@ def edit_node(cur, caller, query, body, ref):
     if body.get("kind", current["kind"]) == "note" and "sources" in written:
         raise Fail(400, SOURCES_ARE_PROJECTED)
     if current["kind"] != "task":
+        if "html" in body and not body.get("source"):
+            check_place(current, place_named(ref))
         body, page = edit_page(cur, current, body, written)
         node = update_node(cur, caller, query, body, nid)
         if page:
@@ -4429,11 +4431,20 @@ def artifact_told(node):
     return node["props"].get("artifact") or {}
 
 
+def place_named(ref):
+    """The place a reference to a record gives, where it is an address and no id."""
+    scheme, _, rest = str(ref).partition(":")
+    if scheme == "url":
+        return {"kind": "url", "url": brain_location.one_spelling(rest)}
+    host, _, path = rest.partition(":")
+    return {"kind": "path", "host": host, "path": path} if scheme == "path" else None
+
+
 def check_place(node, place):
-    """Refuse what was found at PLACE for an artifact that is elsewhere now: that address names it still, but what
-    is there is an earlier one."""
+    """Refuse what was found at PLACE, if that is given, for an artifact that is elsewhere now: that address names it
+    still, but what is there is an earlier one."""
     now = artifact_told(node).get("location") if node["kind"] == "artifact" else None
-    if now and now != place:
+    if now and place and now != place:
         raise Fail(409, f"artifact {node['id']} is at {now.get('url') or now['host'] + ':' + now['path']} now, and this is"
                    " of an address it had before. If it is there again, tell brain so first, with its id and that address")
 
@@ -4582,6 +4593,8 @@ def tell_artifact(cur, caller, query, body):
             if body.keys() & {"version", "provider"}:
                 check_place(current, location)
             body = {key: value for key, value in body.items() if key not in ("url", "host", "path")}
+        elif not name and body.keys() & {"version", "provider"}:
+            check_place(current, place_named(body["id"]))
         fresh = current["kind"] != "artifact"
         props = artifact_props(cur, current, body, held=bool(held), fresh=fresh)
         change = {key: body[key] for key in ("title", "tags", "add_tags", "remove_tags") if key in body}

@@ -261,7 +261,8 @@ def test_time_ids_backfill_in_creation_order_and_keep_aliases(cluster, tmp_path,
 
 
 ADDRESSES = ("HTTPS://Me@Old.Example:443/Page?To=A@b:443#c", "http://Old.example:80", "http://Old.example:443/x",
-             "https://Old.example:/a", "https://old.example/plain", "https://[2001:DB8::1]:443/", "mailto:Me@Old.example")
+             "https://Old.example:/a", "https://old.example/plain", "https://[2001:DB8::1]:443/", "mailto:Me@Old.example",
+             "https://Bare.example", "https://Bare.example?A=/b", "http://Bare.example:80#c")
 
 
 def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_config, tmp_path):
@@ -323,6 +324,7 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
         held = {r["value"]: r["node_id"] for r in cur.fetchall()}
         assert {*ADDRESSES, *map(brain_location.one_spelling, ADDRESSES)} <= held.keys()
         assert "https://Me@old.example/Page?To=A@b:443#c" in held and "http://old.example:443/x" in held
+        assert {"https://bare.example/", "https://bare.example/?A=/b", "http://bare.example/#c"} <= held.keys()
         assert held["https://twice.example/"] == note_id and held["https://TWICE.example/"] == open_id
         cur.execute("SELECT to_regclass('task_number') AS seq")
         assert cur.fetchone()["seq"] is None

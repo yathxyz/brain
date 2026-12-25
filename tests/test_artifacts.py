@@ -8,8 +8,10 @@ import os
 import subprocess
 import sys
 import uuid
+from urllib.parse import quote
 
 import brain_artifacts
+import brain_server
 import pytest
 from test_cli import CLI
 
@@ -110,6 +112,11 @@ def test_one_spelling_of_an_address(api):
     for other in (plain, f"https://PAGES.example.org/{name}?Q=A", f"https://pages.example.org:443/{name}?Q=A"):
         assert tell(api, url=other, about="x")["id"] == made["id"]
         assert api.ok("GET", f"/v1/resolve?scheme=url&value={other.replace('?', '%3F')}")["id"] == made["id"]
+    # No path is the path /.
+    bare = f"https://{name}.example.org"
+    root = tell(api, url=f"{bare}?a", title="Root")
+    assert root["open"]["url"] == f"{bare}/?a" and tell(api, url=f"{bare}/?a", about="x")["id"] == root["id"]
+    assert tell(api, url=bare, title="No path")["id"] == tell(api, url=f"{bare}:443/", about="x")["id"]
     # The rest of an address counts as it is written, and so does another port.
     for other in (f"https://pages.example.org/{name.upper()}?Q=A", f"https://pages.example.org:80/{name}?Q=A",
                   f"http://pages.example.org/{name}?Q=A"):
@@ -146,6 +153,36 @@ def test_an_address_it_had_before(api):
     tell(api, id=made["id"], url=old, version="3")
     api.ok("POST", "/v1/nodes", token="agents", body={**page, "force": True, "source": {"url": old, "version": "4"}})
     assert of(api, made)["version"] == "4"
+
+
+def test_an_address_it_had_before_given_as_its_id(api):
+    old, new = address(), address()
+    made = tell(api, url=old, title="Moves", version="1")
+    tell(api, id=made["id"], url=new, version="2")
+    api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": new, "version": "2"}})
+    name = f"url:{old}".replace("pages", "PAGES")
+    for more in ({"version": "1"}, {"provider": "elsewhere"}):
+        assert new in refused(api, 409, id=name, **more)
+    by_name = f"/v1/nodes/{quote(name, safe='')}"
+    for more in ({}, {"source": None}):
+        no = api("PATCH", by_name, body={"html": PAGE.replace("noon", "dusk"), **more})
+        assert no.status == 409 and new in no.json()["error"]
+    entry = of(api, made)
+    assert (entry["version"], entry["open"]) == ("2", {"url": new, "held": True})
+    assert "dusk" not in api("GET", f"/v1/nodes/{made['id']}/html").body.decode()
+    # What does not come from there is told by any of its names, and so is all by the present one.
+    assert tell(api, id=name, about="A pier")["id"] == made["id"]
+    assert tell(api, id=f"url:{new}", version="3")["version"] == "3"
+    api.ok("PATCH", f"/v1/nodes/{quote(f'url:{new}', safe='')}", body={"html": PAGE.replace("noon", "dusk")})
+    # The same request may say that it is somewhere else now.
+    third = address()
+    assert tell(api, id=name, url=third, version="4")["open"]["url"] == third
+    # A file that moved to another folder.
+    path = f"/srv/{word()}"
+    film = tell(api, host="ex44", path=path, title="Film", version="1")
+    tell(api, id=film["id"], host="ex44", path=path + "-b", version="2")
+    assert "-b" in refused(api, 409, id=f"path:ex44:{path}", version="1")
+    assert tell(api, id=f"path:ex44:{path}-b", version="3")["version"] == "3"
 
 
 def test_a_file_on_a_machine(api):
@@ -598,6 +635,17 @@ def test_a_private_page_does_not_land_on_an_open_note(api):
     nowhere(api, secret)
 
 
+def test_the_logs_tag_hides_also_where_it_is_not_configured(api, monkeypatch):
+    monkeypatch.delitem(brain_server.HIDING, brain_server.LOG_TAG)
+    url, secret = address(), word()
+    held = api.ok("POST", "/v1/nodes", token="agents", body={"kind": "note", "html": PAGE, "source": {"url": url}})
+    page = {"kind": "note", "html": PAGE.replace("noon", secret), "source": {"url": url}, "tags": ["log"]}
+    no = api("POST", "/v1/nodes", token="agents", body=page)
+    assert no.status == 409 and "log" in no.json()["error"]
+    assert secret not in api("GET", f"/v1/nodes/{held['id']}", token="chatbots").body.decode()
+    nowhere(api, secret)
+
+
 def test_a_circle_through_a_hidden_one(api):
     a, b = (tell(api, url=address(), title=title) for title in ("Open A", "Open B"))
     hidden = tell(api, url=address(), title="Hidden H", tags=["prv"], replaces=[a["id"]])
@@ -666,6 +714,22 @@ def commit(repo, name, text):
     who = ["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
     subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
     subprocess.run(["git", "-C", repo, *who, "commit", "-qm", name], check=True)
+
+
+def test_a_link_to_a_file_is_a_place_of_its_own(api, tmp_path):
+    (tmp_path / "v1.html").write_text("one")
+    (tmp_path / "now.html").symlink_to("v1.html")
+    here = json.loads(cli(api, tmp_path, "--json", "artifact", str(tmp_path / "now.html"), word()))
+    assert here["open"]["path"] == str(tmp_path / "now.html")
+    there = f"{here['open']['host']}:{tmp_path}/now.html"
+    assert json.loads(cli(api, tmp_path, "--json", "artifact", there, "By its machine"))["id"] == here["id"]
+
+
+def test_the_version_found_at_an_address(api, tmp_path):
+    made = tell(api, url=address(), title="Versions", version="1")
+    for found, state in (("2", "outdated"), ("1", "current")):
+        cli(api, tmp_path, "artifact", made["open"]["url"], "--version-now", found)
+        assert of(api, made)["state"] == state
 
 
 def test_check_starts_nothing_that_a_folder_names(api, tmp_path):

@@ -862,11 +862,11 @@ def artifact_address(name):
     host, colon, path = name.partition(":")
     if colon and path.startswith("/") and brain_location.valid_host(host):
         return {"host": host, "path": path}
-    if "/" in name or Path(name).exists():
-        path = Path(name).resolve()
-        if not path.exists():
+    if "/" in name or os.path.exists(name):
+        path = os.path.abspath(name)  # As HOST:/path would name it: links are not followed.
+        if not os.path.exists(path):
             raise BrainError(f"{name} is nothing here; on another machine it is HOST:/path")
-        return {"host": this_host(), "path": str(path)}
+        return {"host": this_host(), "path": path}
     return {"id": name}
 
 
@@ -891,7 +891,8 @@ def tell_artifact(client, args):
     if args.source:
         body["source"] = made_of(args.source)
     if args.version_now:
-        body["moved"] = {"version": args.version_now}
+        ref = urllib.parse.quote(artifact_ref(args.address), safe="")
+        body["moved"] = {"version": args.version_now, "revision": client.call("GET", f"/v1/nodes/{ref}")["revision"]}
     if args.waits:
         body |= {"state": "waits", "question": args.waits}
     elif args.outdated:
