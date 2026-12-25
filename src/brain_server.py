@@ -3818,8 +3818,9 @@ class Feed:
     def start(self):
         with self.changed:
             if self.thread is None:
-                self.thread = Thread(target=self._listen, daemon=True)
-                self.thread.start()
+                thread = Thread(target=self._listen, daemon=True)
+                thread.start()
+                self.thread = thread
 
     def _listen(self):
         while True:
@@ -3838,9 +3839,9 @@ class Feed:
             self.changed.notify_all()
 
     def wait(self, seen, timeout):
-        """Whether anything was written since SEEN, waiting up to TIMEOUT for it."""
+        """Return once anything was written since SEEN, or after TIMEOUT."""
         with self.changed:
-            return self.changed.wait_for(lambda: self.writes != seen, max(0, timeout))
+            self.changed.wait_for(lambda: self.writes != seen, max(0, timeout))
 
 
 def changes(cur, caller, query, body):
@@ -5087,7 +5088,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             while self.unread > 0 and (left := until - time.monotonic()) > 0:
                 self.connection.settimeout(min(left, 10))
-                part = self.rfile.read1(65536)
+                part = self.rfile.read1(min(self.unread, 65536))
                 if not part:
                     break
                 self.unread -= len(part)
@@ -5216,19 +5217,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def answer(self, method, handler, caller, query, body, session, match):
         """The handler's answer. A GET /v1/changes that finds nothing looks
-        again after each write, for as long as it may wait."""
+        again after each write, for as long as it may wait, and once at the end:
+        the listening connection may have been down when a write came."""
         if handler is not changes:
             return self.look(method, handler, caller, query, body, session, match)
         feed, started, seen = self.server.feed, time.monotonic(), self.server.feed.writes
         result = self.look(method, handler, caller, query, body, session, match)
         wait = changes_wait(query)
-        if wait and not result["changes"]:
-            feed.start()
-        while not result["changes"] and feed.wait(seen, wait - (time.monotonic() - started)):
+        if not wait or result["changes"]:
+            return result
+        feed.start()
+        while True:
+            feed.wait(seen, started + wait - time.monotonic())
             seen = feed.writes
             with feed.looks:
                 result = self.look(method, handler, caller, query, body, session, match)
-        return result
+            if result["changes"] or time.monotonic() >= started + wait:
+                return result
 
     def look(self, method, handler, caller, query, body, session, match):
         with connect(self.server.config, reads_snapshot(handler, body)) as conn, conn.transaction(), \

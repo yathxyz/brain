@@ -4,11 +4,14 @@ not break."""
 import socket
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
+import brain_secrets
+import brain_server
 import pytest
 
 from brain_secrets import SECRETS
@@ -293,3 +296,22 @@ def test_a_waiting_client_is_woken_only_by_what_it_may_see(api):
     api.ok("POST", "/v1/tasks", body={"title": "open errand"})
     waiter.join(5)
     assert [change["node"]["title"] for change in answers[0]["changes"]] == ["open errand"]
+
+
+def test_a_web_token_after_another_word_is_masked_whole():
+    for before in ("", "a-long-host-name.", "x-", "eyJ."):
+        assert "eyJ" not in brain_secrets.redact(f"seen {before}{TOKEN} there").replace("eyJ.", ""), before
+    assert brain_secrets.redact("a-long-host-name.eyJhbGciOiJIUzI1NiJ9.") == "a-long-host-name.eyJhbGciOiJIUzI1NiJ9."
+
+
+def test_a_wait_looks_once_more_at_its_end():
+    """The listening connection may be down when a write comes: the write is
+    then found when the wait ends, not at the next request."""
+    class Deaf(brain_server.Feed):
+        def _listen(self):
+            pass
+
+    answers = [{"changes": []}, {"changes": ["one"]}]
+    handler = types.SimpleNamespace(server=types.SimpleNamespace(feed=Deaf("")), look=lambda *_: answers.pop(0))
+    found = brain_server.Handler.answer(handler, "GET", brain_server.changes, None, {"wait": ["1"]}, None, None, None)
+    assert found == {"changes": ["one"]} and answers == []

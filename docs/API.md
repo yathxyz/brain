@@ -320,7 +320,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/nodes/{ref}`, `…/history` | a node, its links (500 at most; `more_links` is `true` when there are more); its earlier versions |
 | `GET /v1/nodes/{ref}/like?limit=&kind=&tag=` | the nodes nearest to one in meaning, those already linked to it marked (below) |
 | `GET /v1/nodes/{ref}/html?revision=` | the source of a note that is an HTML page, as plain text (§11) |
-| `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition |
+| `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition; `deleted` is `true` or `false`, and `null` leaves it as it is |
 | `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
 | `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has |
 | `GET /v1/tasks?state=&tag=&q=&limit=&offset=` | tasks (§5) |

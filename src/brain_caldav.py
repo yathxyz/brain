@@ -343,23 +343,24 @@ def report(cur, caller, path, body):
         raise Fail(400, "the request body is not XML") from None
     wanted = wanted_props(body) or [q(DAV, "getetag"), q(CAL, "calendar-data")]
     if request.tag == q(CAL, "calendar-multiget"):
-        out, named = [], set()
+        out, asked, named = [], set(), set()
         for ref in request.iter(q(DAV, "href")):
             target = urlsplit(ref.text or "").path
+            if target in asked:
+                continue
+            asked.add(target)
             try:
                 # A collection answers for its own members only.
                 member, name = parse_path(target)
                 found = resource(cur, member, name) if member == ("event" if events else "task") else None
             except Fail:
                 found = None
-            if (target if found is None else found[0]) in named:
-                continue
-            named.add(target if found is None else found[0])
             if found is None:
                 node = element(q(DAV, "response"), href(target),
                                element(q(DAV, "status"), text="HTTP/1.1 404 Not Found"))
                 out.append(node)
-            else:
+            elif found[0] not in named:  # two names of one task
+                named.add(found[0])
                 out.append(answer(*found, wanted))
         return 207, multistatus(out)
     if request.tag == q(CAL, "calendar-query"):
