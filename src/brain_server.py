@@ -1083,7 +1083,7 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
     if body.get("kind") == "note" and names_org_id(body.get("identifiers")):
         raise Fail(400, ORG_ID_IS_PROJECTED)
     if body.get("kind") == "memory" and isinstance(body.get("title"), str) and not flag_field(body, "force"):
-        replaced = [ref for outgoing, ref, fields in link_fields(body.get("links"), batch=batch)
+        replaced = [ref for outgoing, ref, fields in link_fields(body.get("links") or [], batch=batch)
                     if outgoing and fields[0] == "supersedes"]
         similar = similar_memories(cur, body["title"], [row["id"] for row in live_edge_ends(cur, replaced).values()])
         if similar:
@@ -2423,8 +2423,10 @@ def save_zotero_item(cur, caller, query, body):
 
     def referred(field):
         """The reference that says this address or DOI in its props, where another kind of record has the identifier."""
-        cur.execute("SELECT id, kind, deleted_at FROM node WHERE kind = 'reference' AND props @> %s"
-                    " ORDER BY deleted_at IS NOT NULL, id LIMIT 1", (Jsonb({field: props[field]}),))
+        # A DOI is the same in any case.
+        same = "lower(props->>'DOI') = lower(%s)" if field == "DOI" else "props->>'URL' = %s"
+        cur.execute(f"SELECT id, kind, deleted_at FROM node WHERE kind = 'reference' AND {same}"
+                    " ORDER BY deleted_at IS NOT NULL, id LIMIT 1", (props[field],))
         return cur.fetchone()
 
     identifiers = []

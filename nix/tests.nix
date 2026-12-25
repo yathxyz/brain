@@ -8,6 +8,7 @@
   postgresql_18,
   python3,
   anki,
+  gitMinimal,
 }: let
   brain = callPackage ../package.nix {};
   postgresql = postgresql_18.withPackages (ps: [ps.pgvector]);
@@ -18,7 +19,7 @@
   };
 in
   runCommand "brain-tests" {
-    nativeBuildInputs = [postgresql python];
+    nativeBuildInputs = [postgresql python gitMinimal];
   } ''
     # Check the installed launcher offline, before starting the test service.
     env -i ${brain}/bin/brain --version >version.out 2>version.err

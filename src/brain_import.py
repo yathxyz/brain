@@ -34,9 +34,11 @@ LOGS = {
 # Text the harness wrote into the user's turn: tagged wrappers (<system-reminder>,
 # <task-notification>, <environment_context>, ...), image notes, instructions files.
 # HTML's own tags are the owner's; so is what follows a pasted picture's mark.
-HTML = ("a|article|b|body|br|button|canvas|code|details|div|dl|em|footer|form|h[1-6]|head|header|hr|html|i|iframe|img"
-        "|input|label|li|link|main|meta|nav|ol|option|p|pre|script|section|select|span|strong|style|svg|table|tbody"
-        "|td|textarea|th|thead|title|tr|ul|video")
+HTML = ("a|abbr|article|aside|audio|b|blockquote|body|br|button|canvas|caption|center|cite|code|col|colgroup|dd|del"
+        "|details|dialog|div|dl|dt|em|embed|fieldset|figcaption|figure|font|footer|form|h[1-6]|head|header|hr|html|i"
+        "|iframe|img|input|ins|kbd|label|legend|li|link|main|mark|meta|nav|noscript|ol|option|p|picture|pre|progress|q|s"
+        "|samp|script|section|select|small|span|strong|style|sub|sup|svg|table|tbody|td|textarea|tfoot|th|thead|title|tr"
+        "|u|ul|var|video")
 INJECTED = re.compile(rf"\s*(<(?!(?:{HTML})[\s>/])[a-z][\w-]*[\s>/]|(?:\[Image #\d+\]\s*)+\Z"
                       r"|\[Image(?! #\d+\])[ #:]|# AGENTS\.md instructions|Caveat: The messages below)")
 # A slash command: its name and the words the owner gave it.
@@ -44,6 +46,7 @@ COMMAND = re.compile(r"\s*<command-(?:name|message)>")
 # Private-use characters: the icons omp puts in its titles.
 ICONS = re.compile("[-\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
 BODY_CHARS = 100_000
+TOOLS_CHARS = 400_000  # of one message of tool calls; the service takes 2 MiB a request
 BATCH_BYTES = 512 * 1024
 BATCH_MESSAGES = 200  # each request holds the change lock until it ends
 
@@ -61,7 +64,7 @@ def command_words(text):
 
 
 class Session:
-    def __init__(self, harness, sid, sent_to=None):
+    def __init__(self, harness, sid, sent_to=()):
         self.harness = harness
         self.id = sid
         self.title = None
@@ -70,7 +73,7 @@ class Session:
         self.messages = []
         self.tools = None
         self.last_tool = None  # the call that ends the log, if one does
-        self.sent_to = sent_to  # the call that ended it at the last import
+        self.sent_to = sent_to  # the call that ended it at the last import, and at each since that got no answer
         self.ids = {}
 
     def new_id(self, mid, content):
@@ -104,7 +107,7 @@ class Session:
         mid = self.new_id(mid, ("tools", line))
         if mid is None:
             return
-        if self.tools is None or (self.sent_to and self.last_tool == self.sent_to):
+        if self.tools is None or self.last_tool in self.sent_to or len(self.tools["body"]) > TOOLS_CHARS:
             self.tools = {"id": mid, "role": "tools", "occurred_at": when, "body": ""}
             self.messages.append(self.tools)
         self.tools["body"] = (self.tools["body"] + "\n" + line).strip()
@@ -132,6 +135,9 @@ def project_of(cwd):
         return None
     path = Path(cwd)
     top = next((p for p in (path, *path.parents) if (p / ".git").exists()), path)
+    if (top / ".git").is_file():  # a linked worktree is its repository, as for `brain remember`
+        shared = re.fullmatch(r"gitdir: (/.+)/\.git/worktrees/[^/]+\s*", (top / ".git").read_text(errors="replace"))
+        top = Path(shared[1]) if shared else top
     return re.sub(r"[^a-z0-9_-]+", "-", top.name.lower()).strip("-") or None
 
 
@@ -142,6 +148,8 @@ def records(path):
             try:
                 record = json.loads(line)
             except ValueError:
+                if line.endswith("\n") and line.strip():
+                    print(f"brain import: {path}: line {number + 1} is not JSON and is left out", file=sys.stderr)
                 continue
             if isinstance(record, dict):
                 yield number, record
@@ -169,7 +177,7 @@ def summary(arguments):
     return ""
 
 
-def claude(path, sent_to=None):
+def claude(path, sent_to=()):
     session = Session("claude", path.stem, sent_to)
     for _, record in records(path):
         kind = record.get("type")
@@ -194,7 +202,7 @@ def claude(path, sent_to=None):
     return session
 
 
-def codex(path, sent_to=None):
+def codex(path, sent_to=()):
     session = None
     for number, record in records(path):
         payload = record.get("payload") or {}
@@ -221,7 +229,7 @@ def codex(path, sent_to=None):
     return session
 
 
-def omp(path, sent_to=None):
+def omp(path, sent_to=()):
     session, retitled = None, None
     for _, record in records(path):
         kind = record.get("type")
@@ -275,6 +283,14 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
         state = json.loads(state_path.read_text())
     except (OSError, ValueError):
         state = {}
+
+    def note(path, seen):
+        state[str(path)] = seen
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, state_path)
+
     failed = 0
     totals = {"sessions": 0, "added": 0, "present": 0}
     for harness in harnesses:
@@ -286,7 +302,7 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
                 seen = [stat.st_size, stat.st_mtime_ns]
                 if held[:2] == seen:
                     continue
-                session = PARSERS[harness](path, *held[2:])
+                session = PARSERS[harness](path, held[2:])
             except Exception as error:  # gone, unreadable, or not as its harness writes them: the others still count
                 failed += 1
                 print(f"brain import: {path}: cannot be read: {type(error).__name__}: {error}", file=sys.stderr)
@@ -301,6 +317,9 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
                 print(f"{harness} {session.id} {len(session.messages):>4} messages  "
                       f"{body['title'] or ''}"[:160])
                 continue
+            if session.last_tool and session.last_tool not in held[2:]:
+                # If the answer gets lost, the calls made until the next import must not join a message brain holds.
+                note(path, [None, None, *held[2:], session.last_tool])
             try:
                 for messages in batches(session.messages):
                     request = {**body, "tags": list(tags), "messages": messages}
@@ -319,11 +338,7 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
             if out.get("deleted"):
                 continue  # not noted as read: if the owner restores the session, the next import goes on with it
             totals["sessions"] += 1
-            state[str(path)] = seen
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state))
-            os.replace(tmp, state_path)
+            note(path, seen)
     if not dry_run:
         print(f"{totals['sessions']} sessions read: {totals['added']} messages added, "
               f"{totals['present']} already held" + (f"; {failed} failed" if failed else ""))

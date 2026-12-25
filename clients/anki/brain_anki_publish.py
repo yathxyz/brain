@@ -295,7 +295,7 @@ def note_exists(col: Collection, note_id: str | None) -> bool:
         return False
     try:
         return bool(col.db.scalar("SELECT 1 FROM notes WHERE id = ?", int(note_id)))
-    except ValueError:
+    except (TypeError, ValueError):
         return False
 
 

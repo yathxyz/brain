@@ -1,7 +1,7 @@
 """Terminal sign-in: the relay sees only state and code; PKCE and tokens stay here."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 import hashlib
 from http.client import HTTPException
@@ -15,7 +15,7 @@ import stat
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import Request
 
@@ -28,6 +28,10 @@ class LoginError(Exception):
 
 class _ProtocolError(Exception):
     pass
+
+
+class _NotDecided(_ProtocolError):
+    """The provider was not reached, or answered without saying yes or no: the refresh token may still be good."""
 
 
 _HTTP = direct_opener()
@@ -170,7 +174,9 @@ def _post(url, fields, *, timeout=10, want_json=True):
                 return _json_object(response)
     except HTTPError as error:
         error.close()
-        raise _ProtocolError from None
+        raise (_ProtocolError if error.code in (400, 401, 403) else _NotDecided) from None
+    except URLError:  # urllib's word for a request it could not hand over whole; a lost answer is another error
+        raise _NotDecided from None
     except (OSError, HTTPException, ValueError, RecursionError):
         raise _ProtocolError from None
 
@@ -275,7 +281,8 @@ def login(config):
 
 
 def signed_in():
-    """Whether a sign-in is stored here; not whether the provider still honours it."""
+    """Whether a sign-in is stored here, one that has ended included: only `brain logout`
+    lets the static token, another author, take its place."""
     with _locked() as path:
         try:
             return _read(path) is not None
@@ -297,18 +304,20 @@ def access_token(config):
         if saved.get("binding") != config:
             raise LoginError(f"Sign-in configuration has changed; {_HINT}.")
         if not _valid_refresh(saved.get("refresh_token")):
-            raise LoginError(f"Invalid stored sign-in; {_HINT}.")
+            raise LoginError(f"The stored sign-in has ended; {_HINT}, or brain logout to go on without it.")
         if _usable_access(saved):
             return saved["access_token"]
-        # Once the request may have reached the provider, replaying the old
-        # refresh token can destroy the session. Durably retire it *first*,
-        # so a timeout, disk error, or killed process cannot cause a retry.
-        _forget(path)
+        # The old token stays until the provider has given a new one or refused:
+        # sent twice after all, it ends the session that forgetting it loses too.
         try:
             session = _exchange(config, {"grant_type": "refresh_token", "refresh_token": saved["refresh_token"]})
             _save(path, session)
+        except _NotDecided:
+            raise LoginError("Cannot reach the sign-in provider; you are still signed in, so try again.") from None
         except (_ProtocolError, OSError):
-            raise LoginError(f"Could not refresh the sign-in; {_HINT}.") from None
+            with suppress(OSError):  # a full disk: the provider then refuses the old token next time
+                _save(path, {"binding": config})
+            raise LoginError(f"Could not refresh the sign-in; {_HINT}, or brain logout to go on without it.") from None
         if not _usable_access(session):
             raise LoginError(f"Provider returned no usable access token; try the command again or {_HINT}.")
         return session["access_token"]
@@ -344,6 +353,9 @@ def logout():
             config = None
         if config is None or config != saved.get("binding"):
             print("Signed out locally; provider revocation was not attempted (configuration missing or changed).")
+            return
+        if "refresh_token" not in saved:
+            print("Signed out; the sign-in had ended.")
             return
         if config["revocationUrl"] is None:
             print("Signed out locally; no revocation endpoint is configured.")
