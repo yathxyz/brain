@@ -1,4 +1,4 @@
-"""File location metadata. These checks are lexical: no lookup, stat or open."""
+"""File location metadata and file names. These checks are lexical: no lookup, stat or open."""
 
 import re
 
@@ -11,8 +11,23 @@ _HOST = re.compile(rf"{_LABEL}(?:\.{_LABEL})*")
 _BAD_COMPONENT = re.compile(r"/\.{0,2}(?:/|$)")
 
 
+# Where a file is that brain keeps itself. Only an upload says so of a record (POST /v1/files).
+HELD = {"kind": "object"}
+
+
 class Invalid(ValueError):
     pass
+
+
+def bare_name(name, otherwise="file"):
+    """NAME as the name of a file in one folder: without the folders before
+    it, what does not show, and the dots and dashes it starts with, which would hide
+    the file or make an option of it."""
+    name = "".join(c for c in re.split(r"[/\\]", name or "")[-1] if c.isprintable()).lstrip(".- ").rstrip()
+    while len(name.encode()) > 200:
+        stem, dot, ending = name.rpartition(".")
+        name = stem[:-1] + dot + ending if stem and len(ending) < 20 else name[:-1]
+    return name or otherwise
 
 
 def valid_host(value):

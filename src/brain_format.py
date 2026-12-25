@@ -133,13 +133,17 @@ def node(record, history=(), body_limit=None):
         lines.append(f"  id:       {ident['scheme']}:{ident['value']}")
     if record["kind"] == "file" and record["props"] is not None:
         try:
-            brain_location.check(record["props"], record.get("body"))
-            location = record["props"]["location"]
+            location = record["props"].get("location")
+            if location != brain_location.HELD:
+                brain_location.check(record["props"], record.get("body"))
         except brain_location.Invalid:
             location = {}  # Legacy labels and malformed declarations aren't bindings.
         if location.get("kind") == "path":
             lines.append(f"  content   path on {json.dumps(location['host'])}: "
                          f"{json.dumps(location['path'], ensure_ascii=False)} (not served by brain)")
+        elif location == brain_location.HELD:
+            lines.append(f"  content   kept by brain: {record['props'].get('size')} bytes,"
+                         f" {record['props'].get('mime')}")
         elif location.get("kind") == "body":
             lines.append("  content   text in this record")
         else:

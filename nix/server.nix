@@ -151,6 +151,9 @@
     // lib.optionalAttrs cfg.meaning.enable {
       meaning.socket = modelSocket;
     }
+    // lib.optionalAttrs cfg.files.enable {
+      files = {inherit (cfg.files) directory fileBytes totalBytes;};
+    }
   ));
 in {
   options.services.brain = {
@@ -245,6 +248,30 @@ in {
         description = "How many processor threads the model may use. More make a search hardly faster.";
       };
     };
+    files = {
+      enable = lib.mkEnableOption ''
+        keeping files (photos, sound, anything) in a folder beside the
+        database. The folder is not in a dump of the database: have it
+        backed up before real files go in'';
+      directory = lib.mkOption {
+        type = lib.types.strMatching "/var/lib(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+";
+        default = "/var/lib/brain-files";
+        description = "The folder, below /var/lib. systemd makes it, open to the user brain alone.";
+      };
+      fileBytes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 200 * 1000 * 1000;
+        description = "The largest file brain takes, in bytes.";
+      };
+      totalBytes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 20 * 1000 * 1000 * 1000;
+        description = ''
+          How many bytes of files brain takes in all. An upload needs room for
+          a file of `fileBytes`, whatever its own size.
+        '';
+      };
+    };
     backupRole = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -271,6 +298,10 @@ in {
             services.postgresql.package = pkgs.postgresql_18; an existing cluster has to be upgraded first
             (NixOS manual, "PostgreSQL", "Upgrading").
           '';
+        }
+        {
+          assertion = cfg.files.enable -> cfg.files.fileBytes <= cfg.files.totalBytes;
+          message = "brain files: fileBytes is more than totalBytes, so no file could be taken.";
         }
       ]
       ++ lib.mapAttrsToList (label: token: {
@@ -392,6 +423,9 @@ in {
         User = "brain";
         Group = "brain";
         SupplementaryGroups = lib.optional cfg.meaning.enable "brain-embed";
+        # The one folder it may write to, past ProtectSystem.
+        StateDirectory = lib.mkIf cfg.files.enable (lib.removePrefix "/var/lib/" cfg.files.directory);
+        StateDirectoryMode = lib.mkIf cfg.files.enable "0700";
         Restart = "always";
         RestartSec = 5;
         UMask = "0077";

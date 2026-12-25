@@ -1,4 +1,4 @@
-# brain API (0.25)
+# brain API (0.27)
 
 The contract between brain and its clients: Edwin (edwind), Workbench, the
 `brain` command, agents over MCP, and task apps over CalDAV. A change here
@@ -322,6 +322,8 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/nodes/{ref}`, `…/history` | a node, its links (500 at most; `more_links` is `true` when there are more); its earlier versions |
 | `GET /v1/nodes/{ref}/like?limit=&kind=&tag=` | the nodes nearest to one in meaning, those already linked to it marked (below) |
 | `GET /v1/nodes/{ref}/html?revision=` | the source of a note that is an HTML page, as plain text (§11) |
+| `POST /v1/files` | keep a file: its bytes as the body (§12) |
+| `GET /v1/nodes/{ref}/content` | the file brain keeps as this record; `HEAD` too (§12) |
 | `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition; `deleted` is `true` or `false`, and `null` leaves it as it is |
 | `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
 | `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has. A title the owner gave the session stays until the log's own changes. A session the owner deleted takes nothing: `deleted: true` |
@@ -461,6 +463,7 @@ for, 404 not found or hidden from the token, 409 a conflict (stale revision, dup
 body without a `Content-Length`, 413 one over 2 MiB (these two close the
 connection, once the rest of the body, up to 64 MiB, has been read and dropped). `POST /v1/nodes` and `PATCH /v1/nodes/{ref}` take 20 MiB (send UTF-8, not `\u` escapes), for an
 HTML page (§11), once the token is known to be good for them.
+Files have their own limits and errors (§12).
 503 means that another write was still running after 30 seconds: nothing was written, try again.
 A duplicate live edge returns 409 naming the submitted endpoints, type and
 key (empty if omitted). Retracting the edge frees that combination.
@@ -1400,9 +1403,8 @@ the parts; exceeding either bound refuses the save, without a partial item.
 characters), `mime` (media type, up to 255 characters), `size` (bytes,
 integer 0–2⁶³−1), `duration` (finite nonnegative seconds) and `sha256`
 (64 lowercase hex digits). These are claims, not proof that brain holds
-the bytes. A filename or URL is not fetched,
-and knowing a hash does not give access to a file. There is no upload,
-download or extraction route in this release.
+the bytes, unless `location` is `object` (below). A filename or URL is not
+fetched, and knowing a hash does not give access to a file.
 The historical `file` description in `/v1/kinds` mentions an identifier
 for a stored file; it is not the storage contract.
 
@@ -1419,6 +1421,7 @@ object. Use it with `POST /v1/nodes`, CLI `--prop`/`--props-json`, or MCP
 |---|---|---|
 | `unknown` (default) | none | A description only. Neither a filename nor a URL locates bytes held by brain. |
 | `body` | none | The original is the node's text `body` (a string, possibly empty). |
+| `object` | none | brain keeps the file itself. Only an upload sets this (Files brain keeps, below). |
 | `path` | `host`, `path`, optional `observed` | A file on the named host. The body may describe it; it does not contain its original bytes. |
 
 `host` is a lowercase DNS-style name (maximum 253 characters, 63 per
@@ -1457,10 +1460,75 @@ A caller cleared for a path-backed file sees the host and path. They
 are hidden with the record, including from item reads, revisions and
 the change feed. The tag `field` in the example hides nothing unless
 configured as a hiding tag. Protect sensitive paths at capture time.
-There is no remote-open endpoint. `object` is reserved for a future
-verified upload; `directory` is not accepted. Use an item for an indexed
+There is no remote-open endpoint; `directory` is not accepted. Use an item for an indexed
 collection. See the [design](design/items-journal-media.md) for custody,
 backup, adoption and eviction.
+
+### Files brain keeps (0.27)
+
+Off unless the service is given a folder (`services.brain.files`). Without
+one, both routes answer 501 and nothing else is different. **The folder is
+not in the database's dumps: it has to be in the backup before real files go
+in. That backup is not built yet.**
+
+`POST /v1/files` takes the file's bytes as the body, as they are, with a
+`Content-Length`. The record is described in the header `X-Brain-File`: JSON
+in one line, in ASCII with `\u` escapes or in UTF-8, with the fields of `POST /v1/nodes`
+that fit a file: `title`, `body`, `props`, `tags`, `links`, `identifiers` and
+`occurred_at`. It can be 64 KiB long, so a long `body` goes in with a `PATCH` afterwards.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" --data-binary @owls.jpg -H 'Content-Type: application/octet-stream' \
+  -H 'X-Brain-File: {"title":"Owls","props":{"filename":"owls.jpg"},"links":[{"type":"attached","to":"REF"}]}' \
+  "$BRAIN_URL/v1/files"
+```
+
+The answer is the new `file` record, as `GET` shows it. brain sets `location`
+to `{"kind":"object"}` and `sha256`, `size` and `mime` to what it received; an
+upload that sends them is refused, and so is a later change of them or of the
+kind. The `mime` is what the first bytes say, whatever the client says:
+a picture (JPEG, PNG, GIF, WebP, AVIF, HEIC), sound (MP3, Ogg, FLAC, WAV, M4A)
+or film (MP4, MOV, WebM), or `application/octet-stream` for all else.
+
+- **Who sees it.** Without `tags`, a file takes the tags of the records it is
+  `attached` to, as any part does. A file that is attached to nothing and
+  comes without `tags` is refused (400): send tags, or `[]` for a file open
+  to every client.
+- **Which tokens.** Those that may use `POST /v1/nodes` for any kind may
+  upload; those that may read a node may download. Tokens for notes, tasks,
+  reviews, projections and acknowledging do neither, a read-only one downloads.
+- **All or nothing.** The record is made last. After any error there is no
+  record, and the folder is as it was. The connection is closed after an upload.
+- **Once for each content.** The same bytes are stored once, for however many
+  records. The answer does not say that they were there.
+
+| Status | Why an upload was refused |
+|---|---|
+| 400 | the record is not in order; the file did not arrive whole, too slowly, or with more bytes than announced |
+| 411 | no `Content-Length`, or none that is a number (a chunked body has none) |
+| 413 | the file is larger than the limit for one file |
+| 507 | the folder's limit would be passed, or the disk is full |
+
+The limits are 200 MB a file and 20 GB in all, unless the service sets others.
+Every record counts with its file's full size, and an upload needs room for a
+file of the largest size, however small it is: so neither tells what others keep.
+
+`GET /v1/nodes/{ref}/content` gives the file of a record. One byte range is
+served (206, or 416 outside the file); several, or one that cannot be read,
+get the whole file. `ETag` is the checksum, for `If-Range`. A picture, sound or film
+comes with its type and `Content-Disposition: inline`, all else as an
+attachment. A record that is hidden, deleted, unknown or not kept by brain
+answers the same 404. A file that is missing from the folder answers 500.
+
+A client that sends or takes nothing for a minute is cut off, and so is one
+that stays below 50 kB a second on average after its first minute.
+
+brain deletes no file: the file of a deleted record stays, and is there again
+when the record is restored. To look for damage, on the service's machine:
+`brain-server CONFIG check-files`, as the service's user and with its
+configuration (`systemctl cat brain` shows both). It reads every file, names
+the records without their file and the files with a wrong checksum, counts the
+files that no record names, changes nothing, and fails (1) if it found damage.
 
 ### Writing and listing a journal
 
@@ -1911,5 +1979,6 @@ does neither (403).
 
 ## Known limits
 
+- The room left for files (§12) is one number for all tokens. A token that may upload can learn, near the limit, about how much the others keep by filling it.
 - A link or checklist item inside a fenced code block nested in a block quote or list item may be treated as live text.
 - Restoring a deleted task does not replay its edges to an incremental change-feed reader; read from `after=0` to see them again.

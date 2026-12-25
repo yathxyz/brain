@@ -182,7 +182,11 @@ memory, and no text leaves it.
 
 ## Backup and restore
 
-Everything is in the PostgreSQL database `brain`; the tokens are not in it.
+Everything is in the PostgreSQL database `brain`, except the tokens and the
+files brain keeps. Those files are in `/var/lib/brain-files`, once
+`services.brain.files.enable` is set (off by default), and no dump holds them.
+Have that folder in the backup before real files go in: brain has no backup
+for it yet.
 Dump it as `postgres`, because the role `brain` itself cannot read past the
 hiding tags:
 
@@ -215,6 +219,7 @@ Copy the dumps to another machine.
 | `src/brain_tasks.py`, `brain_ical.py`, `brain_org.py` | task rules, VTODOs, Org (shared) |
 | `src/brain_schedule.py` | when a flashcard is due: FSRS-6 over its reviews |
 | `src/brain_meaning.py` | search by meaning: what is embedded, the model's client, the worker |
+| `src/brain_files.py` | the folder of the files it keeps, and the check of it |
 | `src/brain_page.py` | an HTML page kept as a note: its text, links and warnings, and the sandbox it is shown in (shared) |
 | `src/brain_cli.py` | the `brain` command (standard library only) |
 | `src/brain_import.py`, `brain_task_import.py` | the session importer, the one-time task importer |
