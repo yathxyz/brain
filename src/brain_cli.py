@@ -3,14 +3,13 @@ and agents). Run `brain guide` for how and when to use it.
 
 Configuration (environment):
   BRAIN_URL               the service, e.g. https://brain.example.org
-  BRAIN_TOKEN_FILE        a static token: used where no sign-in is stored,
-                          and always under BRAIN_AGENT unless using --owner
-  BRAIN_AGENT             set (not empty, not 0) in an agent's environment:
-                          use BRAIN_TOKEN_FILE instead of the stored sign-in
-  BRAIN_OWNER_TOKEN_FILE  the token used with --owner
-  BRAIN_LOGIN_CONFIG      JSON settings for `brain login`; a stored sign-in
-                          comes before BRAIN_TOKEN_FILE, and is what --owner
-                          uses without BRAIN_OWNER_TOKEN_FILE
+  BRAIN_AGENT             says who acts, and nothing else does: set (not empty,
+                          not 0), an agent; not set, the owner. The profile
+                          that starts an agent harness sets it
+  BRAIN_TOKEN_FILE        the agents' token, used when an agent acts
+  BRAIN_OWNER_TOKEN_FILE  the owner's token, used when the owner acts; without
+                          it, the sign-in that `brain login` stored
+  BRAIN_LOGIN_CONFIG      JSON settings for `brain login`
   BRAIN_SESSION           this session's id; otherwise taken from
                           WB_SESSION or CLAUDE_CODE_SESSION_ID when set
   BRAIN_TASK              the task an agent works on (task:..., project:...): what
@@ -116,31 +115,42 @@ def harness():
     return None
 
 
-def agent_environment():
-    return os.environ.get("BRAIN_AGENT", "") not in ("", "0")
+# What an agent harness leaves in the environment of the commands it runs, and its name. omp sets
+# Claude Code's mark beside its own, so it comes first. Not WB_SESSION: Workbench's plain terminals have it too.
+HARNESS_MARKS = {
+    "OMPCODE": "omp",
+    "OMP_BRAIN": "omp",
+    "CLAUDECODE": "Claude Code",
+    "CLAUDE_CODE_SESSION_ID": "Claude Code",
+    "CODEX_THREAD_ID": "Codex",
+    "CODEX_SESSION_ID": "Codex",
+    "CODEX_CI": "Codex",
+    "CODEX_SANDBOX": "Codex",
+    "CODEX_SANDBOX_NETWORK_DISABLED": "Codex",
+    "AI_AGENT": "an agent harness",
+}
+
+
+def agent_acts():
+    """Whether an agent acts here, or the owner: BRAIN_AGENT alone says it. Refused where a
+    harness shows but BRAIN_AGENT does not: a forgotten profile must not make an agent the owner."""
+    if os.environ.get("BRAIN_AGENT", "") not in ("", "0"):
+        return True
+    for mark, name in HARNESS_MARKS.items():
+        if os.environ.get(mark):
+            sys.exit(f"brain: this runs under {name} ({mark} is set), but BRAIN_AGENT is not set, so nothing was done:"
+                     f" the profile that starts {name} must set BRAIN_AGENT=1")
+    return False
 
 
 class Client:
-    def __init__(self, owner):
+    def __init__(self):
+        self.agent = agent_acts()
         self.login_config = None
         self.open = brain_signin.static_opener().open
-        variable = "BRAIN_OWNER_TOKEN_FILE" if owner else "BRAIN_TOKEN_FILE"
-        path = os.environ.get(variable)
-        if owner:
-            # --owner reaches the sign-in even where BRAIN_TOKEN_FILE is set.
-            static = bool(path)
-            config = None if static else brain_login.settings()
-        elif agent_environment():
-            # An agent's default credentials never depend on the stored sign-in.
-            if not path:
-                sys.exit("brain: BRAIN_TOKEN_FILE is not set, and BRAIN_AGENT keeps the stored sign-in out of use")
-            static, config = True, None
-        else:
-            # The person at the terminal: their own sign-in comes before the
-            # host's static token, which is the agents'.
-            config = brain_login.settings()
-            static = bool(path) and (config is None or not brain_login.signed_in())
-        if static:
+        self.source = "BRAIN_TOKEN_FILE" if self.agent else "BRAIN_OWNER_TOKEN_FILE"
+        path = os.environ.get(self.source)
+        if path:
             self.url = os.environ.get("BRAIN_URL", "").rstrip("/")
             if not self.url:
                 sys.exit("brain: BRAIN_URL is not set")
@@ -155,9 +165,15 @@ class Client:
             # What no header can carry; http.client would show the token in its refusal.
             if re.search(r"[\x00-\x08\x0a-\x1f\x7f]|[^\x00-\xff]", self.token):
                 sys.exit(f"brain: {path} holds more than one line, or a character that no token has")
+        elif self.agent:
+            sys.exit("brain: BRAIN_AGENT is set, so an agent acts here, but BRAIN_TOKEN_FILE, the agents' token, is not set")
         else:
-            if config is None:
-                sys.exit(f"brain: {variable} is not set; configure `brain login` to use a provider sign-in")
+            config = brain_login.settings()
+            # Never the agents' token instead: the owner would write as an agent without knowing it.
+            if config is None or not brain_login.signed_in():
+                sys.exit("brain: run `brain login` once on this computer: you act as the owner here"
+                         " (BRAIN_AGENT is not set), and there is no sign-in and no BRAIN_OWNER_TOKEN_FILE")
+            self.source = "the stored sign-in"
             self.login_config = config
             self.url = config["publicBaseUrl"]
             self.open = brain_signin.direct_opener().open
@@ -663,9 +679,8 @@ def keep_cursor(client, name, cursor):
 def show_closing_records(client, args):
     """Print the records --ack names when no list was shown here, and say how to
     acknowledge them as printed."""
-    command = "brain --owner catchup" if args.owner else "brain catchup"
     if args.json:
-        raise BrainError(f"nothing was listed here yet: run {command} first, or give --cursor, that of the list shown")
+        raise BrainError("nothing was listed here yet: run brain catchup first, or give --cursor, that of the list shown")
     # First: a record that changes after this line is refused for this cursor.
     cursor = client.call("GET", "/v1/catchup", {"limit": 1})["cursor"]
     for ref in args.ack:
@@ -674,7 +689,7 @@ def show_closing_records(client, args):
             raise BrainError(f"{ref} is not a closing record")
         say(brain_format.node(record), flush=True)
     raise BrainError("nothing is acknowledged yet, for no list was shown here. When you have read the above:\n"
-                     f"{command} --ack {' '.join(args.ack)} --cursor {cursor}")
+                     f"brain catchup --ack {' '.join(args.ack)} --cursor {cursor}")
 
 
 def catchup_command(client, args):
@@ -700,9 +715,9 @@ def catchup_command(client, args):
                     say(f"{brain_format.short_id(out[-1]['id'])} acknowledged", flush=True)
             return out
     except BrainError as error:
-        if error.status == 403:
-            raise BrainError(f"{error}\nSign in with `brain login`, or use the owner's token: "
-                             f"brain --owner catchup {'--ack ' + ' '.join(args.ack) if args.ack else '--seen'}") from None
+        if error.status == 403 and client.agent:
+            raise BrainError(f"{error}\nAn agent acts here (BRAIN_AGENT is set). The owner runs this in their own terminal: "
+                             f"brain catchup {'--ack ' + ' '.join(args.ack) if args.ack else '--seen'}") from None
         raise
     query = {"new": "1", "kind": args.kind, "tag": args.tag, "limit": 200}
     out = client.call("GET", "/v1/catchup", query)
@@ -909,7 +924,7 @@ def tell_artifact(client, args):
     return out
 
 
-def gate(owner):
+def gate():
     """The answer of `brain task gate` to Claude Code. Only a wait stops an
     agent: where brain gives no answer, the call goes on with a warning."""
     ref = os.environ.get("BRAIN_TASK")
@@ -917,7 +932,7 @@ def gate(owner):
         return None
     try:
         call = json.load(sys.stdin)
-        why = brain_gate.refusal(fetch_task(Client(owner), ref), call["tool_name"], call.get("tool_input") or {})
+        why = brain_gate.refusal(fetch_task(Client(), ref), call["tool_name"], call.get("tool_input") or {})
     except (BrainError, SystemExit, ValueError, KeyError) as error:
         if getattr(error, "status", None) == 404:
             return None  # No such task, so none that waits: a project without a task of its own.
@@ -1149,16 +1164,15 @@ def command():
                                      "Start with `brain guide`.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--json", action="store_true", help="print the service's JSON")
-    parser.add_argument("--owner", action="store_true", help="act with the owner token (owner trust)")
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("guide", help="how and when to use brain (read this first)")
     commands.add_parser("login", help="sign in from any browser, including over SSH",
                         description="Open the printed link on any device. Confirm only if the page shows the "
-                        "same code as your terminal. Requires BRAIN_LOGIN_CONFIG. Signed in, you act as "
-                        "yourself; agents' environments (BRAIN_AGENT) keep the static token.")
+                        "same code as your terminal. Requires BRAIN_LOGIN_CONFIG. The sign-in is the "
+                        "owner's; where BRAIN_AGENT is set, an agent acts, with the agents' token.")
     commands.add_parser("logout", help="remove the stored sign-in; revoke it if configured")
-    commands.add_parser("whoami", help="show the sign-in method, actor, trust and hiding tags")
+    commands.add_parser("whoami", help="who acts here, the owner or an agent, and why; then the actor, trust and hiding tags")
     commands.add_parser("kinds", help="node kinds, edge types and the tags that hide a record")
 
     p = commands.add_parser("search", help="search by words, tags, kind, task ID and UTC occurrence date")
@@ -1307,7 +1321,7 @@ def command():
     p.add_argument("--untag", action="append", metavar="TAG", help="remove a tag (repeatable)")
     p.add_argument("--kind")
     p.add_argument("--trust", choices=["external", "agent", "owner"],
-                   help="set trust (raising it to owner needs --owner)")
+                   help="set trust (only the owner raises it to owner)")
     p.add_argument("--delete", action="store_true", help="tombstone the node")
     p.add_argument("--undelete", action="store_true")
     p.add_argument("--expect-revision", type=int,
@@ -1405,7 +1419,7 @@ def command():
     a = actions.add_parser("unwait", help="end a wait (the owner; or the session that set it, for ten minutes)")
     a.add_argument("ref", help="the task that waits")
     a.add_argument("--for", action="append", dest="others", metavar="REF", required=True, help="what it waits for")
-    a = actions.add_parser("go-ahead", help="let a waiting task start all the same (needs --owner)")
+    a = actions.add_parser("go-ahead", help="let a waiting task start all the same (the owner only)")
     a.add_argument("ref", help="the task that waits")
     a.add_argument("--for", action="append", dest="others", metavar="REF", help="only past this one (default: all)")
     a.add_argument("--why", required=True, help="the reason, one line; it is kept with the wait")
@@ -1532,28 +1546,30 @@ def command():
         return
 
     if args.command in ("login", "logout"):
-        if args.owner:
-            parser.error("--owner does not apply to login and logout")
         if args.command == "logout":
             brain_login.logout()
         else:
+            agent = agent_acts()
             brain_login.login(brain_login.settings())
-            if agent_environment():
-                print("BRAIN_AGENT is set here: commands in this environment keep using BRAIN_TOKEN_FILE.", file=sys.stderr)
+            if agent:
+                print("BRAIN_AGENT is set here: commands in this environment still act as an agent.", file=sys.stderr)
+            elif os.environ.get("BRAIN_OWNER_TOKEN_FILE"):
+                print("BRAIN_OWNER_TOKEN_FILE is set here: commands use that token, not this sign-in.", file=sys.stderr)
         return
 
     if args.command == "task" and args.action == "gate":
-        if answer := gate(args.owner):
+        if answer := gate():
             print(json.dumps(answer))
         return
-    client = Client(args.owner)
+    client = Client()
     out = None
 
     if args.command == "whoami":
         out = client.call("GET", "/v1/whoami")
         if not args.json:
-            method = "provider sign-in, " if client.login_config else ""
-            print(f"{out['actor_name']} ({method}token {out['token']}): trust {out['trust']}")
+            print(f"{'an agent' if client.agent else 'the owner'}, because BRAIN_AGENT is {'' if client.agent else 'not '}set"
+                  f" (credential: {client.source})")
+            print(f"{out['actor_name']} (token {out['token']}): trust {out['trust']}")
             print(hiding_text(out["hiding"]))
     elif args.command == "kinds":
         out = client.call("GET", "/v1/kinds")
@@ -1758,8 +1774,8 @@ def command():
         except BrainError as error:
             if may_be_done(error):
                 sys.exit(f"brain: {error}\n{unsure}")
-            hint = ("\nbrain: a private note needs the owner token: brain --owner new ..."
-                    if error.status == 403 and not args.owner else "")
+            hint = ("\nbrain: an agent acts here (BRAIN_AGENT is set); a private note is the owner's to make, in their own terminal"
+                    if error.status == 403 and client.agent else "")
             sys.exit(f"brain: {error}\nbrain: the note was not saved; its text is in {path}{hint}")
         except BaseException:
             print(unsure, file=sys.stderr)
@@ -1768,7 +1784,7 @@ def command():
         if not args.json:
             say(brain_format.results([out]))
     elif args.command == "edit" and all(value is None or value is False for key, value in vars(args).items()
-                                        if key not in ("json", "owner", "command", "ref")):
+                                        if key not in ("json", "command", "ref")):
         command = editor()
         node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
         if file_note(node):

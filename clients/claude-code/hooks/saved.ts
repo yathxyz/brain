@@ -130,9 +130,8 @@ export function savesWhat(line: string): 'record' | 'task' | null {
     while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[at] ?? '')) at += 1
     if (!isBrain(words[at] ?? '')) continue
 
-    let args = words.slice(at + 1)
+    const args = words.slice(at + 1)
     if (args.includes('--json')) return null
-    while (args[0] === '--owner') args = args.slice(1)
     if (args[0] === 'add') return 'record'
 
     return args[0] === 'task' && args[1] === 'add' ? 'task' : null

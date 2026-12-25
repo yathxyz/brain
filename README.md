@@ -90,8 +90,8 @@ pkgs.postgresql_18;` to `configuration.nix`; with one, upgrade that first
 
      programs.brain = {
        enable = true;
-       tokenFile = "/var/lib/brain-tokens/agents"; # brain
-       ownerTokenFile = "/var/lib/brain-tokens/me"; # brain --owner
+       tokenFile = "/var/lib/brain-tokens/agents"; # where BRAIN_AGENT is set
+       ownerTokenFile = "/var/lib/brain-tokens/me"; # everywhere else
      };
    }
    ```
@@ -113,18 +113,23 @@ pkgs.postgresql_18;` to `configuration.nix`; with one, upgrade that first
    sudo systemctl restart brain
    ```
 
-5. Check it, after a few seconds (the first start makes the tables). `brain`
-   acts as your agents, `brain --owner` as you:
+5. Check it, after a few seconds (the first start makes the tables). At your
+   own terminal `brain` acts as you, and where `BRAIN_AGENT` is set as your agents:
 
    ```sh
    brain whoami
-   brain --owner whoami
+   BRAIN_AGENT=1 brain whoami
    ```
 
    If it cannot reach the service, `journalctl -u brain -n 20` says why.
 
-An agent that runs as you can read both files. Two tokens keep your agents
-from passing for you by mistake, not on purpose.
+**Set `BRAIN_AGENT=1` for every agent**, in the profile that starts it: for
+Claude Code in `env` in its `settings.json`, for others in the script or the
+service that starts them. That variable alone decides who acts, and no option
+changes it. Under Claude Code, Codex or omp without it, `brain` refuses.
+
+It prevents mistakes and is no lock: an agent that runs as you can unset it, and
+can read both files.
 
 The service listens on `127.0.0.1:7676` only. To use it from other machines,
 set `services.brain.listen.address` to an address in a private network and
@@ -141,18 +146,19 @@ command line runs on any Linux and needs only a server to talk to: with Nix,
 github:yathxyz/brain -- whoami`; without, a clone of this repository and
 Python (tried with 3.13), `python3 src/brain_cli.py whoami`. Both read the
 server's address from `BRAIN_URL` and the path of a token file from
-`BRAIN_TOKEN_FILE`.
+`BRAIN_OWNER_TOKEN_FILE`, or where `BRAIN_AGENT` is set from `BRAIN_TOKEN_FILE`.
 
 ## First steps
 
 ```sh
-brain --owner add note "Pump house: the valve order" --body "Close the inlet first, then the outlet." -t pump
-brain --owner task add "Oil the pump" --due 2027-01-15 -t pump
-brain --owner add note "What the pump cost" --body "Too much." -t private
+brain add note "Pump house: the valve order" --body "Close the inlet first, then the outlet." -t pump
+brain task add "Oil the pump" --due 2027-01-15 -t pump
+brain add note "What the pump cost" --body "Too much." -t private
 brain search valve
 brain search tag:private
-brain --owner search tag:private
 brain agenda --days 60
+export BRAIN_AGENT=1 # from here on as an agent
+brain search tag:private
 brain add memory "The pump house key hangs behind the blue door" --prop project=null
 brain remember "Oiled the pump; it squeaks less."
 brain wake
@@ -243,7 +249,7 @@ Copy the dumps to another machine.
 
 The two harness clients put the output of `brain wake` in a session's
 context at its start and after a compaction; a failed wake is said there, not
-left as silence.
+left as silence. Both need `BRAIN_AGENT=1` in the harness's environment.
 
 - The Claude Code mod (`plugin.json` name `brain`): name its folder in
   `CLAUDE_CODE_PLUGIN_DIRS`; on NixOS that is

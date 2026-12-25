@@ -82,7 +82,7 @@ session that set a wait may take it back for ten minutes, for slips.
     brain task wait project:game --for project:engine
     brain task wait project:level --for project:engine --until "first scene runs" --may-prepare
     brain task unwait project:game --for project:engine
-    brain --owner task go-ahead project:game --why "the engine can come later"
+    brain task go-ahead project:game --why "the engine can come later"     the owner only
     brain task tree [REF]
     brain task ready REF [--prepare]     exit 0 free, 3 blocked
 

@@ -392,7 +392,7 @@ def freed_by(task):
     ways = [f"The owner frees it with `brain catchup --ack {short_id(record['id'])}`."
             for record in task.get("unread") or ()]
     if any(not wait["finished"] and wait["ahead"] is None for wait in task.get("waits_for") or ()):
-        ways.append(f"Only the owner can let it go ahead (brain --owner task go-ahead {record_ref(task)} --why ...).")
+        ways.append(f"Only the owner can let it go ahead, in their own terminal: brain task go-ahead {record_ref(task)} --why ....")
     return " ".join(ways)
 
 

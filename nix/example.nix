@@ -26,7 +26,7 @@
 
   programs.brain = {
     enable = true;
-    tokenFile = "/var/lib/brain-tokens/agents"; # brain
-    ownerTokenFile = "/var/lib/brain-tokens/me"; # brain --owner
+    tokenFile = "/var/lib/brain-tokens/agents"; # where BRAIN_AGENT is set
+    ownerTokenFile = "/var/lib/brain-tokens/me"; # everywhere else
   };
 }

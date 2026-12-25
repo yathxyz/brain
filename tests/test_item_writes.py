@@ -297,7 +297,7 @@ def test_zotero_new_notes_take_positions_from_source_order(api, service, cluster
     monkeypatch.setenv("BRAIN_URL", service)
     monkeypatch.setenv("BRAIN_TOKEN_FILE", str(cluster["root"] / "owner.token"))
     monkeypatch.setenv("BRAIN_AGENT", "1")
-    saver = brain_zotero.Saver(brain_cli.Client(False), brain_cli.BrainError, ["prv"])
+    saver = brain_zotero.Saver(brain_cli.Client(), brain_cli.BrainError, ["prv"])
     item = {"title": "Synthetic item ordering", "DOI": "10.0000/item-write-test", "notes": [
         {"note": "<p>Zulu</p>"}, {"note": ""}, {"note": "<p>Alpha</p>"}]}
     result = saver.save(item)

@@ -14,7 +14,7 @@ def save(service, cluster, monkeypatch):
     monkeypatch.setenv("BRAIN_URL", service)
     monkeypatch.setenv("BRAIN_TOKEN_FILE", str(cluster["root"] / "owner.token"))
     monkeypatch.setenv("BRAIN_AGENT", "1")
-    saver = brain_zotero.Saver(brain_cli.Client(False), brain_cli.BrainError, ["own", "literature"])
+    saver = brain_zotero.Saver(brain_cli.Client(), brain_cli.BrainError, ["own", "literature"])
     with HTTPServer(("127.0.0.1", 0), brain_zotero.handler(saver)) as server, serving(server) as url:
         yield lambda item: request(url, "POST", "/connector/saveItems", token=None, body={"items": [item]},
                                    headers={"Origin": "moz-extension://synthetic"})

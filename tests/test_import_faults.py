@@ -36,7 +36,7 @@ class Logs:
 
     def __init__(self, folder, state):
         self.folder, self.state = folder, state
-        self.client = brain_cli.Client(True)
+        self.client = brain_cli.Client()
 
     def path(self, sid):
         return self.folder / "fern" / f"{sid}.jsonl"

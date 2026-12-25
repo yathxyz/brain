@@ -257,47 +257,35 @@ def test_refused_account_does_not_replace_previous_login(flow):
     assert flow.store.read_bytes() == previous
 
 
-def test_login_whoami_and_static_precedence(flow, service_config):
+def test_the_owner_acts_with_the_sign_in_and_an_agent_never_does(flow, service_config):
     del flow.config["revocationUrl"]  # A provider need not offer revocation.
     flow.config_file.write_text(json.dumps(flow.config))
     sign_in(flow)
     env, provider = flow.env, flow.provider
-    assert "provider sign-in" in run(env, "whoami")
-    assert json.loads(run(env, "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
+    assert run(env, "whoami").startswith("the owner, because BRAIN_AGENT is not set (credential: the stored sign-in)\n")
+    signed_in = "oidc:" + CLIENT_ID
+    assert json.loads(run(env, "--json", "whoami"))["token"] == signed_in
     assert provider.inspected == [provider.access] and not provider.refreshes
 
     files = service_config["tokens"]
-    static = {**env, "BRAIN_TOKEN_FILE": files["agents"]["file"], "BRAIN_OWNER_TOKEN_FILE": files["owner"]["file"]}
-    assert json.loads(run(static, "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
-    as_agent = {**static, "BRAIN_AGENT": "1"}
-    assert run(as_agent, "whoami") == (
-        "agents@test (token agents): trust agent\n"
-        "tags that hide a record (what carries none is open to every client of brain):\n"
-        "  log      from all but the owner and the agents\n"
-        "  prv      from all but the owner and the agents\n")
-    assert json.loads(run(as_agent, "--json", "whoami"))["token"] == "agents"
-    assert json.loads(run(as_agent, "--owner", "--json", "whoami"))["token"] == "owner"
-    assert json.loads(run(static, "--owner", "--json", "whoami"))["token"] == "owner"
-    # --owner without an owner token file is the stored sign-in, also beside a default token.
-    assert json.loads(run(env, "--owner", "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
+    # The agents' token beside it, readable or not, changes nothing for the owner.
     beside = {**env, "BRAIN_TOKEN_FILE": files["agents"]["file"]}
-    assert json.loads(run(beside, "--owner", "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
-    assert json.loads(run({**beside, "BRAIN_AGENT": "1"}, "--owner", "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
-    # Signed in, the person at the terminal acts as themselves, also beside a static token.
-    assert json.loads(run(beside, "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
     missing = str(Path(env["HOME"]) / "missing.token")
-    assert json.loads(run({**env, "BRAIN_TOKEN_FILE": missing}, "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
-    # Agents don't fall back to the sign-in when their static token is missing
-    # or unreadable. Unset, 0, and the empty string aren't agent mode.
+    assert json.loads(run(beside, "--json", "whoami"))["token"] == signed_in
+    assert json.loads(run({**env, "BRAIN_TOKEN_FILE": missing}, "--json", "whoami"))["token"] == signed_in
+    # The owner's token comes before the sign-in, and one that cannot be read is not passed over.
+    static = {**beside, "BRAIN_OWNER_TOKEN_FILE": files["owner"]["file"]}
+    assert json.loads(run(static, "--json", "whoami"))["token"] == "owner"
+    assert missing in run({**beside, "BRAIN_OWNER_TOKEN_FILE": missing}, "whoami", success=False)
+
+    # An agent has the agents' token or nothing.
     agent = {**beside, "BRAIN_AGENT": "1"}
     assert json.loads(run(agent, "--json", "whoami"))["token"] == "agents"
-    assert json.loads(run({**beside, "BRAIN_AGENT": "0"}, "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
-    assert json.loads(run({**beside, "BRAIN_AGENT": ""}, "--json", "whoami"))["token"] == "oidc:" + CLIENT_ID
     assert missing in run({**env, "BRAIN_AGENT": "1", "BRAIN_TOKEN_FILE": missing}, "whoami", success=False)
-    assert "BRAIN_AGENT" in run({**env, "BRAIN_AGENT": "1"}, "whoami", success=False)
+    assert "BRAIN_TOKEN_FILE" in run({**env, "BRAIN_AGENT": "1"}, "whoami", success=False)
 
-    # A configured sign-in remains preferred even when its binding is wrong.
-    # Agent calls never inspect the sign-in settings or stored credentials.
+    # A sign-in whose binding is wrong is said. Agent calls never look at
+    # the sign-in settings or stored credentials.
     flow.config_file.write_text(json.dumps({**flow.config, "scopes": SCOPES + ["extra"]}))
     assert "configuration has changed" in run(beside, "whoami", success=False)
     flow.config_file.write_text("invalid JSON")
@@ -306,9 +294,9 @@ def test_login_whoami_and_static_precedence(flow, service_config):
 
     run(env, "logout")
     assert not flow.store.exists() and not provider.revoked
-    assert "brain login" in run(env, "whoami", success=False)
-    # Signed out, the static token is used again.
-    assert json.loads(run(beside, "--json", "whoami"))["token"] == "agents"
+    # Signed out, the owner does not become an agent.
+    for signed_out in (env, beside):
+        assert "run `brain login` once on this computer" in run(signed_out, "whoami", success=False)
 
 
 # Only observe the follower; the CLI still opens its real files, locks and sends real HTTP.
