@@ -90,11 +90,14 @@ def project_name():
     if os.environ.get("BRAIN_PROJECT"):
         return os.environ["BRAIN_PROJECT"]
     try:
-        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                             timeout=5, check=True).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+        top, shared = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+            capture_output=True, text=True, timeout=5, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return re.sub(r"[^a-z0-9_-]+", "-", Path(top).name.lower()).strip("-") or None
+    # A linked worktree is its repository, whose .git it shares.
+    folder = Path(shared).parent if Path(shared).name == ".git" else Path(top)
+    return re.sub(r"[^a-z0-9_-]+", "-", folder.name.lower()).strip("-") or None
 
 
 def harness():

@@ -664,13 +664,14 @@ def check_content(node, *, previous_file_props=None, creating=False, journal_wri
         reject_secret(field, text)
 
 
-def similar_memories(cur, title):
+def similar_memories(cur, title, but=()):
+    """The live memories whose title is close to TITLE, but for the ids in BUT."""
     cur.execute("SELECT set_config('pg_trgm.similarity_threshold', %s, true)", (str(DUPLICATE_SIMILARITY),))
     cur.execute(
         "SELECT id, title, trust::text AS trust, round(similarity(title, %s)::numeric, 2) AS similarity"
-        " FROM node WHERE kind = 'memory' AND deleted_at IS NULL AND title %% %s"
+        " FROM node WHERE kind = 'memory' AND deleted_at IS NULL AND title %% %s AND id <> ALL (%s::uuid[])"
         " ORDER BY similarity DESC LIMIT 5",
-        (title, title),
+        (title, title, list(but)),
     )
     return cur.fetchall()
 
@@ -1077,7 +1078,9 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
     if body.get("kind") == "note" and names_org_id(body.get("identifiers")):
         raise Fail(400, ORG_ID_IS_PROJECTED)
     if body.get("kind") == "memory" and isinstance(body.get("title"), str) and not flag_field(body, "force"):
-        similar = similar_memories(cur, body["title"])
+        replaced = [ref for outgoing, ref, fields in link_fields(body.get("links"), batch=batch)
+                    if outgoing and fields[0] == "supersedes"]
+        similar = similar_memories(cur, body["title"], [row["id"] for row in live_edge_ends(cur, replaced).values()])
         if similar:
             raise Fail(409, "similar memories exist: edit one of them, link the new one with "
                        "supersedes, or add it with force if it is a distinct fact",
@@ -2996,11 +2999,12 @@ def recent(cur, caller, query, body):
 
 
 # A memory the owner pinned is a rule: it heads the wake, and only the
-# owner's supersedes edge hides it.
+# owner's supersedes edge hides it. A deleted memory replaces none.
 PINNED = "coalesce(n.trust = 'owner' AND n.props->'pinned' = 'true'::jsonb, false)"
 WAKE_LIVE = (
     "n.kind = 'memory' AND n.deleted_at IS NULL AND NOT EXISTS ("
-    " SELECT 1 FROM edge e WHERE e.dst = n.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
+    " SELECT 1 FROM edge e JOIN node newer ON newer.id = e.src AND newer.deleted_at IS NULL"
+    " WHERE e.dst = n.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
     f"  AND (e.trust = 'owner' OR NOT {PINNED}))"
 )
 WAKE_ROWS = (

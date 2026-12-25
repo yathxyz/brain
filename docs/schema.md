@@ -456,6 +456,26 @@ until pages of that size are many.
   deleting `change`, `embedding`, `revision`, `identifier`, `edge`, then `node`
   rows (`change` names edges too), after checking every match was a message with no outgoing edges; then the
   sessions were re-imported with broader redaction. Not yet a command.
+- Purging a line of the memory log: never delete it. The next line would
+  take its number again, and the blocks above it could not be compressed.
+  Overwrite it and every summary written from it, dropped ones too, as
+  `postgres`, with N its number:
+
+  ```sql
+  BEGIN;
+  SELECT brain_change_lock();
+  ALTER TABLE node DISABLE TRIGGER node_write;
+  UPDATE node SET title = '(purged)' WHERE kind = 'line' AND (props->>'pos')::int = N;
+  UPDATE node SET title = '(purged)' WHERE kind = 'block' AND N BETWEEN (props->>'lo')::int AND (props->>'hi')::int;
+  ALTER TABLE node ENABLE TRIGGER node_write;
+  COMMIT;
+  ```
+
+  A line and a summary have no old revisions, and their vectors go with the
+  text. The records the line is about stay linked. Then drop the summaries
+  from the narrowest up, so that they are written again: `brain compress
+  --redo A-B`, A-B the pair that holds N (15 is in 14-15), if it was
+  compressed. The backups keep the text until they age out.
 - Summaries of other records than the memory log's (OptChat-style), which
   are `summary` nodes and `summarizes` edges: data, not schema. The memory
   log's tree is built (5).

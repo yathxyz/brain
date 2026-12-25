@@ -1560,7 +1560,8 @@ line, `POST /v1/nodes` does not make one (400), `POST /v1/tag` counts it
 as refused, and edges from it are neither added nor retracted (403).
 Records may link to a line, but for `summarizes` (below). The database
 refuses a change to a line's content too (an immutable kind). A leaked
-secret is purged by hand (`schema.md`).
+secret is purged by hand: its line is overwritten, never deleted, since the
+log needs every position (`schema.md`).
 
 ### Summaries
 
