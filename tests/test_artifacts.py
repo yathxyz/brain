@@ -462,6 +462,10 @@ def test_the_commands(api, tmp_path):
     assert "not needed: Louder?" in cli(api, tmp_path, "artifacts", "--project", name)
     new = cli(api, tmp_path, "artifact", address(), "Harbour film 2", "--project", name, "--replaces", ref[-8:])
     assert "Harbour film 2" in new
+    old, newer = address(), address()
+    assert "not judged" in cli(api, tmp_path, "artifact", old, "Old pier", "--unjudged")
+    cli(api, tmp_path, "artifact", newer, "New pier", "--replaces", old)
+    assert of(api, {"id": json.loads(cli(api, tmp_path, "--json", "artifact", old))["id"]})["state"] == "replaced"
     listed = cli(api, tmp_path, "artifacts", "--project", name)
     assert "1 replaced: brain artifacts --all" in listed and url not in listed
     assert "replaced by Harbour film 2" in cli(api, tmp_path, "artifacts", "--project", name, "--all")

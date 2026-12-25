@@ -355,7 +355,8 @@ contacting a server or reading a token.
     brain catchup --seen [CURSOR]           the owner has read the last list shown here
     brain catchup --ack ID... [--cursor C]  the owner has read these closing records, or seen these pages
     brain artifact ADDRESS|ID ["<title>"] [--about TEXT] [--project P] [--from PATH]... [--type T]
-                   [--waits QUESTION | --outdated WHY | --parked [WHY] | --current] [--replaces ID]...
+                   [--waits QUESTION | --outdated WHY | --parked [WHY] | --current | --unjudged]
+                   [--replaces ID|ADDRESS]...
                    [--version V] [--version-now V] [--at ADDRESS] [--changed WHEN] [-t TAG]...
                                        tell brain of a page, film or build made for the owner
     brain artifacts [--state S,S] [--project P] [--all]      all of them, what waits for the owner first

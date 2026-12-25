@@ -844,6 +844,8 @@ def artifact_address(name):
     """How NAME, as given on the command line, names an artifact: the fields of a request."""
     if re.match(r"https?://", name):
         return {"url": name}
+    if name.startswith(("url:", "path:")):
+        return {"id": name}
     host, colon, path = name.partition(":")
     if colon and path.startswith("/") and brain_location.valid_host(host):
         return {"host": host, "path": path}
@@ -855,6 +857,12 @@ def artifact_address(name):
     return {"id": name}
 
 
+def artifact_ref(name):
+    """The reference to the artifact NAME names, an id or an address."""
+    place = artifact_address(name)
+    return place.get("id") or (f"url:{place['url']}" if "url" in place else f"path:{place['host']}:{place['path']}")
+
+
 def tell_artifact(client, args):
     """brain artifact: tell brain of a finished thing, or what is now true of one."""
     body = artifact_address(args.address)
@@ -864,7 +872,7 @@ def tell_artifact(client, args):
     project = args.project or (task.removeprefix("project:") if task.startswith("project:") and args.title else None)
     for name, value in (("title", args.title), ("about", args.about), ("type", args.type), ("project", project),
                         ("provider", args.provider), ("version", args.version), ("changed_at", args.changed),
-                        ("replaces", args.replaces), ("tags", [] if args.public else args.tags)):
+                        ("replaces", args.replaces and [artifact_ref(old) for old in args.replaces]), ("tags", [] if args.public else args.tags)):
         if value is not None:
             body[name] = value
     if args.source:
@@ -877,8 +885,8 @@ def tell_artifact(client, args):
         body |= {"state": "outdated", "why": args.outdated}
     elif args.parked is not None:
         body |= {"state": "parked", "why": args.parked or None}
-    elif args.current:
-        body["state"] = "current"
+    elif args.current or args.unjudged:
+        body["state"] = "current" if args.current else "unjudged"
     out = client.call("POST", "/v1/artifacts", body=body)
     if not args.json:
         say(f"{out['told']}\n{brain_format.artifact(out)}")
@@ -1443,7 +1451,9 @@ def command():
     what.add_argument("--waits", metavar="QUESTION", help="it waits for the owner, with the one question")
     what.add_argument("--outdated", metavar="WHY", help="it is out of date")
     what.add_argument("--parked", nargs="?", const="", metavar="WHY", help="it is put aside")
-    p.add_argument("--replaces", action="append", metavar="ID", help="an older artifact it takes the place of (repeatable)")
+    what.add_argument("--unjudged", action="store_true", help="nobody has judged it")
+    p.add_argument("--replaces", action="append", metavar="ID",
+                   help="an older artifact it takes the place of, by id or address (repeatable)")
     p.add_argument("--changed", metavar="WHEN", help="when the thing last changed, if not now (ISO, with offset)")
     tags = p.add_mutually_exclusive_group()
     tags.add_argument("--tag", "-t", action="append", dest="tags", metavar="TAG", help="the tags it has (repeatable)")
