@@ -324,7 +324,7 @@ nothing by omission. A whole list may add a hiding tag.
 | `GET /v1/nodes/{ref}/html?revision=` | the source of a note that is an HTML page, as plain text (§11) |
 | `PATCH /v1/nodes/{ref}` | change a node; an integer `expect_revision` refuses a stale write; `null` or omission sets no precondition; `deleted` is `true` or `false`, and `null` leaves it as it is |
 | `POST /v1/edges`, `POST /v1/edges/{id}/retract` | link, unlink |
-| `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has |
+| `POST /v1/sessions` | a coding session's new messages (`brain import`), with the session's `tags`; later messages carry the tags the session has. A title the owner gave the session stays until the log's own changes. A session the owner deleted takes nothing: `deleted: true` |
 | `GET /v1/tasks?state=&tag=&q=&limit=&offset=` | tasks (§5) |
 | `POST /v1/tasks` | add a task |
 | `PATCH /v1/tasks/{ref}` | change a task |
@@ -1294,9 +1294,10 @@ saved file changes; brain makes the record true.
   `props = {sources, aliases?, links?}`, the tags above, no body and the projector's
   trust (owner). `sources` are the paths whose latest record lists the id:
   one, unless a file was copied with its ids, and then the note lives while
-  any of them holds it and shows what the last one sent said. So what
-  brain holds follows from the latest record of each path, whatever order
-  they came in. The files hold the text and its history.
+  any of them holds it and shows what the last one sent said, also after
+  that one is gone, until another is sent. A hiding tag stays while a
+  second file holds the note, whatever tags that file is sent with. The
+  files hold the text and its history.
 - The record's `tags` go on every note of the file, beside each note's own
   (its Org tags, with what a tag cannot hold turned into `_`). edwind
   sends its configured ones: `prv` on the server, the hiding tag there, so only
@@ -1378,7 +1379,10 @@ public file of a hidden parent remains searchable on its own.
 `POST /v1/zotero/items` takes the reference `props` (CSL), base `citekey`,
 `tags` and `parts` (notes with `body` and `position`, or files with metadata).
 The reference and all parts commit or none do. A duplicate DOI/URL returns
-the existing visible item rather than writing another. The result gives
+the existing visible reference rather than writing another; for one that was
+deleted the answer is 409, and the owner restores it. A note or other record
+that holds the address keeps it, and the reference is saved without that
+identifier. The result gives
 `id`, `created` and a list of newly created `parts`, with their tags.
 Retry does not repair pre-upgrade partial items: an absent part cannot be
 distinguished from one the owner removed. Add any missing parts explicitly.

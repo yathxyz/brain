@@ -2330,7 +2330,14 @@ def save_zotero_item(cur, caller, query, body):
         raise Fail(413, "an atomic Zotero save takes at most 500 parts")
 
     def claimed(scheme, value):
-        cur.execute("SELECT node_id FROM identifier WHERE scheme = %s AND value = %s", (scheme, value))
+        cur.execute("SELECT n.id, n.kind, n.deleted_at FROM identifier i JOIN node n ON n.id = i.node_id"
+                    " WHERE i.scheme = %s AND i.value = %s", (scheme, value))
+        return cur.fetchone()
+
+    def referred(field):
+        """The reference that says this address or DOI in its props, where another kind of record has the identifier."""
+        cur.execute("SELECT id, kind, deleted_at FROM node WHERE kind = 'reference' AND props @> %s"
+                    " ORDER BY deleted_at IS NOT NULL, id LIMIT 1", (Jsonb({field: props[field]}),))
         return cur.fetchone()
 
     identifiers = []
@@ -2339,10 +2346,14 @@ def save_zotero_item(cur, caller, query, body):
         if value:
             if scheme == "doi":
                 value = value.lower()
-            existing = claimed(scheme, value)
+            holder = claimed(scheme, value)
+            existing = referred(field) if holder and holder["kind"] != "reference" else holder
+            if existing and existing["deleted_at"]:
+                raise Fail(409, f"reference {existing['id']}, which holds this {scheme}, was deleted: restore it")
             if existing:
-                return {"id": existing["node_id"], "created": False, "parts": []}
-            identifiers.append({"scheme": scheme, "value": value})
+                return {"id": existing["id"], "created": False, "parts": []}
+            if not holder:
+                identifiers.append({"scheme": scheme, "value": value})
     for suffix in ("", *"abcdefghijklmnopqrstuvwxyz"):
         key = base + suffix
         if not claimed("citekey", key):
@@ -2409,7 +2420,11 @@ def import_session(cur, caller, query, body):
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         raise Fail(400, "messages must be a list of objects")
 
-    cur.execute("SELECT i.node_id, n.tags, n.kind FROM identifier i JOIN node n ON n.id = i.node_id"
+    if title:
+        # The log's own title. The session's may be the owner's, and changes only when this one does.
+        props["log_title"] = title
+    cur.execute("SELECT i.node_id, n.tags, n.kind, n.title, n.deleted_at, n.props->>'log_title' AS log_title"
+                " FROM identifier i JOIN node n ON n.id = i.node_id"
                 " WHERE i.scheme = %s AND i.value = %s FOR UPDATE OF n", (f"{harness}-session", sid))
     row = cur.fetchone()
     if row is None:
@@ -2422,6 +2437,11 @@ def import_session(cur, caller, query, body):
         if row["kind"] != "session":
             raise Fail(409, f"{harness}-session:{sid} names a {row['kind']}, not a session")
         session = row["node_id"]
+        if row["deleted_at"]:
+            return {"session": str(session), "added": 0, "present": 0, "deleted": True}
+        if title is None or row["log_title"] in (None, title):
+            # Of a session from before log_title nobody knows whose its title is.
+            title = row["title"]
         # What is said later in a session is kept as the session is.
         tags = sorted({*tags, *row["tags"]})
         cur.execute(
@@ -2632,7 +2652,7 @@ def project_notes(cur, caller, query, body):
             above = records[above]["parent"]
 
     cur.execute(
-        "SELECT i.value, n.id, n.kind, n.props FROM identifier i JOIN node n ON n.id = i.node_id"
+        "SELECT i.value, n.id, n.kind, n.props, n.tags FROM identifier i JOIN node n ON n.id = i.node_id"
         " WHERE i.scheme = 'org-id' AND i.value = ANY(%s)",
         (list(records),),
     )
@@ -2660,6 +2680,9 @@ def project_notes(cur, caller, query, body):
             props["links"] = sorted(names[oid])
         if oid in known:
             nid = known[oid]["id"]
+            if sources != [path]:
+                # Another file holds the note too, and may be the one that hides it.
+                record["tags"] = sorted({*record["tags"], *(tag for tag in known[oid]["tags"] if tag in HIDING)})
             cur.execute(
                 "UPDATE node SET title = %s, body = NULL, props = %s, tags = %s, trust = %s, deleted_at = NULL"
                 " WHERE id = %s",

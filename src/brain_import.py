@@ -33,20 +33,35 @@ LOGS = {
 }
 # Text the harness wrote into the user's turn: tagged wrappers (<system-reminder>,
 # <task-notification>, <environment_context>, ...), image notes, instructions files.
-INJECTED = re.compile(r"\s*(<[a-z][\w-]*[\s>/]|\[Image[ #:]|# AGENTS\.md instructions|Caveat: The messages below)")
+# HTML's own tags are the owner's; so is what follows a pasted picture's mark.
+HTML = ("a|article|b|body|br|button|canvas|code|details|div|dl|em|footer|form|h[1-6]|head|header|hr|html|i|iframe|img"
+        "|input|label|li|link|main|meta|nav|ol|option|p|pre|script|section|select|span|strong|style|svg|table|tbody"
+        "|td|textarea|th|thead|title|tr|ul|video")
+INJECTED = re.compile(rf"\s*(<(?!(?:{HTML})[\s>/])[a-z][\w-]*[\s>/]|(?:\[Image #\d+\]\s*)+\Z"
+                      r"|\[Image(?! #\d+\])[ #:]|# AGENTS\.md instructions|Caveat: The messages below)")
+# A slash command: its name and the words the owner gave it.
+COMMAND = re.compile(r"\s*<command-(?:name|message)>")
 # Private-use characters: the icons omp puts in its titles.
 ICONS = re.compile("[-\U000f0000-\U000ffffd\U00100000-\U0010fffd]")
 BODY_CHARS = 100_000
 BATCH_BYTES = 512 * 1024
+BATCH_MESSAGES = 200  # each request holds the change lock until it ends
 
 
 def clean(text):
-    """Redacted, and without the NUL bytes PostgreSQL text cannot hold."""
-    return redact(text.replace("\x00", ""))
+    """Redacted, and without what PostgreSQL text cannot hold: NUL bytes and halves of a character."""
+    return redact(text.replace("\x00", "").encode("utf-16", "surrogatepass").decode("utf-16", "replace"))
+
+
+def command_words(text):
+    """What the owner typed for a slash command; None for one without words of his own."""
+    name = re.search(r"<command-name>(.*?)</command-name>", text, re.DOTALL)
+    words = re.search(r"<command-args>(.*)</command-args>", text, re.DOTALL)
+    return f"{name[1].strip()} {words[1].strip()}" if name and words and words[1].strip() else None
 
 
 class Session:
-    def __init__(self, harness, sid):
+    def __init__(self, harness, sid, sent_to=None):
         self.harness = harness
         self.id = sid
         self.title = None
@@ -54,35 +69,58 @@ class Session:
         self.started = None
         self.messages = []
         self.tools = None
+        self.last_tool = None  # the call that ends the log, if one does
+        self.sent_to = sent_to  # the call that ended it at the last import
+        self.ids = {}
+
+    def new_id(self, mid, content):
+        """MID, or None for a record the log holds twice; another record under the same id gets one of its own."""
+        number = 1
+        while (held := self.ids.setdefault(mid if number == 1 else f"{mid}~{number}", content)) is not content:
+            if held == content:
+                return None
+            number += 1
+        return mid if number == 1 else f"{mid}~{number}"
 
     def say(self, mid, role, when, text):
         text = text.strip()
+        if role == "user" and COMMAND.match(text):
+            text = command_words(text)
         if not text or (role == "user" and INJECTED.match(text)):
             return
-        self.tools = None
+        mid = self.new_id(mid, (role, text))
+        if mid is None:
+            return
+        self.tools = self.last_tool = None
+        text = clean(text)  # before the cut, which could leave part of a secret that no longer looks like one
         if len(text) > BODY_CHARS:
             text = text[:BODY_CHARS] + f"\n[... {len(text) - BODY_CHARS} more characters not imported]"
-        self.messages.append({"id": mid, "role": role, "occurred_at": when, "body": clean(text)})
+        self.messages.append({"id": mid, "role": role, "occurred_at": when, "body": text})
 
     def tool(self, mid, when, name, summary):
-        """Consecutive tool calls become one message, a line each."""
-        line = " ".join(f"{name}: {summary}".split())[:200]
-        if self.tools is None:
+        """Consecutive tool calls become one message, a line each. A message brain holds never changes, so the
+        calls made since the last import start a new one."""
+        line = clean(" ".join(f"{name}: {summary}".split()))[:200]
+        mid = self.new_id(mid, ("tools", line))
+        if mid is None:
+            return
+        if self.tools is None or (self.sent_to and self.last_tool == self.sent_to):
             self.tools = {"id": mid, "role": "tools", "occurred_at": when, "body": ""}
             self.messages.append(self.tools)
-        self.tools["body"] = clean((self.tools["body"] + "\n" + line).strip())
+        self.tools["body"] = (self.tools["body"] + "\n" + line).strip()
+        self.last_tool = mid
 
     def body(self):
         """What the service is sent, but for the messages."""
         project = project_of(self.cwd)
         title = self.title or next((m["body"] for m in self.messages if m["role"] == "user"), None)
         if title:
-            title = " ".join(ICONS.sub("", title).split())[:200] or None
+            title = clean(" ".join(ICONS.sub("", title).split()))[:200] or None
         props = {"host": socket.gethostname(), "project": project, "cwd": self.cwd}
         return {
             "harness": self.harness,
             "id": self.id,
-            "title": clean(title) if title else None,
+            "title": title,
             "occurred_at": self.started,
             "props": {k: v for k, v in props.items() if v},
         }
@@ -131,8 +169,8 @@ def summary(arguments):
     return ""
 
 
-def claude(path):
-    session = Session("claude", path.stem)
+def claude(path, sent_to=None):
+    session = Session("claude", path.stem, sent_to)
     for _, record in records(path):
         kind = record.get("type")
         if kind == "ai-title":
@@ -156,7 +194,7 @@ def claude(path):
     return session
 
 
-def codex(path):
+def codex(path, sent_to=None):
     session = None
     for number, record in records(path):
         payload = record.get("payload") or {}
@@ -166,7 +204,7 @@ def codex(path):
             if isinstance(source, dict) and "subagent" in source:
                 return None
             if session is None:
-                session = Session("codex", payload.get("id") or path.stem)
+                session = Session("codex", payload.get("id") or path.stem, sent_to)
                 session.cwd = payload.get("cwd")
                 session.started = payload.get("timestamp") or when
             continue
@@ -183,7 +221,7 @@ def codex(path):
     return session
 
 
-def omp(path):
+def omp(path, sent_to=None):
     session, retitled = None, None
     for _, record in records(path):
         kind = record.get("type")
@@ -191,7 +229,7 @@ def omp(path):
             # Kept at the top of the log and rewritten as the session goes on.
             retitled = record.get("title") or retitled
         elif kind == "session":
-            session = Session("omp", record.get("id") or path.stem)
+            session = Session("omp", record.get("id") or path.stem, sent_to)
             session.cwd = record.get("cwd")
             session.started = record.get("timestamp")
             session.title = record.get("title")
@@ -200,7 +238,8 @@ def omp(path):
             role = message.get("role")
             if role not in ("user", "assistant"):
                 continue
-            for index, block in enumerate(message.get("content") or []):
+            content = message.get("content") or []
+            for index, block in enumerate([{"type": "text", "text": content}] if isinstance(content, str) else content):
                 if not isinstance(block, dict):
                     continue
                 mid = f"{record.get('id')}:{index}"
@@ -217,11 +256,11 @@ PARSERS = {"claude": claude, "codex": codex, "omp": omp}
 
 
 def batches(messages):
-    """Messages in requests of at most BATCH_BYTES."""
+    """Messages in requests of at most BATCH_BYTES and BATCH_MESSAGES."""
     batch, size = [], 0
     for message in messages:
         length = len(json.dumps(message))
-        if batch and size + length > BATCH_BYTES:
+        if batch and (size + length > BATCH_BYTES or len(batch) == BATCH_MESSAGES):
             yield batch
             batch, size = [], 0
         batch.append(message)
@@ -241,11 +280,19 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
     for harness in harnesses:
         root, pattern = LOGS[harness]
         for path in sorted(root.glob(pattern)):
-            stat = path.stat()
-            seen = [stat.st_size, stat.st_mtime_ns]
-            if state.get(str(path)) == seen:
+            held = state.get(str(path)) or []
+            try:
+                stat = path.stat()
+                seen = [stat.st_size, stat.st_mtime_ns]
+                if held[:2] == seen:
+                    continue
+                session = PARSERS[harness](path, *held[2:])
+            except Exception as error:  # gone, unreadable, or not as its harness writes them: the others still count
+                failed += 1
+                print(f"brain import: {path}: cannot be read: {type(error).__name__}: {error}", file=sys.stderr)
                 continue
-            session = PARSERS[harness](path)
+            if session and session.last_tool:
+                seen.append(session.last_tool)
             if session is None or not session.messages:
                 state[str(path)] = seen
                 continue
@@ -258,6 +305,8 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
                 for messages in batches(session.messages):
                     request = {**body, "tags": list(tags), "messages": messages}
                     out = client.call("POST", "/v1/sessions", body=request)
+                    if out.get("deleted"):
+                        break
                     totals["added"] += out["added"]
                     totals["present"] += out["present"]
                     # Its writes reach the backup host through the replication Lemonguard
@@ -267,6 +316,8 @@ def run(client, error_type, harnesses, state_path, rate, dry_run, tags=()):
                 failed += 1
                 print(f"brain import: {path}: {error}", file=sys.stderr)
                 continue
+            if out.get("deleted"):
+                continue  # not noted as read: if the owner restores the session, the next import goes on with it
             totals["sessions"] += 1
             state[str(path)] = seen
             state_path.parent.mkdir(parents=True, exist_ok=True)

@@ -20,14 +20,38 @@ SECRETS = re.compile(
 )
 
 
+# A private key as text shows it. The service refuses a write for its first line
+# alone; masking has to take the key too: up to its END line, or, if the text
+# is cut, what follows BEGIN and can be a key's. Prose about a BEGIN line stays.
+PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+    r"(?:(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+    r"|(?:(?:\\+[rn]|[\s>|\"'+,])*+(?:(?:Proc-Type|DEK-Info|Version|Comment): [^\n\\]*+|[A-Za-z0-9+/=]{16,}+))*+)")
+
+# What stands where a value would, and is none: a variable, a placeholder, code
+# that fetches the value.
+NO_VALUE = (r"(?!\\?[\"']?(?-i:\$[{(]|\$[A-Z_][A-Z0-9_]*+(?![\w-])|<[a-zA-Z]))"
+            r"(?![a-z_][a-z_.]*+(?:\[[\w\"'.:-]*+\]|\(\)))(?![a-z]++[._][a-z_.]*+\()")
+VALUE = (r"(?:(\")[^\"\n]{8,}+(?=\")|(')[^'\n]{8,}+(?=')"
+         r"|(\\?[\"']?)(?:[^\s\"'&,;\\]|\\(?![\"'])){8,})")
+
 # What only looks like a credential. Too broad to refuse a note over, but
 # imported logs are not read before they are sent, so these are masked there,
 # keeping what names the value.
 LIKELY = [
-    (re.compile(r"(://[^/\s:@'\"]+:)[^/\s@'\"]+@"), r"\1[redacted]@"),
+    (re.compile(r"(://[^/\s:@'\"]*:)[^/\s@'\"]+@"), r"\1[redacted]@"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*"), r"\1[redacted]"),
-    (re.compile(r"(?i)\b((?:pg)?pass(?:word|wd)?|secret|api_?key|access_?key|token|auth)([\"']?\s*[=:]\s*[\"']?)"
-                r"[^\s\"'&,;]{8,}"), r"\1\2[redacted]"),
+    (re.compile(r"(?i)(\bauthorization\\?[\"']?[ \t]*+[:=][ \t]*+\\?[\"']?(?:basic|bearer|token)[ \t]++)"
+                + NO_VALUE + r"[^\s\"',;\\]{8,}"), r"\1[redacted]"),
+    # A name may have words before these (DB_PASSWORD, clientSecret), not after:
+    # `author` and `tokenizer` name no secret. The value is on the same line.
+    (re.compile(r"(?i)((?:password|passwd|passphrase|secret|token"
+                r"|(?:api|access|private|signing|encryption|master|account)[_-]?key"
+                r"|(?<![a-z0-9])(?:pgpass|pass|pwd|auth))(?:[_-]?key(?:[_-]base)?)?(?:_?\d{1,3})?"
+                r"\\?[\"']?[ \t]*+[=:][ \t]*+)" + NO_VALUE + VALUE), r"\1\2\3\4[redacted]"),
+    # As a command's option. A plain word after it is prose.
+    (re.compile(r"(?i)((?<![\w-])--?[\w-]*(?:password|passphrase|secret|token|(?:api|access)-?key)[ \t]++)"
+                r"(?![a-z]++(?![\w-])|[-/~.])" + NO_VALUE + VALUE), r"\1\2\3\4[redacted]"),
     (re.compile(r"\b[MNO][A-Za-z\d_-]{23,27}\.[\w-]{6}\.[\w-]{27,}"), "[redacted]"),
     (re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{42,43}=(?![A-Za-z0-9+/=])"), "[redacted]"),
     (re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{48,}(?![0-9a-fA-F])"), "[redacted]"),
@@ -35,7 +59,7 @@ LIKELY = [
 
 
 def redact(text):
-    text = SECRETS.sub("[redacted]", text)
+    text = SECRETS.sub("[redacted]", PRIVATE_KEY.sub("[redacted]", text))
     for pattern, replacement in LIKELY:
         text = pattern.sub(replacement, text)
     return text

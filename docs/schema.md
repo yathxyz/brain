@@ -438,7 +438,11 @@ until pages of that size are many.
 - Importers still to write: Workbench ACP journals, the `nodes` migration
   and a one-time org-roam import. Claude Code, Codex and omp sessions are
   imported by `brain import -t TAG` (`brain/src/brain_import.py`):
-  conversation and a line per tool call, no tool output, secrets redacted.
+  conversation and a line per tool call, no tool output, and what looks
+  like a secret masked: private keys, and values under the names, headers
+  and command options that usually hold one. That is a net with holes: a
+  password in a sentence passes, and so does one of an unknown form.
+  New patterns do not reach a message already held.
   A new session and its messages carry the tags given; a session brain
   already holds keeps its tags, and its new messages carry them too. The
   sessions in brain carry prv; the owner imports with `brain --owner

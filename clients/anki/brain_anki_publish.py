@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -121,8 +122,20 @@ def brain_get(args: argparse.Namespace, path: str, query: dict[str, Any]) -> dic
         return json.loads(answer.read())
 
 
-def load_flashcards(args: argparse.Namespace, statuses: list[str]) -> list[Flashcard]:
-    """Every live flashcard in brain, as it is now: the change feed from its start (it is never pruned)."""
+def odd_prop(props: dict[str, Any]) -> str | None:
+    """What of a card's props is not as Anki needs it."""
+    for name in ("deck", "card_kind", "front", "back", "extra", "status", "anki_guid"):
+        if not isinstance(props.get(name) or "", str):
+            return f"{name} must be text"
+    tags = props.get("tags") or []
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        return "tags must be a list of texts"
+    return None
+
+
+def load_flashcards(args: argparse.Namespace, statuses: list[str], errors: list | None = None) -> list[Flashcard]:
+    """Every live flashcard in brain, as it is now: the change feed from its start (it is never pruned).
+    A card that cannot be published goes to ERRORS."""
     nodes: dict[str, dict[str, Any]] = {}
     cursor = "0"
     while True:
@@ -135,6 +148,12 @@ def load_flashcards(args: argparse.Namespace, statuses: list[str]) -> list[Flash
     cards = []
     for node in nodes.values():
         props = node["props"] or {}
+        if node["deleted_at"]:
+            continue
+        if odd := odd_prop(props):
+            if errors is not None:
+                errors.append({"node_id": node["id"], "error": odd})
+            continue
         card = Flashcard(
             node_id=node["id"],
             title=node["title"],
@@ -148,7 +167,7 @@ def load_flashcards(args: argparse.Namespace, statuses: list[str]) -> list[Flash
             anki_note_id=props.get("anki_note_id"),
             tags=list(props.get("tags") or []),
         )
-        if not node["deleted_at"] and card.status in statuses and card.front and card.back:
+        if card.status in statuses and card.front and card.back:
             cards.append(card)
     return sorted(cards, key=lambda c: c.node_id)
 
@@ -194,6 +213,11 @@ def owned_tags(card: Flashcard) -> list[str]:
 def merge_tags(existing: list[str], desired_owned: list[str]) -> list[str]:
     kept = [tag for tag in existing if tag != "nodes" and not tag.startswith("nodes::")]
     return sorted(set(kept) | set(desired_owned))
+
+
+def same_tags(note, card: Flashcard) -> bool:
+    """Anki spells a tag as it first saw it, so capitals make no difference."""
+    return sorted(map(str.lower, note.tags)) == sorted({t.lower() for t in merge_tags(note.tags, owned_tags(card))})
 
 
 def ensure_notetype(col: Collection, name: str):
@@ -275,10 +299,28 @@ def note_exists(col: Collection, note_id: str | None) -> bool:
         return False
 
 
+# Anki's fields are HTML. A whole tag of formatting in a card is one; any other `<` is text.
+MARKUP = re.compile(
+    r"</?(?:a|anki-mathjax|b|br|code|div|em|h[1-6]|hr|i|img|li|ol|p|pre|s|span|strong|sub|sup|table|tbody|td|th|thead|tr"
+    r"|u|ul)(?:\s[^<>]*)?/?>", re.IGNORECASE)
+
+
+def field_text(text: str | None) -> str:
+    """A card's text as Anki stores it: its lines and its `<` as they are, in the one Unicode form Anki keeps."""
+    text = unicodedata.normalize("NFC", text or "")
+    if not MARKUP.search(text):
+        return text.replace("<", "&lt;").replace("\n", "<br>")
+    out, end = [], 0
+    for tag in MARKUP.finditer(text):
+        out += [text[end:tag.start()].replace("<", "&lt;"), tag[0]]
+        end = tag.end()
+    return "".join([*out, text[end:].replace("<", "&lt;")])
+
+
 def set_note_fields(note, card: Flashcard, digest: str) -> None:
-    note["Front"] = card.front
-    note["Back"] = card.back
-    note["Extra"] = card.extra or ""
+    note["Front"] = field_text(card.front)
+    note["Back"] = field_text(card.back)
+    note["Extra"] = field_text(card.extra)
     note["SourceNodeId"] = card.node_id
     note["ContentHash"] = digest
 
@@ -286,9 +328,9 @@ def set_note_fields(note, card: Flashcard, digest: str) -> None:
 def note_matches(note, card: Flashcard, digest: str) -> bool:
     try:
         return (
-            note["Front"] == card.front
-            and note["Back"] == card.back
-            and note["Extra"] == (card.extra or "")
+            note["Front"] == field_text(card.front)
+            and note["Back"] == field_text(card.back)
+            and note["Extra"] == field_text(card.extra)
             and note["SourceNodeId"] == card.node_id
             and note["ContentHash"] == digest
         )
@@ -342,7 +384,8 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("--sync-username and --sync-password-file are required unless --dry-run is used")
     statuses = args.status or ["active"]
     collection_path = Path(args.collection)
-    cards = load_flashcards(args, statuses)
+    errors: list[dict[str, Any]] = []
+    cards = load_flashcards(args, statuses, errors)
 
     summary: dict[str, Any] = {
         "dry_run": args.dry_run,
@@ -351,7 +394,7 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
         "updated": 0,
         "skipped": 0,
         "unsupported": 0,
-        "errors": [],
+        "errors": errors,
         "pre_sync": None,
         "post_sync": None,
     }
@@ -412,7 +455,7 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 continue
 
-            if note_matches(note, card, digest) and sorted(note.tags) == merge_tags(note.tags, owned_tags(card)):
+            if note_matches(note, card, digest) and same_tags(note, card):
                 summary["skipped"] += 1
                 continue
 
@@ -443,6 +486,8 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
 
+    for error in summary["errors"]:
+        print(json.dumps(error), file=sys.stderr)
     if not args.quiet:
         print(json.dumps({"ok": True, **summary}, indent=2, sort_keys=True))
     return 0
