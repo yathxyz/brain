@@ -52,6 +52,7 @@ import brain_bib
 import brain_format
 import brain_gate
 import brain_import
+import brain_location
 import brain_login
 import brain_nodes_import
 import brain_org
@@ -157,13 +158,16 @@ class Client:
             self.url = config["publicBaseUrl"]
             self.open = brain_signin.direct_opener().open
 
-    def call(self, method, path, query=None, body=None, read=json.load):
+    def call(self, method, path, query=None, body=None, read=json.load, data=None, headers=None):
+        """The service's answer. BODY is sent as JSON; or DATA as it is, with the HEADERS that tell of it."""
         url = self.url + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None}, doseq=True)
         # Not as \u escapes, which make a page in another script twice as large or more.
-        data = None if body is None else json.dumps(body, ensure_ascii=False).encode(errors="surrogatepass")
-        request = urllib.request.Request(url, data=data, method=method)
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode(errors="surrogatepass")
+            headers = {"Content-Type": "application/json"}
+        request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
         try:
             # Also refresh in long-lived commands (changes --follow, zotero-connector).
             token = brain_login.access_token(self.login_config) if self.login_config else self.token
@@ -171,8 +175,6 @@ class Client:
             raise BrainError(str(error)) from None
         request.add_header("Authorization", f"Bearer {token}")
         request.add_header("X-Brain-Session", session_id())
-        if data is not None:
-            request.add_header("Content-Type", "application/json")
         try:
             with self.open(request, timeout=60) as response:
                 try:
@@ -308,6 +310,76 @@ def is_page(node):
 def page_bytes(client, nid, revision=None):
     """The page a note is, exactly as it was given."""
     return client.call("GET", f"/v1/nodes/{nid}/html", {"revision": revision}, read=lambda response: response.read())
+
+
+def upload(client, path, record):
+    """Have brain keep the file at PATH: sent as it is read, with RECORD, what to say of it."""
+    if not Path(path).is_file():
+        raise BrainError(f"{path} is no file here")
+    try:
+        file = open(path, "rb")
+    except OSError as error:
+        raise BrainError(f"cannot read {path}: {error.strerror}") from None
+    with file:
+        size = os.fstat(file.fileno()).st_size
+
+        def parts():
+            left = size
+            while left:
+                data = file.read(min(left, 65536))
+                if not data:
+                    raise EOFError
+                left -= len(data)
+                yield data
+
+        record = {"title": Path(path).name, **record, "props": {"filename": Path(path).name}}
+        try:
+            return client.call("POST", "/v1/files", data=parts(), headers={
+                "Content-Type": "application/octet-stream", "Content-Length": str(size),
+                "X-Brain-File": json.dumps(record)})
+        except EOFError:
+            raise BrainError(f"{path} became shorter while it was sent: nothing was saved") from None
+        except BrainError as error:
+            if error.status is None:
+                raise BrainError(f"{error}\nbrain: {path} is probably not saved: brain breaks off what it"
+                                 " refuses, such as a file that is too large. Look with brain recent before"
+                                 " sending it again") from None
+            raise
+
+
+def fetch(client, ref, output, force):
+    """Write the file brain keeps as REF to OUTPUT, or here under its own name. It is
+    put there only whole, and over another file only with FORCE."""
+    node = client.call("GET", f"/v1/nodes/{urllib.parse.quote(ref, safe='')}")
+    target = Path(output or brain_location.bare_name(node["props"].get("filename") or node["title"], node["id"]))
+    exists = BrainError(f"{target} exists: --force writes over it, -o FILE writes elsewhere")
+    if not force and os.path.lexists(target):
+        raise exists
+    try:
+        handle, partial = tempfile.mkstemp(prefix=".brain-", dir=target.parent)
+    except OSError as error:
+        raise BrainError(f"cannot write {target}: {error.strerror}") from None
+    try:
+        with open(handle, "wb") as file:
+            def save(response):
+                digest = hashlib.sha256()
+                while data := response.read(65536):
+                    digest.update(data)
+                    file.write(data)
+                return digest.hexdigest()
+            digest = client.call("GET", f"/v1/nodes/{node['id']}/content", read=save)
+        if digest != node["props"]["sha256"]:
+            raise BrainError(f"the file did not arrive whole: nothing was written to {target}")
+        if not force:
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL))
+        os.replace(partial, target)
+    except FileExistsError:
+        raise exists from None
+    except OSError as error:
+        raise BrainError(f"cannot write {target}: {error.strerror}") from None
+    finally:
+        Path(partial).unlink(missing_ok=True)
+    return {"id": node["id"], "path": str(target), "size": node["props"]["size"], "sha256": digest}
 
 
 def parse_props(pairs, props_json):
@@ -993,10 +1065,12 @@ def command():
                        "(a day alone is not taken); omitted means undated")
 
     p = commands.add_parser("add", help="add a node")
-    p.add_argument("kind", help='e.g. note, reference or file; for a file use --prop or --props-json: '
-                   'location is {"kind":"unknown"}, {"kind":"body"}, or {"kind":"path","host":…,"path":…}; '
-                   'a path is metadata, not an upload')
-    p.add_argument("title", nargs="?")
+    p.add_argument("kind", help='e.g. note, reference or file. `brain add file PATH` has brain keep the file. '
+                   'With --prop or --props-json it makes a record that only tells of a file, under the title given: '
+                   'location is {"kind":"unknown"}, {"kind":"body"}, or {"kind":"path","host":…,"path":…}')
+    p.add_argument("title", nargs="?", help="for a file that brain is to keep, its path here")
+    p.add_argument("--title", dest="file_title", metavar="TITLE",
+                   help="the title of a file that brain is to keep (default: its name)")
     content_options(p, creating=True)
     p.add_argument("--link", action="append", metavar="TYPE:REF",
                    help="link the new node to REF (repeatable), e.g. attached:<parent> for a file")
@@ -1008,6 +1082,11 @@ def command():
     p = commands.add_parser("cat", help="print a record's body exactly as brain holds it: of an HTML page, its source")
     p.add_argument("ref", help="node id or scheme:value identifier")
     p.add_argument("--text", action="store_true", help="of an HTML page, the text brain reads in it")
+
+    p = commands.add_parser("get", help="write a file that brain keeps to disk")
+    p.add_argument("ref", help="the file's record: node id or scheme:value identifier")
+    p.add_argument("-o", "--output", metavar="FILE", help="write it here (default: in this folder, under its own name)")
+    p.add_argument("--force", action="store_true", help="write over a file that is there")
 
     p = commands.add_parser("page", help="open a note that is an HTML page in the browser, in a sandbox without"
                             " network access, or write it to a file")
@@ -1075,6 +1154,8 @@ def command():
     content = add.add_mutually_exclusive_group(required=True)
     content.add_argument("--body", help="Markdown text")
     content.add_argument("--body-file", help="read Markdown from a file, or - for stdin")
+    add.add_argument("--file", action="append", dest="files", default=[], metavar="PATH",
+                     help="a file for brain to keep with the entry, under the entry's tags (repeatable)")
     visibility = add.add_mutually_exclusive_group()
     visibility.add_argument("--tag", "-t", action="append", dest="tags",
                             help="a tag (repeatable); without one, use BRAIN_NOTE_TAGS")
@@ -1344,7 +1425,14 @@ def command():
             out["history"] = client.call("GET", f"/v1/nodes/{nid}/history")["revisions"]
         if not args.json:
             say(brain_format.node(out, out.get("history", ())))
+    elif args.command == "get":
+        out = fetch(client, args.ref, args.output, args.force)
+        if not args.json:
+            print(out["path"])
     elif args.command == "add":
+        keep = args.kind == "file" and args.title is not None and not args.prop and args.props_json is None
+        if args.file_title is not None and not keep:
+            parser.error("--title is for a file that brain is to keep; any other title comes right after the kind")
         try:
             links = json.loads(args.links_json) if args.links_json is not None else []
         except ValueError:
@@ -1356,28 +1444,42 @@ def command():
             if not sep:
                 sys.exit(f"brain: --link takes TYPE:REF, not {link!r}")
             links.append({"type": rel, "to": client.resolve(ref)})
-        props = parse_props(args.prop, args.props_json)
-        if args.kind == "memory" and "project" not in props and project_name():
-            props["project"] = project_name()
-        body = {
-            "kind": args.kind,
-            "title": args.title,
-            "body": read_body(args),
-            "props": props,
-            "force": args.force,
-            "occurred_at": args.occurred,
-            "identifiers": parse_identifiers(args.ids),
-            "links": links,
-        }
-        if args.tags is not None:
-            body["tags"] = args.tags
         page = page_options(args)
-        if page and body["body"] is None:
-            del body["body"]
-        out = client.call("POST", "/v1/nodes", body={**body, **page})
+        if keep:
+            if page:
+                parser.error("--html and --source are for a note")
+            if not Path(args.title).is_file():
+                sys.exit(f"brain: no file {args.title} here. To record that a file exists elsewhere, say what is"
+                         " known of it, such as --prop filename=NAME (brain guide)")
+            if args.tags is None and not links:
+                sys.exit("brain: who may see this file? Give it a tag (-t), the tags of the record it belongs to"
+                         " (--link attached:REF), or leave it open to every client of brain (--public)")
+            record = {"title": args.file_title, "body": read_body(args), "occurred_at": args.occurred,
+                      "tags": args.tags, "identifiers": parse_identifiers(args.ids), "links": links}
+            out = upload(client, args.title, {key: value for key, value in record.items() if value is not None})
+        else:
+            props = parse_props(args.prop, args.props_json)
+            if args.kind == "memory" and "project" not in props and project_name():
+                props["project"] = project_name()
+            body = {
+                "kind": args.kind,
+                "title": args.title,
+                "body": read_body(args),
+                "props": props,
+                "force": args.force,
+                "occurred_at": args.occurred,
+                "identifiers": parse_identifiers(args.ids),
+                "links": links,
+            }
+            if args.tags is not None:
+                body["tags"] = args.tags
+            if page and body["body"] is None:
+                del body["body"]
+            out = client.call("POST", "/v1/nodes", body={**body, **page})
         if not args.json:
             say(brain_format.results([out]) + brain_format.inherited_tags(out)
-                  + (f"\n  {out['imported']}, revision {out['revision']}" if out.get("imported") else ""))
+                  + (f"\n  {out['imported']}, revision {out['revision']}" if out.get("imported") else "")
+                  + ("\n  a record only: brain does not hold the file" if args.kind == "file" and not keep else ""))
     elif args.command == "cat":
         node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
         if file_note(node):
@@ -1511,9 +1613,24 @@ def command():
             body["title"] = args.title
         if args.occurred is not None:
             body["occurred_at"] = args.occurred
+        for path in args.files:
+            if not os.access(path, os.R_OK) or not Path(path).is_file():
+                sys.exit(f"brain: {path} is no file that can be read here: nothing was saved")
         out = client.call("POST", "/v1/journal", body=body)
         if not args.json:
             say(brain_format.results([out]))
+        files = []
+        for path in args.files:
+            try:
+                files.append(upload(client, path, {"links": [{"type": "attached", "to": out["id"]}]}))
+            except BrainError as error:
+                sys.exit(f"brain: {error}\nbrain: the entry is saved as {out['id']}, with {len(files)} of its"
+                         f" {len(args.files)} files; add the others with"
+                         f" brain add file PATH --link attached:{out['id']}")
+        if files:
+            out["files"] = files
+            if not args.json:
+                say(brain_format.results(files))
     elif args.command == "journal":
         out = client.call("GET", "/v1/journal", {"date": args.date, "to": args.to, "tz": args.tz,
                                                   "limit": args.limit, "after": args.after})

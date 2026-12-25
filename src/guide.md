@@ -89,6 +89,15 @@ what Markdown cannot show.
 `brain item REF` reads a note or reference and the documents and files
 directly under it. Link a note with `brain link PARENT contains NOTE
 --key doc:000010`; link a file with `brain link FILE attached PARENT`.
+
+`brain add file PATH --link attached:REF` has brain keep the file, under the
+tags of REF (or give `-t TAG`, or `--public`), if the service was given a
+folder for files. `brain journal add DAY --body TEXT --file PATH` keeps it
+with the entry. `brain get REF` writes it here again, `-o FILE` elsewhere;
+over a file that is there only with `--force`. Deleting the record hides the
+file and does not remove it.
+
+With `--prop`, `brain add file` only makes a record that tells of a file:
 `brain add file "Clip" --prop filename=clip.mp4` saves metadata with no
 known location. To point at a file, add
 `--prop 'location={"kind":"path","host":"files.example.org","path":"/path/to/clip.mp4"}'`.
@@ -296,6 +305,9 @@ contacting a server or reading a token.
     brain recent [--kind K] [--tag T] [--session S] [-n N]
     brain add <kind> "<title>" [--body TEXT | --body-file F|-] [-t TAG]...
               [--prop k=v] [--id scheme:value] [--link type:<id>] [--force]
+    brain add file PATH [--title T] [--link attached:<id>] [-t TAG | --public]
+                                       have brain keep a file
+    brain get <id> [-o FILE] [--force] write a file brain keeps to disk
     brain edit <id> [--title T] [--body ...] [--prop k=v] [--unset k]
                [-t TAG] [--untag TAG] [--delete|--undelete]
                [--expect-revision N]

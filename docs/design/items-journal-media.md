@@ -232,6 +232,10 @@ No automatic extraction or transcript exception ships with journal support.
 
 ## Delivery
 
+Built (0.27): one folder, uploads and downloads (API §12, schema decision 9).
+It differs from the above: `location` is `{"kind":"object"}` alone, files lie
+side by side in the folder, and there is no S3, adoption, collector or backup.
+
 1. Date search: test grammar, inclusive bounds, offset crossings and negation.
 2. Metadata and links: test both clients, order keys, endpoint checks,
    old unkeyed documents, location validation and path privacy. Never open

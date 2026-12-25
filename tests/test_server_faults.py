@@ -315,3 +315,13 @@ def test_a_wait_looks_once_more_at_its_end():
     handler = types.SimpleNamespace(server=types.SimpleNamespace(feed=Deaf("")), look=lambda *_: answers.pop(0))
     found = brain_server.Handler.answer(handler, "GET", brain_server.changes, None, {"wait": ["1"]}, None, None, None)
     assert found == {"changes": ["one"]} and answers == []
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST"])
+def test_two_lengths_end_the_connection(api, method):
+    """Which of two lengths ends the request is a guess, and what is left would be read as the next one."""
+    with connection(api) as conn:
+        conn.sendall(f"{method} /v1/health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nContent-Length: 40\r\n\r\n"
+                     "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        answer = b"".join(iter(lambda: conn.recv(65536), b""))
+    assert answer.count(b"HTTP/1.1 ") == 1 and b" 411 " in answer.split(b"\r\n")[0]

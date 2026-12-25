@@ -13,11 +13,13 @@ Configuration is one JSON file (argv[1]), written by nix/server.nix.
 """
 
 import base64
+import errno
 import hashlib
 import hmac
 import html
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -25,16 +27,18 @@ import unicodedata
 import uuid
 from collections import OrderedDict, defaultdict
 from contextlib import closing, contextmanager
+from functools import partial
 from itertools import chain, islice
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import BoundedSemaphore, Condition, Lock, Thread
-from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit
 from urllib.request import Request
 from zoneinfo import ZoneInfo, available_timezones
 
+import brain_files
 import brain_format
 import brain_location
 import brain_meaning
@@ -1075,7 +1079,8 @@ def part_parent_tags(kind, links, ends):
     return sorted(tags) if tags is not None else None
 
 
-def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, submitted_links=None, named=None):
+def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, submitted_links=None, named=None,
+                held=None):
     if body.get("kind") == "line":
         raise Fail(400, "a line of the memory log is added with POST /v1/log/lines (brain remember)")
     if body.get("kind") == "block":
@@ -1098,7 +1103,9 @@ def create_node(cur, caller, query, body, *, task_client_id=None, batch=False, s
         raise Fail(400, "a task needs a title")
     text = text_field(body, "body", MAX_REQUEST)
     props = object_field(body, "props") or {}
-    if kind == "file":
+    if held:
+        props = {**props, **held}
+    elif kind == "file":
         if "path_copy" in props:
             raise Fail(400, "path_copy is not a writable file prop")
         if "location" not in props:
@@ -1309,6 +1316,84 @@ def add_page(cur, caller, query, body):
             "imported": "unchanged" if node["revision"] == current["revision"] else "updated"}
 
 
+# What brain says of a file it keeps, in the record's props.
+HELD_PROPS = ("location", "sha256", "size", "mime")
+FILE_IS_BRAINS = ("brain keeps this file: the record stays a file, and its location, sha256, size and mime are brain's"
+                  " to say; add another content as another file")
+FILE_FIELDS = {"title", "body", "props", "tags", "links", "identifiers", "occurred_at"}
+WHO_SEES_IT = ("who may see this file? Attach it to a note, reference or journal entry, whose tags it then takes over"
+               " (links: type attached), or give it tags; tags [] leaves it open to every client of brain")
+NO_FILES = "this brain keeps no files: it has no folder for them (services.brain.files)"
+
+
+def add_file(cur, caller, query, body, *, sha256, size, mime, keep):
+    """The record of an upload: a file made as create_node makes any, whose
+    props say what brain found in it. KEEP puts the bytes in their place, as the
+    last thing before the record is there for others."""
+    if body.keys() - FILE_FIELDS:
+        raise Fail(400, f"X-Brain-File takes {', '.join(sorted(FILE_FIELDS))}")
+    props = object_field(body, "props") or {}
+    if props.keys() & {*HELD_PROPS, "path_copy"}:
+        raise Fail(400, f"{', '.join(HELD_PROPS)} are brain's to say of a file it keeps")
+    node = create_node(cur, caller, query, {**body, "kind": "file"},
+                       held={"location": brain_location.HELD, "sha256": sha256, "size": size, "mime": mime})
+    if not node["tags"] and "inherited_tags" not in node and not isinstance(body.get("tags"), list):
+        raise Fail(400, WHO_SEES_IT)
+    cur.execute("INSERT INTO held_file (node_id, sha256, size, mime) VALUES (%s, %s, %s, %s)",
+                (node["id"], sha256, size, mime))
+    keep()
+    return node_details(cur, caller, node)
+
+
+def read_file(cur, caller, query, body, ref):
+    """The file a record is, for Handler.download. Of a record that is hidden,
+    deleted, unknown or without a file in brain the answer is the same."""
+    try:
+        nid = find_node(cur, ref)
+    except Fail as failure:
+        if failure.status != 404:
+            raise
+        nid = None
+    cur.execute("SELECT h.sha256, h.size, h.mime, coalesce(n.props->>'filename', n.title) AS name"
+                " FROM held_file h JOIN node n ON n.id = h.node_id WHERE n.id = %s AND n.deleted_at IS NULL", (nid,))
+    row = cur.fetchone()
+    if row is None:
+        raise Fail(404, f"no file {ref} kept by brain within your clearance")
+    return row
+
+
+def held_file_changes(before, body, base, changes, unset):
+    """BASE and CHANGES of a write to the record of a file brain keeps: a write
+    may repeat what brain says of the file, and one of the whole props may leave it out."""
+    own = {key: before["props"][key] for key in HELD_PROPS}
+    if (body.get("kind", "file") != "file" or own.keys() & {*unset}
+            or any(json.dumps(given[key]) != json.dumps(value)
+                   for given in (base, changes) for key, value in own.items() if key in given)):
+        raise Fail(400, FILE_IS_BRAINS)
+    return {**base, **own}, {key: value for key, value in changes.items() if key not in own}
+
+
+@contextmanager
+def file_room(server):
+    """The room for one more upload, for as long as it runs. Every upload
+    needs that of the largest file there may be, whatever its own size, and
+    each record counts its file whole, though a content is stored once: else a writer could
+    measure from what is left whether brain has a content, or the size of a file hidden from them."""
+    store = server.files
+    with store.lock:
+        with connect(server.config) as conn, conn.transaction(), conn.cursor() as cur:
+            set_context(cur, server.config, SYSTEM_ACTOR, hiding_tags(server.config), "owner", "brain-files")
+            held = cur.execute("SELECT coalesce(sum(size), 0) AS held FROM held_file").fetchone()["held"]
+        if held + (store.running + 1) * store.file_bytes > store.total_bytes:
+            raise Fail(507, f"brain has no room for another file: it keeps at most {store.total_bytes} bytes of files")
+        store.running += 1
+    try:
+        yield
+    finally:
+        with store.lock:
+            store.running -= 1
+
+
 def edit_node(cur, caller, query, body, ref):
     """PATCH /v1/nodes/{ref} and brain_edit. A task's fields go through
     update_task, so closing it stamps or repeats it as /v1/tasks would. Any
@@ -1463,7 +1548,9 @@ def update_node(cur, caller, query, body, nid, *, advance_revision=False):
     unset = body.get("unset_props") or []
     if not isinstance(unset, list) or not all(isinstance(k, str) for k in unset):
         raise Fail(400, "unset_props must be a list of keys")
-    if body.get("kind", was) == "file":
+    if was == "file" and cur.execute("SELECT FROM held_file WHERE node_id = %s", (nid,)).fetchone() is not None:
+        base, changes = held_file_changes(before, body, base, changes, unset)
+    elif body.get("kind", was) == "file":
         changes, unset = file_location_changes(before, body, base, changes, unset)
     props_expr = "props"
     if "props" in body:
@@ -4936,6 +5023,9 @@ ROUTES = [(method, template, re.compile("([^/]+)".join(map(re.escape, template.s
     ("GET", "/v1/nodes/{ref}/history", history),
     ("GET", "/v1/nodes/{ref}/like", like),
     ("GET", "/v1/nodes/{ref}/html", show_html),
+    ("GET", "/v1/nodes/{ref}/content", read_file),
+    ("HEAD", "/v1/nodes/{ref}/content", read_file),
+    ("POST", "/v1/files", add_file),
     ("PATCH", "/v1/nodes/{ref}", edit_node),
     ("POST", "/v1/edges", create_edge),
     ("POST", "/v1/edges/{ref}/retract", retract_edge),
@@ -5046,16 +5136,40 @@ class _SigninRelay:
             return {"code": code}
 
 
-# A page is someone else's program. Were a browser to open this answer, it
-# would show the source, or save it, and run nothing.
-PLAIN_TEXT_HEADERS = (
+# Of what others made, a page or a file: were a browser to open the answer, it
+# would run nothing.
+FOREIGN_HEADERS = (
     ("Cache-Control", "no-store"),
-    ("Content-Disposition", "attachment"),
     ("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none'"),
     ("Cross-Origin-Resource-Policy", "same-origin"),
     ("Referrer-Policy", "no-referrer"),
     ("X-Content-Type-Options", "nosniff"),
 )
+PLAIN_TEXT_HEADERS = (("Content-Disposition", "attachment"), *FOREIGN_HEADERS)
+
+
+def disposition(mime, name):
+    """Shown, for a type a browser may show, or else saved; under a name that
+    cannot end the header or lead out of a folder."""
+    name = brain_location.bare_name(name)
+    plain = re.sub(r"[^A-Za-z0-9 ._()-]", "_", name)
+    return (f'{"attachment" if mime == brain_files.UNKNOWN else "inline"}; filename="{plain}";'
+            f" filename*=UTF-8''{quote(name, safe='')}")
+
+
+def byte_range(header, size):
+    """(start, end) of the one range asked for, end exclusive; the whole file
+    for none, several or one that is not understood; None for one outside the file."""
+    match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", (header or "").strip())
+    if not match or not any(match.groups()):
+        return 0, size
+    first, last = (int(n) if n else None for n in match.groups())
+    if first is None:
+        return (max(0, size - last), size) if last and size else None
+    if last is not None and last < first:
+        return 0, size
+    return (first, size if last is None else min(last + 1, size)) if first < size else None
+
 
 _SIGNIN_WIRE_LIMIT = 8192  # applies before any percent decoding or form parsing
 _SIGNIN_HEADERS = (
@@ -5201,8 +5315,9 @@ class Handler(BaseHTTPRequestHandler):
         no usable length) closes the connection instead. A write to the
         records may carry an HTML page (PATH), and is then larger than any
         other request: of a caller who is not known, not even that is read."""
+        lengths = self.headers.get_all("Content-Length", ["0"])
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(lengths[0] or 0) if len(lengths) == 1 else -1
         except ValueError:
             length = -1
         limit = MAX_REQUEST
@@ -5349,11 +5464,137 @@ class Handler(BaseHTTPRequestHandler):
                     raise
                 raise failure from error
 
+    def upload_length(self):
+        """The length of the file a request sends, of which nothing is read
+        yet. The connection ends with the answer, so whatever is left of the
+        body is never read as a next request."""
+        self.close_connection = True
+        lengths = self.headers.get_all("Content-Length", [])
+        if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not re.fullmatch("[0-9]{1,18}", lengths[0]):
+            raise Fail(411, "a file needs one Content-Length: its size in bytes")
+        self.unread = min(int(lengths[0]), MAX_FORGOTTEN)
+        return int(lengths[0])
+
+    def upload(self, caller, query, session, match, length):
+        """POST /v1/files: read a file into the folder and make its record.
+        The record is tried out before a byte is read, so that most refusals come at once."""
+        store = self.server.files
+        if store is None:
+            raise Fail(501, NO_FILES)
+        self.unread = length  # A caller who is known sees the refusal of a large file too (finish).
+        if length > store.file_bytes:
+            raise Fail(413, f"the file is larger than brain takes: at most {store.file_bytes} bytes")
+        try:
+            # As it was sent: JSON's own escapes, or UTF-8.
+            record = json.loads((self.headers.get("X-Brain-File") or "{}").encode("latin-1").decode())
+        except (RecursionError, ValueError):
+            record = None
+        if not isinstance(record, dict):
+            raise Fail(400, "X-Brain-File must be a JSON object")
+
+        def write(keep, sha256, mime):
+            return self.look("POST", partial(add_file, sha256=sha256, size=length, mime=mime, keep=keep),
+                             caller, query, dict(record), session, match)
+
+        def undo():
+            raise psycopg.Rollback
+
+        with file_room(self.server):
+            write(undo, "0" * 64, brain_files.UNKNOWN)
+            try:
+                with store.half() as (file, path):
+                    sha256, mime = self.receive(file, length)
+                    return write(lambda: store.keep(path, sha256), sha256, mime)
+            except OSError as error:
+                if error.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                raise Fail(507, "the disk brain keeps its files on is full: nothing was saved") from None
+
+    def receive(self, file, length):
+        """Write the request's body to FILE and see it safe on the disk; its checksum and media type."""
+        digest, head, started = hashlib.sha256(), b"", time.monotonic()
+        while self.unread:
+            try:
+                data = self.rfile.read1(min(self.unread, brain_files.CHUNK))
+            except OSError:  # The client left, or sent nothing for as long as `timeout`.
+                data = b""
+            if not data or brain_files.too_slow(started, length - self.unread):
+                self.unread = 0
+                raise Fail(400, "the file did not arrive whole or came too slowly: nothing was saved")
+            self.unread -= len(data)
+            digest.update(data)
+            head = (head + data)[:64] if len(head) < 64 else head
+            file.write(data)
+        if self.more_came():
+            self.unread = MAX_FORGOTTEN
+            raise Fail(400, "more bytes came than Content-Length says: nothing was saved")
+        file.flush()
+        os.fsync(file.fileno())
+        return digest.hexdigest(), brain_files.media_type(head)
+
+    def more_came(self):
+        self.connection.settimeout(0)
+        try:
+            return bool(self.rfile.peek(1))
+        except OSError:
+            return False
+        finally:
+            self.connection.settimeout(self.timeout)
+
+    def download(self, caller, query, session, match):
+        """GET /v1/nodes/{ref}/content. The database is asked and left before
+        the first byte goes out. Returns the status, for the log."""
+        if self.server.files is None:
+            raise Fail(501, NO_FILES)
+        held = self.look("GET", read_file, caller, query, {}, session, match)
+        size, etag = held["size"], f'"{held["sha256"]}"'
+        in_part = self.command == "GET" and self.headers.get("If-Range", etag) == etag
+        span = byte_range(self.headers.get("Range") if in_part else None, size)
+        if span is None:
+            self._reply_bytes(416, "application/json", json.dumps({"error": f"the file has {size} bytes"}).encode(),
+                              (("Content-Range", f"bytes */{size}"),))
+            return 416
+        file = self.server.files.open(held["sha256"], size)
+        if file is None:
+            raise Fail(500, "the file of this record is missing or damaged in brain's folder; the owner can look"
+                       " with check-files")
+        start, end = span
+        status = 206 if end - start < size else 200
+        with file:
+            try:
+                self.send_response(status)
+                for name, value in (("Content-Type", held["mime"]), *FOREIGN_HEADERS, ("Accept-Ranges", "bytes"),
+                                    ("Content-Disposition", disposition(held["mime"], held["name"])), ("ETag", etag),
+                                    ("Content-Length", str(end - start))):
+                    self.send_header(name, value)
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end - 1}/{size}")
+                self.end_headers()
+                if self.command == "GET":
+                    self.send_part(file, start, end)
+            except OSError:
+                # The client left or took nothing for as long as `timeout`, or the disk failed. The
+                # answer has begun, so all that can be said is that it ends short.
+                self.close_connection = self.gone = True
+        return status
+
+    def send_part(self, file, start, end):
+        file.seek(start)
+        started, at = time.monotonic(), start
+        while at < end:
+            data = file.read(min(end - at, brain_files.CHUNK))
+            if not data or brain_files.too_slow(started, at - start):
+                raise OSError("the file ended early or the client is too slow")
+            self.wfile.write(data)
+            at += len(data)
+
     def handle_request(self, method, url):
         started = time.monotonic()
         status, label, route = 500, "-", "<unmatched>"
         try:
-            raw = self.raw_body(url.path)
+            uploading = method == "POST" and url.path == "/v1/files"
+            length = self.upload_length() if uploading else None
+            raw = b"" if uploading else self.raw_body(url.path)
             if method == "GET" and url.path == "/v1/health":
                 status, route = 200, "/v1/health"
                 return self.reply(200, {"ok": True})
@@ -5365,8 +5606,8 @@ class Handler(BaseHTTPRequestHandler):
                     route = template
                     break
             else:
-                raise Fail(404, f"no route {method} {url.path}")
-            caller = self.caller(handler, method == "GET")
+                raise Fail(405 if method == "HEAD" else 404, f"no route {method} {url.path}")
+            caller = self.caller(handler, method in ("GET", "HEAD"))
             label = caller.label
             body = self.body(raw) if method in ("POST", "PATCH") else {}
             query = parse_qs(url.query, keep_blank_values=handler in (read_item, due) or url.path == "/v1/journal")
@@ -5375,7 +5616,11 @@ class Handler(BaseHTTPRequestHandler):
             if handler in (add_node, edit_node):
                 read_page(body)
             session = (self.headers.get("X-Brain-Session") or "")[:200]
-            result = self.answer(method, handler, caller, query, body, session, match)
+            if handler is read_file:
+                status = self.download(caller, query, session, match)
+                return
+            result = (self.upload(caller, query, session, match, length) if uploading
+                      else self.answer(method, handler, caller, query, body, session, match))
             if result is None:
                 status = 202
                 self.send_response(202)
@@ -5410,7 +5655,7 @@ class Handler(BaseHTTPRequestHandler):
         elif method not in ("POST", "PATCH") and (path.startswith(brain_caldav.PREFIX)
                                                   or path.rstrip("/") in ("/dav", "/.well-known/caldav")):
             brain_caldav.serve(self, method)
-        elif method in ("GET", "POST", "PATCH"):
+        elif method in ("GET", "HEAD", "POST", "PATCH"):
             self.handle_request(method, url)
         else:
             self.send_error(405)
@@ -5431,6 +5676,7 @@ def make_server(config):
     server = _BrainServer((config["listen"]["address"], config["listen"]["port"]), Handler)
     server.daemon_threads = True
     server.config = config
+    server.files = brain_files.Store(config["files"]) if "files" in config else None
     server.feed = Feed(config["database"])
     HIDING.update(config["hiding"])
     MEANING.clear()
@@ -5454,8 +5700,23 @@ def meaning_worker(config):
     return brain_meaning.Worker(MEANING["model"], transaction)
 
 
+def check_files(config):
+    """`brain-server CONFIG check-files`: say which record lacks its file and
+    which file is not what its name says, and count the rest. It changes nothing."""
+    if "files" not in config:
+        raise SystemExit(NO_FILES)
+    with connect(config) as conn, conn.transaction(), conn.cursor() as cur:
+        set_context(cur, config, SYSTEM_ACTOR, hiding_tags(config), "owner", "brain-check-files")
+        rows = cur.execute("SELECT node_id, sha256 FROM held_file ORDER BY node_id").fetchall()
+    faults, count = brain_files.check(config["files"]["directory"], rows)
+    print("\n".join([*faults, count]))
+    return 1 if faults else 0
+
+
 def main():
     config = json.loads(Path(sys.argv[1]).read_text())
+    if sys.argv[2:] == ["check-files"]:
+        sys.exit(check_files(config))
     migrate(config)
     server = make_server(config)
     if MEANING:

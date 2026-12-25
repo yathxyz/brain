@@ -226,7 +226,7 @@ def test_new_item_part_cannot_inherit_from_hidden_or_missing_parent(api):
 
 def test_cli_and_mcp_report_inheritance_and_allow_explicit_open(brain, api):
     parent = add(api, "reference", tags=["prv"])["id"]
-    cli_args = ("add", "file", "Client attachment", "--link", "attached:" + parent)
+    cli_args = ("add", "file", "Client attachment", "--prop", "filename=a.pdf", "--link", "attached:" + parent)
     shown = brain(*cli_args).stdout.lower()
     assert "inherit" in shown and "prv" in shown
     open_file = json.loads(brain("--json", *cli_args, "--public").stdout)

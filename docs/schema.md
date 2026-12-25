@@ -132,6 +132,19 @@ Decisions taken:
    whoever sees its record and goes with it in a purge. `change.trust` is the
    trust each write came with, which the record's own does not tell (an agent
    changes the owner's task); it is null for the writes before the migration.
+9. **Kept files are beside the database** (migration 024). The bytes are in
+   one folder (`services.brain.files`), one file for each content, named by its
+   SHA-256. `held_file` says which content a `file` record is, with its size
+   and type; the record's props repeat that for readers, and prove nothing. A
+   row is shown to whoever sees its record, and has no policy to change or
+   delete it. So content is found by the record alone, never by checksum, and
+   two records with other tags can name one file. The file is put in place
+   inside the transaction that makes the record, just before the commit: a
+   commit that fails then leaves a file no record names, never a record without
+   its file. **No dump of the database holds the folder. It has to be in the
+   backup before real files go in; that backup is not built yet.** The
+   migration adds this one table and changes no row or table there was: to undo it,
+   drop the table and remove the folder.
 
 What stays relational, and what goes into `props`: anything unique or looked
 up often is a column or table (`identifier`, `embedding`, title, body,
@@ -164,8 +177,9 @@ File-kept notes keep their separate projector-owned `props.sources`.
 Locations are versioned and protected as node props, never globally
 unique identifiers. Two hidden or public nodes may point at identical
 bytes. These locations need no schema migration, disk lookup or byte upload. WAL and
-dumps include the metadata, not an external file. The reserved object
-location and backup rules are in the [design](design/items-journal-media.md).
+dumps include the metadata, not an external file. A fourth location,
+`object`, says that brain keeps the file (decision 9); only an upload sets it.
+The [design](design/items-journal-media.md) has the reasons.
 
 ## Guarantees the schema enforces
 
@@ -461,6 +475,9 @@ until pages of that size are many.
   deleting `change`, `embedding`, `revision`, `identifier`, `edge`, then `node`
   rows (`change` names edges too), after checking every match was a message with no outgoing edges; then the
   sessions were re-imported with broader redaction. Not yet a command.
+  The file of a purged `file` record stays in the folder. Note the
+  `sha256` in its `held_file` row first (the row goes with the node), and
+  remove that file if no other row names it.
 - Purging a line of the memory log: never delete it. The next line would
   take its number again, and the blocks above it could not be compressed.
   Overwrite it and every summary written from it, dropped ones too, as
