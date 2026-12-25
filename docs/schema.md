@@ -148,7 +148,7 @@ Decisions taken:
 10. **What agents made is a kind, its state is in no column** (migration 025).
    An `artifact` is a node whose address is its identifier (`url:` or
    `path:HOST:`), so one thing has one record, and what replaced it an edge
-   `supersedes`. The props hold what was told (`judged`, with the revision in
+   `supersedes`. `props.artifact` holds what was told (`judged`, with the revision in
    which it was said, whose row in `change` says who and when) and the facts
    found (`moved`); the service works the state out from these, the edges and the project's task when
    asked (`src/brain_artifacts.py`), so nothing goes stale and each caller gets the state that follows

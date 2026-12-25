@@ -63,8 +63,8 @@ MAX_REQUEST = 2 * 1024 * 1024
 # One that writes an HTML page: JSON escapes some of it, so there is room for
 # twice the largest page. Read only for a caller already known (raw_body).
 MAX_PAGE_REQUEST = 2 * brain_page.LIMIT
-ITEM_PARENTS = ("note", "reference")
-PAGE_KINDS = ("note", "artifact")  # what an HTML page can be the text of
+ITEM_PARENTS = ("note", "reference", "artifact")
+PAGE_KINDS = ("note", "artifact")  # what an HTML page can be the text of, and an item's document
 DOC_KEY_PATTERN = r"doc:[0-9]{6}"
 FILE_NAME_LIMIT = 4096  # Imported Zotero display names can be entire linked paths.
 FILE_MIME_LIMIT = 255
@@ -843,7 +843,7 @@ def read_item(cur, caller, query, body, ref, *, columns=NODE_COLUMNS):
                                         OR e.type = 'attached' AND e.dst = parent.id)
             JOIN node p ON p.id = CASE WHEN e.type = 'contains' THEN e.dst ELSE e.src END
             WHERE e.retracted_at IS NULL AND p.deleted_at IS NULL AND
-                  (e.type = 'contains' AND p.kind = 'note' AND (e.key = '' OR e.key ~ %s)
+                  (e.type = 'contains' AND p.kind = ANY(%s) AND (e.key = '' OR e.key ~ %s)
                    OR e.type = 'attached' AND p.kind = 'file')
         ), parts AS (
             SELECT id, section, key, edge_id FROM visible {seek}
@@ -858,7 +858,7 @@ def read_item(cur, caller, query, body, ref, *, columns=NODE_COLUMNS):
         SELECT content.*, m.section, m.key, m.edge_id, (SELECT count(*) > %s FROM parts) AS more
         FROM content JOIN members m ON m.id = content.id
         ORDER BY m.section, (CASE WHEN m.section = 1 THEN m.key END) COLLATE "C", m.id, m.edge_id
-        """, (nid, list(ITEM_PARENTS), f"^{DOC_KEY_PATTERN}$", *position, limit + 1, limit, limit))
+        """, (nid, list(ITEM_PARENTS), list(PAGE_KINDS), f"^{DOC_KEY_PATTERN}$", *position, limit + 1, limit, limit))
     parent = cur.fetchone()
     if parent is None:
         raise Fail(404, f"no live item {ref} within your clearance")
@@ -989,9 +989,9 @@ def insert_edge(cur, src, dst, fields):
         parent, part = (dst, src) if rel == "attached" else (src, dst)
         if src["id"] == dst["id"]:
             raise Fail(400, "an item cannot be its own part")
-        if parent["kind"] not in ITEM_PARENTS or part["kind"] != ("file" if rel == "attached" else "note"):
-            raise Fail(400, "attached links a file to a note or reference" if rel == "attached" else
-                       "an ordered contains edge links a note or reference to a note")
+        if parent["kind"] not in ITEM_PARENTS or part["kind"] not in (("file",) if rel == "attached" else PAGE_KINDS):
+            raise Fail(400, "attached links a file to a note, reference or artifact" if rel == "attached" else
+                       "an ordered contains edge links a note, reference or artifact to a note or artifact")
     if rel in ("waits_for", "goes_ahead_of"):
         check_wait(cur, src, dst, fields)
     if rel == "supersedes" and src["kind"] == dst["kind"] == "artifact":
@@ -1089,7 +1089,8 @@ def link_fields(links, *, batch):
 def check_replacement(cur, src, dst):
     """Refuse a circle of artifacts that replace each other: none of them would be the one to open."""
     cur.execute("WITH RECURSIVE newer (id) AS (SELECT %s::uuid UNION SELECT e.src FROM newer JOIN edge e"
-                "  ON e.dst = newer.id AND e.type = 'supersedes' AND e.retracted_at IS NULL)"
+                "  ON e.dst = newer.id AND e.type = 'supersedes' AND e.retracted_at IS NULL"
+                "  JOIN node s ON s.id = e.src AND s.kind = 'artifact')"
                 " SELECT FROM newer WHERE id = %s", (src["id"], dst["id"]))
     if cur.fetchone() is not None:
         raise Fail(409, "an artifact cannot replace itself, nor one that replaces it already")
@@ -1336,6 +1337,9 @@ def add_page(cur, caller, query, body):
         raise Fail(409, f"url:{source['url']} already names {current['kind']} {nid}, which is not an HTML page")
     if current["deleted_at"]:
         raise Fail(409, f"note {nid}, which holds this page, was deleted: restore it to import the page again")
+    if current["kind"] == "artifact" and (closed := HIDING.keys() & set(tags_field(body) or ()) - set(current["tags"])):
+        raise Fail(409, f"artifact {nid} is open to who may not see {', '.join(sorted(closed))}: "
+                   "give it that tag first, then send the page")
     last = held.get("source") or {} if held else source
     if held and page.sha256 == held["sha256"]:
         props = current["props"]
@@ -1445,6 +1449,8 @@ def edit_node(cur, caller, query, body, ref):
     if "artifact" in (current["kind"], body.get("kind")) and (
             body.get("kind", current["kind"]) != current["kind"] or body.keys() & {"props", "set_props", "unset_props"}):
         raise Fail(400, ARTIFACTS_ARE_TOLD)
+    if current["kind"] == "artifact" and "title" in body:
+        artifact_title(body)
     if "kind" in body and (body["kind"] == "task") != (current["kind"] == "task"):
         raise Fail(400, "a record cannot become or stop being a task; add a task with /v1/tasks "
                    "(brain_task) and delete the old record")
@@ -4244,8 +4250,7 @@ def catchup(cur, caller, query, body):
     left, entries, group = MCP_READ_BYTES - 4096, [], {}
     if only_new and "before" not in query and (not kinds or "artifact" in kinds):
         # Pages and builds by themselves, one entry for each; at most half of the answer.
-        news = [entry for entry in artifact_entries(cur, caller) if in_news(entry)
-                and (not tag or brain_query.fold(tag) in (entry["tags"] or ()))]
+        news = [entry for entry in artifact_entries(cur, caller, tag=tag) if in_news(entry)]
         shown, used = within(news[:MAX_LIMIT], left // 2)
         left -= used
         group = {"artifacts": shown, "more_artifacts": len(shown) < len(news)}
@@ -4317,22 +4322,24 @@ def as_shown(cur, nid, cursor, what):
 # what the database knows: what replaced it, its project's task, what is new.
 
 ARTIFACT = "n.kind = 'artifact' AND n.deleted_at IS NULL"
-WAITING_ARTIFACT = f"{ARTIFACT} AND n.props->'judged'->>'state' = 'waits'"
+WAITING_ARTIFACT = f"{ARTIFACT} AND n.props->'artifact'->'judged'->>'state' = 'waits'"
 ARTIFACTS_ARE_TOLD = ("an artifact is told of with POST /v1/artifacts (brain artifact, brain_artifact), "
                       "which keeps one record for one address")
 
 
-def artifact_entries(cur, caller, only=None):
+def artifact_entries(cur, caller, only=None, tag=""):
     """Every artifact the caller sees, each with its state and its news, in
-    the order of the list; with ONLY, that one's. What is hidden from the caller, a successor or a
+    the order of the list; with ONLY, that one's, with TAG, those that carry it. What is hidden from the caller, a successor or a
     project's task, is not there for the state either: the database leaves it out."""
     cur.execute(f"SELECT n.id, n.title, left(n.body, 1000) AS body, n.props, {MCP_TAGS}, n.trust::text AS trust,"
-                " coalesce(n.occurred_at, n.created_at) AS changed_at, n.deleted_at IS NULL AS live"
-                " FROM node n WHERE n.kind = 'artifact'")
+                " coalesce(n.occurred_at, n.created_at) AS changed_at, n.deleted_at IS NULL AS live, n.tags @> %s::text[] AS wanted"
+                " FROM node n WHERE n.kind = 'artifact'", ([brain_query.fold(tag)] if tag else [],))
     records = {row["id"]: row for row in cur.fetchall()}
     live = {nid for nid, row in records.items() if row["live"]}
-    cur.execute("SELECT e.id, e.src, e.dst, e.created_at, e.trust = 'owner' AS owner, a.title AS actor FROM edge e"
-                " JOIN node s ON s.id = e.src JOIN node d ON d.id = e.dst LEFT JOIN node a ON a.id = e.created_by"
+    # Who linked two and when stands on that write, which may have been hidden though the two are not now.
+    cur.execute("SELECT e.id, e.src, e.dst, c.at, coalesce(c.trust, e.trust) = 'owner' AS owner, a.title AS actor FROM edge e"
+                " JOIN node s ON s.id = e.src JOIN node d ON d.id = e.dst"
+                " LEFT JOIN change c ON c.edge_id = e.id AND c.op = 'linked' LEFT JOIN node a ON a.id = c.by"
                 " WHERE e.type = 'supersedes' AND e.retracted_at IS NULL AND s.kind = 'artifact' AND d.kind = 'artifact'"
                 " ORDER BY e.created_at DESC, e.id DESC")
     replaced_by, replaces = {}, {}
@@ -4343,26 +4350,26 @@ def artifact_entries(cur, caller, only=None):
     successors = brain_artifacts.successors(replaced_by, live)
     cur.execute("SELECT i.value, coalesce(n.props->>'state', 'todo') AS state FROM identifier i JOIN node n ON n.id = i.node_id"
                 " WHERE i.scheme = 'project' AND i.value = ANY(%s) AND n.kind = 'task' AND n.deleted_at IS NULL",
-                (sorted({records[nid]["props"]["project"] for nid in live if "project" in records[nid]["props"]}),))
+                (sorted({artifact_told(records[nid])["project"] for nid in live if "project" in artifact_told(records[nid])}),))
     projects = {row["value"]: row["state"] for row in cur.fetchall()}
     # Who judged a state and when stand on the write that did (judged.revision).
     cur.execute("SELECT c.node_id, c.at, a.title AS actor, coalesce(c.trust = 'owner', false) AS owner FROM node n"
-                " JOIN change c ON c.node_id = n.id AND c.revision = (n.props->'judged'->>'revision')::int"
+                " JOIN change c ON c.node_id = n.id AND c.revision = (n.props->'artifact'->'judged'->>'revision')::int"
                 f"  AND c.op IN ('created', 'changed') LEFT JOIN node a ON a.id = c.by WHERE {ARTIFACT}")
     judges = {row["node_id"]: row for row in cur.fetchall()}
     news = artifact_news(cur, successors)
 
     def named(nid):
-        return {"id": str(nid), "title": records[nid]["title"]}
+        return {"id": str(nid), "title": records[nid]["title"][:200]}
 
     entries = []
-    for nid in live if only is None else [only]:
-        row, props = records[nid], records[nid]["props"]
+    for nid in [nid for nid in live if records[nid]["wanted"]] if only is None else [only]:
+        row, props = records[nid], artifact_told(records[nid])
         newest, edge = successors.get(nid, (None, None))
-        state = brain_artifacts.state(props, projects.get(props.get("project")), newest and records[newest]["title"])
+        state = brain_artifacts.state(props, projects.get(props.get("project")), newest and named(newest)["title"])
         by, at = None, state["at"]
         if edge:
-            by, at = edge, utc(edge["created_at"])
+            by, at = edge["at"] and edge, edge["at"] and utc(edge["at"])
         elif state["told"] and nid in judges:
             by, at = judges[nid], utc(judges[nid]["at"])
         op, news_at = news.get(nid, (None, None))
@@ -4385,6 +4392,17 @@ def artifact_entries(cur, caller, only=None):
     entries.sort(key=lambda entry: entry["changed_at"], reverse=True)
     entries.sort(key=lambda entry: brain_artifacts.SECTION[entry["state"]])
     return entries
+
+
+def artifact_told(node):
+    """What is told of an artifact (brain_artifacts), in its props."""
+    return node["props"].get("artifact") or {}
+
+
+def artifact_title(body):
+    """The title a request gives an artifact, which is never without one."""
+    if not (text_field(body, "title", 1000) or "").strip():
+        raise Fail(400, "title is what the thing is called, in one line")
 
 
 def artifact_news(cur, successors):
@@ -4428,10 +4446,11 @@ def list_artifacts(cur, caller, query, body):
     if set(states) - set(brain_artifacts.STATES):
         raise Fail(400, f"state is any of {', '.join(brain_artifacts.STATES)}, with commas")
     project = query.get("project", [""])[0]
+    tag = query.get("tag", [""])[0]
     limit = page_limit(query, default=100, maximum=MAX_LIMIT)
     offset = page_limit(query, default=0, maximum=10**9, name="offset", minimum=0)
     head = last_change(cur)
-    entries = [entry for entry in artifact_entries(cur, caller) if not project or entry["project"] == project]
+    entries = [entry for entry in artifact_entries(cur, caller, tag=tag) if not project or entry["project"] == project]
     counts = {state: 0 for state in brain_artifacts.STATES}
     for entry in entries:
         counts[entry["state"]] += 1
@@ -4447,9 +4466,13 @@ def list_artifacts(cur, caller, query, body):
 def artifact_props(cur, current, body, held=False, fresh=False):
     """The props a request leaves (brain_artifacts.told); CURRENT is the record, None for a new one."""
     today = utc_now(cur).date().isoformat()
+    fresh = fresh or not current
     try:
-        return brain_artifacts.told(current["props"] if current else {}, body,
-                                    current["revision"] + 1 if current else 1, today, held, fresh or not current)
+        told = brain_artifacts.told({} if fresh else artifact_told(current), body,
+                                    current["revision"] + 1 if current else 1, today, held, fresh)
+        return {**(current["props"] if current else {}), "artifact": told}
+    except brain_artifacts.Stale as error:
+        raise Fail(409, str(error)) from None
     except brain_artifacts.Invalid as error:
         raise Fail(400, str(error)) from None
 
@@ -4467,8 +4490,8 @@ def tell_artifact(cur, caller, query, body):
         changed_at = occurrence_field({"occurred_at": body["changed_at"]}) if body.get("changed_at") else None
     except brain_artifacts.Invalid as error:
         raise Fail(400, str(error)) from None
-    if "title" in body and not text_field(body, "title", 1000, True).strip():
-        raise Fail(400, "title is what the thing is called, in one line")
+    if "title" in body:
+        artifact_title(body)
     if not name and "id" not in body:
         raise Fail(400, "say where it is: url, or host and path, or id for a record that brain has")
     olds = body.get("replaces") or []
@@ -4504,15 +4527,15 @@ def tell_artifact(cur, caller, query, body):
         if current["kind"] != "artifact":
             if not held:
                 raise Fail(409, f"this names {current['kind']} {nid}, which is no artifact and no HTML page")
-            if "closing-record" in current["tags"] or live_part(cur, nid):
-                raise Fail(409, f"note {nid} is a closing record, or part of an item or one with parts: it stays a note")
+            if "closing-record" in current["tags"]:
+                raise Fail(409, f"note {nid} is a closing record: it stays a note")
             source = held.get("source") or {}
             if not name and "url" in source:
                 body = {**body, "url": source["url"]}
             body = {**{key: source[key] for key in ("version", "provider") if key in source}, **body}
-            # What a writer once put under these names says nothing of an artifact.
-            current = {**current, "props": {key: value for key, value in current["props"].items()
-                                            if key not in brain_artifacts.PROPS}}
+        elif "id" not in body:
+            # An address names the thing, also one it had before: it says where it is now only with id.
+            body = {key: value for key, value in body.items() if key not in ("url", "host", "path")}
         fresh = current["kind"] != "artifact"
         props = artifact_props(cur, current, body, held=bool(held), fresh=fresh)
         change = {key: body[key] for key in ("title", "tags", "add_tags", "remove_tags") if key in body}
@@ -4524,10 +4547,16 @@ def tell_artifact(cur, caller, query, body):
                 change["trust"] = "agent"
             if not current["occurred_at"]:
                 change["occurred_at"] = utc(current["updated_at"])
-        if changed_at or brain_artifacts.made_anew(current["props"], props) and "changed_at" not in body:
+        if changed_at or brain_artifacts.made_anew(artifact_told(current), artifact_told({"props": props})) and "changed_at" not in body:
             change["occurred_at"] = body["changed_at"] if changed_at else utc(utc_now(cur))
         node = update_node(cur, caller, {}, {**change, "props": props, "identifiers": identifiers}, nid)
         told = "unchanged" if node["revision"] == current["revision"] else "updated"
+        if fresh:
+            # As a note it could stand in a circle of replacements.
+            cur.execute("SELECT e.src AS id FROM edge e JOIN node s ON s.id = e.src WHERE e.dst = %s"
+                        " AND e.type = 'supersedes' AND e.retracted_at IS NULL AND s.kind = 'artifact'", (nid,))
+            for src in cur.fetchall():
+                check_replacement(cur, src, {"id": nid})
     ends = {"id": nid, "kind": "artifact"}
     for old in olds.values():
         fields = ("supersedes", "", Jsonb({}), "manual", None, None)
@@ -4535,13 +4564,6 @@ def tell_artifact(cur, caller, query, body):
             told = "updated"
     return {**artifact_entries(cur, caller, uuid.UUID(str(nid)))[0], "told": told,
             **({"inherited_tags": inherited} if inherited else {})}
-
-
-def live_part(cur, nid):
-    """Whether a note is an item with parts, or a part of one."""
-    cur.execute("SELECT FROM edge WHERE retracted_at IS NULL AND (type = 'attached' AND dst = %(id)s"
-                " OR type = 'contains' AND (src = %(id)s OR dst = %(id)s)) LIMIT 1", {"id": nid})
-    return cur.fetchone() is not None
 
 
 def see_artifact(cur, nid, seq):
@@ -4569,8 +4591,11 @@ def answer_artifact(cur, caller, query, body):
     cursor = change_cursor(body["cursor"], "cursor")
     nid = find_among(cur, parse_node_ref(body["id"], "id"), "artifact that waits", WAITING_ARTIFACT)
     as_shown(cur, nid, cursor, "artifact")
+    if artifact_entries(cur, caller, uuid.UUID(nid))[0]["state"] != "waits":  # Parked or replaced meanwhile.
+        raise Fail(404, f"no artifact that waits {body['id']} within your clearance")
     current = fetch_node(cur, nid)
-    update_node(cur, caller, {}, {"props": brain_artifacts.answered(current["props"], answer, current["revision"] + 1)}, nid)
+    told = brain_artifacts.answered(artifact_told(current), answer, current["revision"] + 1)
+    update_node(cur, caller, {}, {"props": {**current["props"], "artifact": told}}, nid)
     return {"id": nid, "at": see_artifact(cur, nid, last_change(cur))}  # Their own press is no news to them.
 
 
@@ -4943,6 +4968,7 @@ def mcp_tools(caller):
             "inputSchema": {"type": "object", "properties": {
                 "state": {"type": "string", "description": "Only these states, with commas, e.g. waits,current."},
                 "project": {"type": "string", "description": "Only this project's, by its short name."},
+                "tag": {"type": "string", "description": "Only records that carry this tag."},
                 "news": {"type": "boolean", "default": False,
                          "description": "Only what is new to the owner, and what waits for them."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 100},
@@ -5285,7 +5311,7 @@ def mcp_call(cur, caller, name, args):
         return json_text(catchup(cur, caller, {**{key: [str(args[key])] for key in ("limit", "before", "after", "kind", "tag")
                                                   if args.get(key) is not None}, "new": [str(int(args.get("new", False)))]}, {}))
     if name == "brain_artifacts":
-        return json_text(list_artifacts(cur, caller, {**{key: [str(args[key])] for key in ("state", "project", "limit", "offset")
+        return json_text(list_artifacts(cur, caller, {**{key: [str(args[key])] for key in ("state", "project", "tag", "limit", "offset")
                                                          if args.get(key) is not None},
                                                       "news": [str(int(bool(args.get("news"))))]}, {}))
     if name in ("brain_add", "brain_edit"):

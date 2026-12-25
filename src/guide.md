@@ -359,7 +359,7 @@ contacting a server or reading a token.
                    [--replaces ID|ADDRESS]...
                    [--version V] [--version-now V] [--at ADDRESS] [--changed WHEN] [-t TAG]...
                                        tell brain of a page, film or build made for the owner
-    brain artifacts [--state S,S] [--project P] [--all]      all of them, what waits for the owner first
+    brain artifacts [--state S,S] [--project P] [--tag T] [--all]   all of them, what waits for the owner first
     brain artifacts --check                 see whether what they are made of here has changed since
     brain artifacts --answered ID... | --not-needed ID...    the owner has dealt with what these asked
     brain import -t TAG... [--harness claude|codex|omp] [--dry-run]

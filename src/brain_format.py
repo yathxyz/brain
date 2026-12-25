@@ -537,7 +537,8 @@ def catchup(out, zone=None):
     finished = [c for c in out["changes"] if "acknowledged" in c["node"]]
     days = {}
     for change in out["changes"]:
-        if "acknowledged" not in change["node"] and not ("artifacts" in out and change["node"]["kind"] == "artifact"):
+        grouped = "artifacts" in out and change["node"]["kind"] == "artifact" and change["op"] != "deleted"
+        if "acknowledged" not in change["node"] and not grouped:
             day = f"{local(change['at'], zone):%Y-%m-%d}"
             days.setdefault(day, {}).setdefault(change["node"]["id"], []).append(change)
     lines = []

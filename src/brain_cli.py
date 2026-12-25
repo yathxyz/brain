@@ -712,8 +712,7 @@ def catchup_command(client, args):
         out["changes"] += page["changes"]
     out["more"] = False
     if out.pop("more_artifacts", False):
-        out["artifacts"] = [entry for entry in artifact_pages(client, {"news": "1"})["results"]
-                            if not args.tag or args.tag in entry["tags"]]
+        out["artifacts"] = artifact_pages(client, {"news": "1", "tag": args.tag})["results"]
     if args.json:
         return out
     say(brain_format.catchup(out))
@@ -753,10 +752,10 @@ def artifacts_command(client, args):
             if not args.json:
                 say(f"{brain_format.short_id(out[-1]['id'])} no longer waits", flush=True)
         return out
-    out = artifact_pages(client, {"state": args.state, "project": args.project})
+    out = artifact_pages(client, {"state": args.state, "project": args.project, "tag": args.tag})
     if not args.json:
         say(brain_format.artifacts(out, folded=not args.all and not args.state))
-        if not args.state and not args.project:
+        if not args.state and not args.project and not args.tag:
             keep_cursor(client, "artifacts", out["cursor"])
             if out["counts"]["waits"]:
                 print("\nAnswered one? brain artifacts --answered ID (or --not-needed ID)")
@@ -801,19 +800,17 @@ def made_of(names):
 def moved_since(source):
     """(id, day) of the first commit here that changed what SOURCE names since its commit; None when it is as it
     was, False when that cannot be told here."""
-    folder = folder_of(Path(source["paths"][0]))
-    top = git(folder, "rev-parse", "--show-toplevel")
+    top = git(folder_of(Path(source["paths"][0])), "rev-parse", "--show-toplevel")
     if not top or git(top, "cat-file", "-e", source["commit"] + "^{commit}") is None:
         return False
     # The content first: the same change can stand there as another commit, after a squash or a rebase.
     if git(top, "diff", "--quiet", "--no-ext-diff", "--no-textconv", source["commit"], "HEAD", "--",
            *source["paths"]) is not None:
         return None
+    # Nothing when git failed, or what is out here is older than that commit.
     since = git(top, "rev-list", "--reverse", "--timestamp", f"{source['commit']}..HEAD", "--", *source["paths"])
-    if since is None:
-        return False
     if not since:
-        return None
+        return False
     stamp, commit = since.splitlines()[0].split()
     return commit, f"{datetime.fromtimestamp(int(stamp), timezone.utc):%Y-%m-%d}"
 
@@ -827,11 +824,18 @@ def check_sources(client, args):
             continue
         moved = moved_since(source)
         if moved is False:
-            say(f"{brain_format.short_id(entry['id'])}  not checked, its source or commit is not here: {entry['title']}",
+            say(f"{brain_format.short_id(entry['id'])}  not checked, its source or a commit after it is not here: {entry['title']}",
                 file=sys.stderr)
             continue
-        told = client.call("POST", "/v1/artifacts", body={
-            "id": entry["id"], "moved": {"commit": moved[0], "at": moved[1]} if moved else {"commit": None}})
+        found = {"commit": moved[0], "at": moved[1]} if moved else {"commit": None}
+        try:
+            told = client.call("POST", "/v1/artifacts", body={
+                "id": entry["id"], "moved": {**found, "since": source["commit"]}})
+        except BrainError as error:
+            if error.status != 409:
+                raise
+            say(f"{brain_format.short_id(entry['id'])}  {error}", file=sys.stderr)  # Made anew while this looked.
+            continue
         out.append(told)
         if not args.json and told["told"] != "unchanged":
             say(brain_format.artifact(told))
@@ -1462,6 +1466,7 @@ def command():
     p = commands.add_parser("artifacts", help="pages, films and builds made for the owner, each with its state")
     p.add_argument("--state", help="only these, with commas: waits, current, outdated, unjudged, replaced, parked")
     p.add_argument("--project", metavar="NAME", help="only this project's")
+    p.add_argument("--tag", help="only records that carry this tag")
     p.add_argument("--all", action="store_true", help="the replaced and the parked too, which are only counted otherwise")
     what = p.add_mutually_exclusive_group()
     what.add_argument("--answered", nargs="+", metavar="ID", help="you have answered what these waited for")

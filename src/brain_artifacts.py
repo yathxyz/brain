@@ -1,4 +1,5 @@
-"""What an artifact's record says of the thing, and the state that follows from it (docs/API.md §15). No database here."""
+"""What an artifact's record says of the thing, and the state that follows from it (docs/API.md §15).
+TOLD is what is under `artifact` in the record's props, where it meets no name a writer chose. No database here."""
 
 import re
 from urllib.parse import urlsplit
@@ -13,13 +14,16 @@ ANSWERS = ("answered", "not needed")
 PATHS = 20
 TYPES = {"film": "mp4 m4v mov webm mkv", "picture": "png jpg jpeg gif webp avif svg", "page": "html htm",
          "sound": "mp3 ogg flac wav m4a opus", "report": "md pdf org txt docx"}
-PROPS = {"type", "location", "provider", "version", "project", "source", "moved", "judged", "about"}
 FIELDS = {"id", "url", "host", "path", "title", "about", "type", "provider", "version", "project", "source", "moved",
           "state", "question", "why", "changed_at", "replaces", "tags", "add_tags", "remove_tags"}
 
 
 class Invalid(ValueError):
     pass
+
+
+class Stale(Invalid):
+    """What a caller found is of an earlier state of the record."""
 
 
 def line(body, name, limit=1000):
@@ -79,8 +83,8 @@ def made_from(value):
         raise Invalid("source takes host, paths, commit and whole")
     paths = value.get("paths")
     if (not isinstance(paths, list) or not 1 <= len(paths) <= PATHS
-            or not all(brain_location.valid_path(path) for path in paths)):
-        raise Invalid(f"source.paths is a list of 1 to {PATHS} whole paths from /")
+            or not all(brain_location.valid_path(path) for path in paths) or len("".join(paths).encode()) > 8192):
+        raise Invalid(f"source.paths is a list of 1 to {PATHS} whole paths from /, of 8192 bytes at most together")
     if not isinstance(value.get("whole", False), bool):
         raise Invalid("source.whole is true or false")
     source = {"host": machine(value), "paths": paths}
@@ -92,19 +96,21 @@ def made_from(value):
 def moved_on(value, props, now):
     """What was found to have moved on, beside what the record notes: `commit`, the first that touched
     the source since the noted one, with its time, and `version`, the one now at the address. null for nothing."""
-    if not isinstance(value, dict) or not value or value.keys() - {"commit", "at", "version"}:
-        raise Invalid("moved takes commit with at, and version")
+    if not isinstance(value, dict) or not value or value.keys() - {"commit", "since", "at", "version"}:
+        raise Invalid("moved takes commit with since and at, and version")
     moved = dict(props.get("moved") or {})
     if "commit" in value:
         if "commit" not in (props.get("source") or {}):
             raise Invalid("no commit is noted that the source could have moved on from")
+        if value.get("since") != props["source"]["commit"]:
+            raise Stale("moved.since is not the commit noted now: the thing was made anew since you looked")
         moved.pop("commit", None)
         if value["commit"] is not None:
             if not isinstance(value.get("at"), str) or not re.fullmatch(r"\d{4}-\d\d-\d\d", value["at"]):
                 raise Invalid("moved.at is the day of that commit, YYYY-MM-DD")
             moved["commit"] = {"id": commit_id(value["commit"], "moved.commit"), "at": value["at"]}
-    elif "at" in value:
-        raise Invalid("moved.at goes with moved.commit")
+    elif value.keys() & {"at", "since"}:
+        raise Invalid("moved.at and moved.since go with moved.commit")
     if "version" in value:
         found, before = line(value, "version", 200), moved.pop("version", None)
         if found and "version" not in props:
@@ -133,7 +139,7 @@ def judgement(body, revision):
 
 
 def told(props, body, revision, today, held=False, fresh=False):
-    """The props of an artifact after BODY, a request, is written over PROPS, those of the record. HELD: brain has
+    """What is told of an artifact after BODY, a request, is written over PROPS, what was told before. HELD: brain has
     its page, whose text is the record's body. FRESH: the record is an artifact only with this request."""
     new = dict(props)
     location, _ = place(body)
@@ -155,7 +161,7 @@ def told(props, body, revision, today, held=False, fresh=False):
         new["provider"] = urlsplit(new["location"]["url"]).hostname[:64]
     # What was found of an earlier version or commit says nothing of a new one.
     moved = dict(new.get("moved") or {})
-    if new.get("version") != props.get("version"):
+    if new.get("version") != props.get("version") or new.get("location") != props.get("location"):
         moved.pop("version", None)
     if new.get("source") != props.get("source"):
         moved.pop("commit", None)
@@ -230,17 +236,21 @@ def state(props, project_state, successor):
     if word == "outdated":
         return {**out, "state": "outdated", "why": why, "told": True}
     if facts:
-        return {**out, "state": "outdated", "why": found, "remark": remark, "at": min(at for _, at in facts)}
+        return {**out, "state": "outdated", "why": found, "remark": "; ".join(filter(None, (remark, answer(judged)))) or None,
+                "at": min(at for _, at in facts)}
     if word == "current":
-        if "answer" in judged:
-            why = f"{judged['answer']}: {judged['question']}"
-        return {**out, "state": "current", "why": why, "told": True}
+        return {**out, "state": "current", "why": answer(judged) or why, "told": True}
     return {**out, "state": "unjudged", "why": None}
 
 
-def answered(props, answer, revision):
-    """PROPS once the owner has dealt with the question, which stays beside how."""
-    return {**props, "judged": {"state": "current", "question": props["judged"]["question"], "answer": answer,
+def answer(judged):
+    """How the owner dealt with the last question, when that is the last word on the state."""
+    return f"{judged['answer']}: {judged['question']}" if "answer" in judged else None
+
+
+def answered(props, how, revision):
+    """PROPS once the owner has dealt with the question, which stays beside HOW."""
+    return {**props, "judged": {"state": "current", "question": props["judged"]["question"], "answer": how,
                                 "revision": revision}}
 
 
@@ -249,13 +259,15 @@ def successors(replaced_by, live):
     REPLACED_BY has for each id the edges that name a replacement, newest first. One that is not in LIVE
     replaces nothing itself, but what replaced it does."""
     def nearest(start, seen):
-        edges = list(replaced_by.get(start, ()))
-        for edge in edges:  # grows while it is read
+        # Through one that is gone before the next older edge: what replaced it is newer than that.
+        edges = list(reversed(replaced_by.get(start, ())))
+        while edges:
+            edge = edges.pop()
             if edge["src"] not in seen:
                 seen.add(edge["src"])
                 if edge["src"] in live:
                     return edge
-                edges += replaced_by.get(edge["src"], ())
+                edges += reversed(replaced_by.get(edge["src"], ()))
         return None
 
     out = {}
