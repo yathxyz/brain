@@ -631,6 +631,7 @@ def test_a_record_that_only_tells_of_a_file_is_made_as_before(files, brain, tmp_
     for title in ("Clip", "clip.mp4"):
         made = json.loads(brain("--json", "add", "file", title, "--prop", "location=" + json.dumps(location)))
         assert made["title"] == title and made["props"] == {"location": location}
+    assert "a record only" in brain("add", "file", "clip.mp4", "--prop", "duration=3")
 
 
 def test_a_journal_entry_with_files(files, brain, tmp_path):

@@ -1401,7 +1401,8 @@ def command():
             out = client.call("POST", "/v1/nodes", body={**body, **page})
         if not args.json:
             print(brain_format.results([out]) + brain_format.inherited_tags(out)
-                  + (f"\n  {out['imported']}, revision {out['revision']}" if out.get("imported") else ""))
+                  + (f"\n  {out['imported']}, revision {out['revision']}" if out.get("imported") else "")
+                  + ("\n  a record only: brain does not hold the file" if args.kind == "file" and not keep else ""))
     elif args.command == "cat":
         node = client.call("GET", f"/v1/nodes/{client.resolve(args.ref)}")
         if file_note(node):

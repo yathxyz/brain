@@ -1498,7 +1498,9 @@ or film (MP4, MOV, WebM), or `application/octet-stream` for all else.
   upload; those that may read a node may download. Tokens for notes, tasks,
   reviews, projections and acknowledging do neither, a read-only one downloads.
 - **All or nothing.** The record is made last. After any error there is no
-  record, and the folder is as it was. The connection is closed after an upload.
+  record, and the folder is as it was; but if the database fails at the very
+  commit, a file may stay that no record names. The connection is closed after
+  an upload.
 - **Once for each content.** The same bytes are stored once, for however many
   records. The answer does not say that they were there.
 
