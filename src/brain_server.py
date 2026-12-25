@@ -5303,8 +5303,9 @@ class Handler(BaseHTTPRequestHandler):
         no usable length) closes the connection instead. A write to the
         records may carry an HTML page (PATH), and is then larger than any
         other request: of a caller who is not known, not even that is read."""
+        lengths = self.headers.get_all("Content-Length", ["0"])
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(lengths[0] or 0) if len(lengths) == 1 else -1
         except ValueError:
             length = -1
         limit = MAX_REQUEST

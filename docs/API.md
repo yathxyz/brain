@@ -1480,7 +1480,7 @@ in. That backup is not built yet.**
 `Content-Length`. The record is described in the header `X-Brain-File`: JSON
 in one line, in ASCII with `\u` escapes or in UTF-8, with the fields of `POST /v1/nodes`
 that fit a file: `title`, `body`, `props`, `tags`, `links`, `identifiers` and
-`occurred_at`. It can be 64 KiB long, so a long `body` goes in with a `PATCH` afterwards.
+`occurred_at`. It can be a little under 64 KiB long, so a long `body` goes in with a `PATCH` afterwards.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" --data-binary @owls.jpg -H 'Content-Type: application/octet-stream' \
