@@ -141,7 +141,7 @@ def project_of(cwd):
     top = next((p for p in (path, *path.parents) if (p / ".git").exists()), path)
     try:  # a linked worktree is its repository, as for `brain remember`
         pointer = (top / ".git").read_text(errors="replace") if (top / ".git").is_file() else ""
-        shared = re.fullmatch(r"gitdir: (.+)/\.git/worktrees/[^/]+\s*", pointer)
+        shared = re.fullmatch(r"gitdir: (.+?)/?\.git/worktrees/[^/]+\s*", pointer)
         top = Path(os.path.normpath(top / shared[1])) if shared else top
     except OSError:  # gone since, or not to be read
         pass

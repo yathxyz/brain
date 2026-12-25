@@ -29,7 +29,8 @@ from datetime import date, datetime, time, timedelta, timezone
 PREFIXES = ("tag", "kind", "task", "date")
 OPERATORS = ("and", "or", "not")
 HELPING = set("am is are was were be been do does did has have had can could may might must shall should will would".split())
-TOKEN = re.compile(r'\(|\)|-(?=\()|-?"[^"]*"|[^\s()]+')
+TOKEN = re.compile(r'\(|\)|-(?=\()|-?"[^"]*"'
+                   r'|(?!-?(?i:' + "|".join(sorted(PREFIXES)) + r'):)-?[^\s()"-][^\s()"]*:(?="[^"]+")|[^\s()]+')
 PHRASE = re.compile(r'-?"[^"]*"')
 # The quotation marks a phone or a word processor puts for ".
 QUOTES = str.maketrans("“”„‟", '""""')
@@ -125,12 +126,12 @@ def plain_words(token):
     words = [re.sub(r"(?i)^or(?![\w-])", "", piece.lstrip("-")) for piece in re.split(r'["!&|]+', token)]
     words = [word for word in words if word]
     if excluded and words:
-        return ["-" + (words[0] if len(words) == 1 else f'"{" ".join(words)}"')]
+        return ["-" + (words[0] if len(words) == 1 and ":" not in words[0] else f'"{" ".join(words)}"')]
     return words
 
 
 def tokens(text):
-    out = []
+    out, closing = [], False
     text = unicodedata.normalize("NFC", text).translate(QUOTES)
     for found in TOKEN.finditer(text):
         token = found[0]
@@ -139,11 +140,26 @@ def tokens(text):
         elif token.startswith("-") and prefixed(token[1:]):
             # -tag:x reads as not tag:x, as -word does in the full text.
             out += ["not", token[1:]]
+        elif token.startswith("-") and token.endswith(":") and text.startswith('"', found.end()):
+            # -title:"growth cone" excludes what title:"growth cone" finds: the phrase comes next.
+            out += ["not", "(", *plain_words(token[1:])]
+            closing = True
+            continue
         elif token in ("(", ")") or PHRASE.fullmatch(token) or prefixed(token):
             out.append(token)
         else:
             out += [token] if operator(token) else plain_words(token)
+        if closing:
+            out.append(")")
+            closing = False
     return out
+
+
+def quoted(word):
+    return f'"{word}"' if ":" in word and word[0] not in '"-' else word
+
+
+SAYS = "numnode(websearch_to_tsquery('english', %s))"
 
 
 class Parser:
@@ -158,6 +174,7 @@ class Parser:
         self.by_meaning = by_meaning
         self.negated = self.depth = 0
         self.asked = []
+        self.said, self.others = [], 0  # words handed to full text; leaves of any other sort
         self.loose = []
 
     def peek(self):
@@ -175,17 +192,33 @@ class Parser:
             self.asked += [token.strip('"') for token in run if not token.startswith("-")]
             exact = [token for token in run if token[0] in '"-']
             self.loose += [token for token in run if token[0] not in '"-']
+            self.others += len(exact) < len(run)
             if not exact:
                 return "true"
             run = exact
-        words = " ".join(run)
+        words = " ".join(map(quoted, run))
+        self.said += run
         self.params += [words, words]
         return TEXT
+
+    def unless_silent(self, start, clause, form):
+        """CLAUSE, whose parts were read since START, as FORM has it when it is words alone and full text may pass over them all."""
+        said, others, params = start
+        if self.others != others or len(self.said) == said or clause in (TEXT, NOT_TEXT):
+            return clause
+        self.params.insert(params, " ".join(quoted(word.lstrip("-")) for word in self.said[said:]))
+        return form.format(SAYS, clause)
+
+    def start(self):
+        return len(self.said), self.others, len(self.params)
 
     def either(self):
         clauses, ranked = [], []
         while True:
+            start = self.start()
             clause, words = self.both()
+            if clauses or operator(self.peek()) == "or":
+                clause = self.unless_silent(start, clause, "({} > 0 AND {})")
             clauses.append(clause)
             ranked.append(words)
             if operator(self.peek()) != "or":
@@ -202,7 +235,7 @@ class Parser:
         def flush():
             if run:
                 clauses.append(self.text(run))
-                ranked.append(" ".join(run))
+                ranked.append(" ".join(map(quoted, run)))
                 run.clear()
 
         while self.peek() not in (None, ")") and operator(self.peek()) != "or":
@@ -244,7 +277,7 @@ class Parser:
             if self.ends():
                 raise Invalid("`not` needs something after it")
             self.negated += 1
-            following = self.peek()
+            following, start = self.peek(), self.start()
             if following in ("(", "*") or operator(following) == "not" or prefixed(following):
                 clause, _ = self.one()
             else:
@@ -252,13 +285,16 @@ class Parser:
                 self.at += 1
                 clause = self.text([following])
             self.negated -= 1
-            return NEGATED.get(clause) or f"(NOT {clause})", ""
+            return NEGATED.get(clause) or self.unless_silent(start, f"(NOT {clause})", "({} = 0 OR {})"), ""
         if token == "(":
+            start = self.start()
             clause, words = self.either()
+            clause = self.unless_silent(start, clause, "({} = 0 OR {})")
             if self.peek() != ")":
                 raise Invalid("a ( is left open")
             self.at += 1
             return clause, words
+        self.others += 1
         if token == "*":
             return "true", ""
         prefix, _, value = token.partition(":")
@@ -323,7 +359,7 @@ def prose(text):
     not"), are a sentence: they are read without those. So is a `not` after a
     helping verb ("does not boot"): it excludes nothing. A query that says more
     than words is never bent, so that what it keeps exact stays so."""
-    words = tokens(text) if isinstance(text, str) else []
+    words = tokens(text) if isinstance(text, str) and len(text) <= QUERY_CHARS else []
     if any(word[0] in '()"-*' or prefixed(word) for word in words):
         return text
     kept = [word for before, word in zip(["", *words], words)

@@ -579,6 +579,12 @@ def test_a_worktree_is_filed_under_its_repository(tmp_path, before):
     assert brain_import.project_of(str(tree)) == "fern-atlas"
 
 
+def test_a_worktree_of_a_bare_repository_is_filed_under_it(tmp_path):
+    (tmp_path / "fix-9").mkdir()
+    (tmp_path / "fix-9" / ".git").write_text(f"gitdir: {tmp_path}/Fern Atlas.git/worktrees/fix-9\n")
+    assert brain_import.project_of(str(tmp_path / "fix-9")) == "fern-atlas"
+
+
 def test_a_password_on_the_line_after_its_name_is_masked():
     assert "ferns-and-moss" not in brain_secrets.redact('{"password":\n    "ferns-and-moss"}')
     prose = "What is the password:\nnobody told me anything"
