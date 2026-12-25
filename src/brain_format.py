@@ -53,7 +53,7 @@ def results(nodes):
 def result(node):
     found = {"meaning": "  [by meaning]", "some words": "  [some of the words]"}.get(node.get("by"), "")
     line = (f"{record_ref(node)}  {node['kind']:<9} "
-            f"{mark(node)}{node.get('title') or '(untitled)'}{tag_list(node)}{found}" + warning(node))
+            f"{mark(node)}{one_line(node.get('title') or '(untitled)')}{tag_list(node)}{found}" + warning(node))
     return line + "\n    " + " ".join(node["snippet"].split()) if node.get("snippet") else line
 
 
@@ -87,7 +87,7 @@ def tag_list(node):
 def link_text(link):
     arrow = "->" if link["forward"] else "<-"
     return (f"  {arrow} {link['rel']:<14} {record_ref(link)}  {link['kind']:<9} "
-            f"{link['title'] or '(untitled)'}  [edge {link['edge_id']}]")
+            f"{one_line(link['title'] or '(untitled)')}  [edge {link['edge_id']}]")
 
 
 def field_hint(record, name):
@@ -108,13 +108,13 @@ def tags_text(record):
 def revision_text(rev, body_limit=None):
     header = (f"--- revision {rev['revision']} written {rev['written_at']} by {rev['written_by_title']}"
               f" (tags {tags_text(rev) or 'none'}, trust {rev['trust']}" + (", deleted" if rev["deleted_at"] else "") + ")")
-    return "\n".join([header, rev["title"] or "(untitled)", *([body_text(rev, body_limit)] if rev["body"] else [])])
+    return "\n".join([header, one_line(rev["title"] or "(untitled)"), *([body_text(rev, body_limit)] if rev["body"] else [])])
 
 
 def node(record, history=(), body_limit=None):
     """One record with its identifiers, links, body and, if given, earlier versions."""
     lines = [
-        record["title"] or "(untitled)",
+        one_line(record["title"] or "(untitled)"),
         f"  node id   {record['id']}" if record.get("number") else f"  id        {record['id']}",
         f"  kind      {record['kind']}    trust {record['trust']}    revision {record['revision']}",
         f"  tags      {tags_text(record) or '(none)'}",
@@ -297,7 +297,7 @@ def compress_prompt(prompt):
 
 
 def similar(nodes):
-    return "\n".join(f"  {short_id(n['id'])}  ({n['trust']}, similarity {n['similarity']})  {n['title']}"
+    return "\n".join(f"  {short_id(n['id'])}  ({n['trust']}, similarity {n['similarity']})  {one_line(n['title'])}"
                      for n in nodes)
 
 
