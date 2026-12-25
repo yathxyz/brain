@@ -1,4 +1,4 @@
-"""Two brains that differ only in what is hidden, for test_hunt_twins.py.
+"""Two brains that differ only in what is hidden, for test_twins.py.
 
 A case is a list of steps, each one literal HTTP request. Twin A plays them
 all, twin B all but the hidden ones (side "a"). Whatever a client that is not
@@ -28,7 +28,7 @@ standard library takes from the real clock.
 Requests that are not made, and why:
 - A write that claims an identifier, client_id or import key which a hidden
   record holds: "already exists" is known and the owner's to decide. After it
-  the twins would differ in what is visible, too. test_hunt_twins.py has it as
+  the twins would differ in what is visible, too. test_twins.py has it as
   a case of its own.
 - A retag of all a search finds, by a client that sees hidden records: it
   gives the visible ones other cursors, by the known gaps.

@@ -30,7 +30,7 @@ OUT = os.environ.get("TWINS_OUT")
 @pytest.fixture(scope="module")
 def twins(cluster, service_config):
     socket = str(cluster["root"] / "twins-model.sock")
-    kept = dict(brain_server.LISTEN_DATABASE), brain_meaning.FLOOR, brain_server.PAGE_KEY, brain_tasks.utcnow
+    kept = brain_meaning.FLOOR, brain_server.PAGE_KEY, brain_tasks.utcnow
     brain_meaning.FLOOR, brain_server.PAGE_KEY = 0.3, b"the twins' key.."
     pair = Twins(cluster, service_config, socket)
     brain_tasks.utcnow = lambda: pair.clock
@@ -44,9 +44,7 @@ def twins(cluster, service_config):
         for admin in pair.admins.values():
             admin.close()
         brain_server.MEANING.clear()
-        brain_server.LISTEN_DATABASE.clear()
-        listening, brain_meaning.FLOOR, brain_server.PAGE_KEY, brain_tasks.utcnow = kept
-        brain_server.LISTEN_DATABASE.update(listening)
+        brain_meaning.FLOOR, brain_server.PAGE_KEY, brain_tasks.utcnow = kept
 
 
 def test_hidden_records_change_no_answer(twins):

@@ -119,7 +119,7 @@ def interval(one, two, rng):
 @pytest.mark.parametrize("count", (50, 1000, 10000))
 def test_how_long_answers_take(cluster, service_config, count, capsys):
     socket = str(cluster["root"] / f"time-{count}.sock")
-    kept, floor = dict(brain_server.LISTEN_DATABASE), brain_meaning.FLOOR
+    floor = brain_meaning.FLOOR
     configs, seen, hidden, rng = {}, {}, None, random.Random(count)
     for twin, extra in (("a", count), ("b", 0)):
         name = f"time_{twin}_{count}"
@@ -169,8 +169,6 @@ def test_how_long_answers_take(cluster, service_config, count, capsys):
     finally:
         brain_meaning.FLOOR = floor
         brain_server.MEANING.clear()
-        brain_server.LISTEN_DATABASE.clear()
-        brain_server.LISTEN_DATABASE.update(kept)
     columns = "with", "without", "more", "from", "to", "noise", "spread", "asks", "fast", "more", "noise"
     lines = [f"{count} hidden records beside {VISIBLE} visible, {ROUNDS} rounds, milliseconds;"
              " medians, and after `asks` the fastest tenth",
