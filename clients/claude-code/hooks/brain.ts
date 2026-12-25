@@ -55,7 +55,7 @@ const cut = (text: string, length: number) => (text.length > length ? `${text.sl
 
 export function parseRecord(json: string): BrainRecord {
   const raw: Raw = JSON.parse(json)
-  if (typeof raw?.id !== 'string' || typeof raw.title !== 'string') throw new Error('its answer is not a record')
+  if (typeof raw?.id !== 'string' || (raw.title != null && typeof raw.title !== 'string')) throw new Error('its answer is not a record')
   const ids = (raw.identifiers ?? []).map((i: Raw) => cut(oneLine(`${i.scheme}:${i.value}`), 60))
   const props = Object.entries(raw.props ?? {}).map(
     ([key, value]) => `${oneLine(key)} ${cut(oneLine(typeof value === 'string' ? value : JSON.stringify(value)), 80)}`,
@@ -80,7 +80,7 @@ export function parseRecord(json: string): BrainRecord {
   if (last >= 0xd800 && last <= 0xdbff) end -= 1
 
   return {
-    title: oneLine(raw.title),
+    title: oneLine(raw.title) || '(untitled)',
     facts,
     body: body.slice(0, end),
     hiddenChars: Math.max(0, body.length - end),

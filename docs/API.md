@@ -222,6 +222,7 @@ set `BRAIN_AGENT` (anything but empty or `0`): there the CLI uses
 cannot be read. `--owner` uses `BRAIN_OWNER_TOKEN_FILE` when it is set and
 the stored sign-in otherwise, also under `BRAIN_AGENT`. Static tokens go
 to `BRAIN_URL`; stored sign-ins go only to their configured `publicBaseUrl`.
+Neither follows a redirect: the CLI names the address it was sent to.
 `brain whoami` reports the method and actor.
 
 The CLI stores tokens in `$XDG_STATE_HOME/brain/login.json` (default
@@ -230,10 +231,13 @@ It refuses to read a symlink, a non-regular file, another user's file, or
 one with any group or other permissions.
 One command at a time refreshes under a lock, starting 60 seconds before
 expiry or a quarter of the token lifetime, whichever is shorter. If the
-provider omits `expires_in`, the CLI assumes 900 seconds. It retires the old
-refresh token before sending it so a lost response cannot cause reuse, and
-saves its replacement even if the accompanying access token is unusable.
-If refresh fails, run `brain login` again. `brain logout` removes local
+provider omits `expires_in`, the CLI assumes 900 seconds. It saves the new
+refresh token even if the accompanying access token is unusable. A provider
+that cannot be reached, or answers without deciding (5xx, 429, a redirect),
+leaves the sign-in as it is: try again. A refusal, or an answer that was
+lost, ends it, and every command then says so until `brain login`, or
+`brain logout` to go on with `BRAIN_TOKEN_FILE`: the CLI never changes from
+the person to the agent by itself. `brain logout` removes local
 credentials (including leftover temporary files) and requests revocation when
 configured; it does not modify static token files.
 
