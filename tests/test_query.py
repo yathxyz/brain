@@ -70,3 +70,14 @@ def test_a_value_is_bound_and_never_spliced():
 def test_what_cannot_be_read_says_why(text, message):
     with pytest.raises(brain_query.Invalid, match=message):
         brain_query.parse(text)
+
+
+def test_a_sentence_is_read_without_the_operators_that_join_nothing():
+    assert brain_query.prose("is it worth it or not") == "is it worth it"
+    for text in ("get more milk or eggs", "not milk", "bread milk or", "or", "", None, 7, "get more milk tag:a or",
+                 "(get more milk or", 'get more "milk or" or', "get more -milk or"):
+        assert brain_query.prose(text) == text
+
+
+def test_the_loose_words_of_a_query():
+    assert brain_query.loose('growth "axon guidance" -dish tag:a not cone (milk or eggs)') == ["growth", "milk", "eggs"]

@@ -245,8 +245,10 @@ or `"scheduled": null` in a `brain_task_batch` `set`.
 A search combines words, tags, kinds and UTC occurrence dates. Say what you
 look for in your own words: records that mean the same, in other words or
 another language, are found too and marked `[by meaning]`. Those are guesses;
-check that they fit. `--by words` leaves them out. `brain like <id>` lists the
-records nearest to one, to find what to link and what is there twice:
+check that they fit. `--by words` leaves them out; when no record holds all
+the words, it lists those that hold half of three or more, marked
+`[some of the words]`. `brain like <id>` lists the records nearest to one, to
+find what to link and what is there twice:
 
     brain search growth cone              both words, stemmed and ranked
     brain search '"growth cone" -dish'    a phrase, and not a word

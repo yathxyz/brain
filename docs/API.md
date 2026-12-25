@@ -368,9 +368,12 @@ The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
 
 A word with a colon that is none of these prefixes (e.g. `10:30`)
 is a word. An empty query, or one that cannot be read, answers 400 with
-the reason. Results are ranked by the words outside any `not`, then newest
-first. Messages, and the memory log's lines and summaries (§13), are left
-out unless the query names a kind.
+the reason. `/v1/search` alone is kinder to a sentence: three or more plain
+words that are no query because an `and`, `or` or `not` among them joins
+nothing (`is it worth it or not`) are read without those. Results are
+ranked by the words outside any `not`, then newest first. Messages, and
+the memory log's lines and summaries (§13), are left out unless the query
+names a kind.
 Date operands require exactly `YYYY-MM-DD` in ASCII and a real Gregorian
 date. No open ends, reversed ranges, times or relative dates. The end
 must have a representable following day. The comparison includes the
@@ -393,11 +396,19 @@ host does this, and no text leaves it (`schema.md`). `by=words` or
   the props that are also read for meaning (a card's `front` and `back`, a
   reference's `abstract`). The loose words of all branches of an `or` are
   looked for together, among the records that any branch admits.
-- Every hit by words that `by=words` would give is there. Hits by meaning
+- Every record that `by=words` finds by all the words is there. Hits by meaning
   alone take the room that `limit` leaves. The order is by both rankings
   together (reciprocal rank fusion).
-- Each result has `by`: `words` if it holds them, else `meaning`; and
-  `similarity`, 0 to 1, or `null` if it is not among the nearest. A hit by
+- When no record holds all the words and none is found by meaning (always
+  so with `by=words` or without the model), the records that hold at least
+  half of the loose words stand in, where there are three or more of these:
+  those that hold more of them first.
+  Words that full text passes over (`the`, `how`) do not count; tags, kinds,
+  dates, phrases and exclusions hold exactly. Task lists and `POST /v1/tag`
+  never do this.
+- Each result has `by`: `words` if it holds them all, `some words` if it
+  stands in, else `meaning`; and `similarity`, 0 to 1, or `null` if it is
+  not among the nearest. A hit by
   meaning has `rank` `null`, and as `snippet` the passage it was found by.
   Records too far from the query are left out, but a hit by meaning is a
   guess: something is near to almost any query.
@@ -406,7 +417,8 @@ host does this, and no text leaves it (`schema.md`). `by=words` or
   or `off` (the service has no model). `by=meaning` then answers 503.
 
 A new or changed record is found by meaning within about a minute, and
-by words at once. Task lists and `POST /v1/tag` go by words alone.
+by words at once. Task lists and `POST /v1/tag` go by words alone, and by all
+of them.
 
 `/v1/nodes/{ref}/like` lists the nodes nearest to one, to find missing links
 and duplicates: `{id, embedded, results}`, where each result has

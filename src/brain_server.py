@@ -111,6 +111,9 @@ MEANING = {}
 # and the constant of reciprocal rank fusion, as in its paper.
 NEAREST = 50
 FUSION = 60
+# A search that finds nothing by all its words, nor by meaning, takes the
+# records that hold at least this share of them (docs/schema.md: measured).
+SOME_WORDS = 0.5
 TASK_NUMBER = "CASE WHEN n.kind = 'task' THEN task_id(n.id) END AS number"
 NODE_METADATA = f"""
     n.id, n.kind, n.title, n.trust::text AS trust,
@@ -2758,6 +2761,11 @@ def matching(query, text, parse=brain_query.parse):
     return clauses, params, words
 
 
+# The start of a record's body where it holds the query q.
+HEADLINE = ("CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
+            " 'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet")
+
+
 def found_columns(mcp=False):
     return (f"n.id, n.kind, n.title, {MCP_TAGS + ', n.revision' if mcp else 'n.tags'}, n.trust::text AS trust,"
             f" n.updated_at, {TASK_NUMBER}")
@@ -2789,18 +2797,53 @@ def near_rows(cur, nearest, ids, mcp=False):
     return rows
 
 
+def holding(cur, words, clauses, params, limit, mcp=False):
+    """The records that hold WORDS, a full-text query, best first."""
+    cur.execute(
+        f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank, {HEADLINE}"
+        " FROM node n, websearch_to_tsquery('english', %s) q"
+        f" WHERE {' AND '.join(clauses)}"
+        " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
+        (words, *params, limit),
+    )
+    return cur.fetchall()
+
+
+def holding_some(cur, words, clauses, params, limit, mcp=False):
+    """The records that hold SOME_WORDS of WORDS (a list), among those
+    CLAUSES admit: those that hold more of them first. Words that a full-text
+    search passes over (the, how) do not count, and the forms of one word
+    count once."""
+    cur.execute("SELECT array_agg(DISTINCT q::text) AS asked FROM unnest(%s::text[]) word,"
+                " websearch_to_tsquery('english', word) q WHERE numnode(q) > 0", (words,))
+    asked = cur.fetchone()["asked"] or []
+    if len(asked) < 3:
+        return []  # one word of two says too little
+    cur.execute(
+        f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank, {HEADLINE}"
+        " FROM node n, CAST(%s AS tsquery) q, LATERAL"
+        "  (SELECT count(*) AS words FROM unnest(%s::tsquery[]) word WHERE n.search @@ word) held"
+        f" WHERE n.search @@ q AND held.words >= %s AND {' AND '.join(clauses)}"
+        " ORDER BY held.words DESC, rank DESC, n.updated_at DESC, n.id LIMIT %s",
+        (" | ".join(f"({q})" for q in asked), asked, SOME_WORDS * len(asked), *params, limit),
+    )
+    return cur.fetchall()
+
+
 def search(cur, caller, query, body, *, mcp=False):
     """GET /v1/search: by words and by meaning, or by one of them (`by`). A
     record that holds the words is never left out for one that is only near
     in meaning: those take the room that is left. The order is that of both
-    rankings together, by reciprocal rank fusion."""
+    rankings together, by reciprocal rank fusion. When there are neither,
+    records that hold some of the words stand in."""
     by, text, limit = query.get("by", ["both"])[0], query.get("q", [""])[0], limit_param(query)
     if by not in ("both", "words", "meaning"):
         raise Fail(400, "by must be both, words or meaning")
+    text = brain_query.prose(text)
     clauses, params, words = matching(query, text)
-    rows, nearest, state = [], {}, "none" if MEANING else "off"
+    near_clauses, near_params, asked = matching(query, text, brain_query.parse_meaning)
+    rows, held, nearest, state = [], "words", {}, "none" if MEANING else "off"
     if by != "words":
-        near_clauses, near_params, asked = matching(query, text, brain_query.parse_meaning)
         if by == "meaning" and not asked:
             raise Fail(400, "a search by meaning needs words to look for the meaning of")
         if by == "meaning" and not MEANING:
@@ -2814,17 +2857,11 @@ def search(cur, caller, query, body, *, mcp=False):
                     raise Fail(503, f"search by meaning is unavailable ({error}); search by words works") from None
                 state = "unavailable"
     if by != "meaning":
-        cur.execute(
-            f"SELECT {found_columns(mcp)}, ts_rank_cd(n.search, q) AS rank,"
-            " CASE WHEN numnode(q) > 0 THEN ts_headline('english', left(coalesce(n.body, ''), 20000), q,"
-            "   'MaxFragments=2, MaxWords=18, MinWords=6, StartSel=«, StopSel=»') END AS snippet"
-            " FROM node n, websearch_to_tsquery('english', %s) q"
-            f" WHERE {' AND '.join(clauses)}"
-            " ORDER BY rank DESC, n.updated_at DESC, n.id LIMIT %s",
-            (words, *params, limit),
-        )
-        rows = cur.fetchall()
-    found = {row["id"]: {**row, "by": "words"} for row in rows}
+        rows = holding(cur, words, clauses, params, limit, mcp)
+        if not rows and not nearest and asked:
+            rows = holding_some(cur, brain_query.loose(text), near_clauses, near_params, limit, mcp)
+            held = "some words"
+    found = {row["id"]: {**row, "by": held} for row in rows}
     more = list(islice((nid for nid in nearest if nid not in found), limit - len(found)))
     if more:
         rest = near_rows(cur, nearest, more, mcp)
@@ -4182,7 +4219,8 @@ def mcp_tools(caller):
                 "query": {"type": "string", "description": QUERY_HELP},
                 "kind": {"type": "string", "enum": sorted({*WRITABLE_KINDS, "person", "agent", "session", "summary"})},
                 "by": {"type": "string", "enum": ["both", "words", "meaning"], "default": "both",
-                       "description": "words: only records that hold them. meaning: only nearness in meaning."},
+                       "description": "words: only records that hold them, or, when none holds all, half of three or more. "
+                       "meaning: only nearness in meaning."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": 10},
             }},
             "annotations": {"title": "Search brain", **read_only},

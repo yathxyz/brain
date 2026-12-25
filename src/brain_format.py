@@ -51,7 +51,7 @@ def results(nodes):
 
 
 def result(node):
-    found = "  [by meaning]" if node.get("by") == "meaning" else ""
+    found = {"meaning": "  [by meaning]", "some words": "  [some of the words]"}.get(node.get("by"), "")
     line = (f"{record_ref(node)}  {node['kind']:<9} "
             f"{mark(node)}{node.get('title') or '(untitled)'}{tag_list(node)}{found}" + warning(node))
     return line + "\n    " + " ".join(node["snippet"].split()) if node.get("snippet") else line

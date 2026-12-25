@@ -18,7 +18,8 @@ not one of the prefixes above (e.g. 10:30) is a word like any other.
 parse() turns a query into a WHERE clause over `node n`. A pure function,
 shared by search, the task list and retagging, so all three match the same
 records. parse_meaning() reads the same query for a search by meaning, which
-has the loose words rank and keeps all else exact.
+has the loose words rank and keeps all else exact. For search alone, prose()
+reads plain words that are no query.
 """
 
 import re
@@ -120,7 +121,7 @@ class Parser:
         self.by_meaning = by_meaning
         self.negated = 0
         self.asked = []
-        self.loose = False
+        self.loose = []
 
     def peek(self):
         return self.tokens[self.at] if self.at < len(self.tokens) else None
@@ -136,7 +137,7 @@ class Parser:
         if self.by_meaning and not self.negated:
             self.asked += [token.strip('"') for token in run if not token.startswith("-")]
             exact = [token for token in run if token[0] in '"-']
-            self.loose = self.loose or len(exact) < len(run)
+            self.loose += [token for token in run if token[0] not in '"-']
             if not exact:
                 return "true"
             run = exact
@@ -256,3 +257,23 @@ def parse_meaning(text):
     words are what to look for the meaning of, '' when no word is loose."""
     parser, clause, _ = _parsed(text, True)
     return clause, parser.params, " ".join(parser.asked) if parser.loose else "", parser.kinds
+
+
+def loose(text):
+    """The loose words of a query that can be read: those parse_meaning leaves out of its clause."""
+    return _parsed(text, True)[0].loose
+
+
+def prose(text):
+    """TEXT as a search reads it. Three or more plain words that are no query,
+    because an `or` or a `not` among them joins nothing ("is it worth it or
+    not"), are a sentence: they are read without those. A query that says more
+    than words is never bent, so that what it keeps exact stays so."""
+    try:
+        _parsed(text, False)
+    except Invalid:
+        words = tokens(text) if isinstance(text, str) else []
+        plain = [word for word in words if not operator(word)]
+        if len(plain) > 2 and not any(word[0] in '()"-*' or prefixed(word) for word in words):
+            return " ".join(plain)
+    return text
