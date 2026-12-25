@@ -148,7 +148,7 @@ def node(record, history=(), body_limit=None):
             lines.append("  content   text in this record")
         else:
             lines.append("  content   metadata only; no known location for the original")
-    page = record["props"].get("page") if record["kind"] == "note" and record["props"] else None
+    page = record["props"].get("page") if record["kind"] in ("note", "artifact") and record["props"] else None
     if isinstance(page, dict) and page.get("format") == "html":
         source = page.get("source")
         lines.append(f"  page      HTML, {page['size']} bytes" + (f", from {source['provider']}" if source else "")
@@ -532,11 +532,13 @@ def task_order(task):
 
 
 def catchup(out, zone=None):
-    """What is new to the owner: the closing records of finished agents first, then by day, a line a record."""
+    """What is new to the owner: the closing records of finished agents first, then pages and builds, then by day,
+    a line a record."""
     finished = [c for c in out["changes"] if "acknowledged" in c["node"]]
     days = {}
     for change in out["changes"]:
-        if "acknowledged" not in change["node"]:
+        grouped = "artifacts" in out and change["node"]["kind"] == "artifact" and change["op"] != "deleted"
+        if "acknowledged" not in change["node"] and not grouped:
             day = f"{local(change['at'], zone):%Y-%m-%d}"
             days.setdefault(day, {}).setdefault(change["node"]["id"], []).append(change)
     lines = []
@@ -548,6 +550,9 @@ def catchup(out, zone=None):
                          f"{node['title'] or '(untitled)'}{by(change)}")
             if node["excerpt"]:
                 lines.append("      " + shortened(node["excerpt"], 200))
+    if out.get("artifacts"):
+        lines.append("pages and builds")
+        lines += [artifact(entry, zone) for entry in out["artifacts"]]
     for day, records in days.items():
         lines.append(day)
         for changes in records.values():
@@ -557,6 +562,35 @@ def catchup(out, zone=None):
             lines.append(f"  {local(newest['at'], zone):%H:%M}  {', '.join(did):<16} {newest['node']['kind']:<9} "
                          f"{record_ref(newest['node'])}  {newest['node']['title'] or '(untitled)'}{by(newest)}")
     return "\n".join(lines) or "nothing new"
+
+
+STATES = {"waits": "waits for the owner", "current": "current", "outdated": "out of date", "unjudged": "not judged",
+          "replaced": "replaced", "parked": "parked"}
+
+
+def artifact(entry, zone=None):
+    """A page, film or build: what is new of it, its state and why, and where to open it."""
+    place, why = entry["open"], entry["question"] if entry["state"] == "waits" else entry["why"]
+    where = place.get("url") or (f"{place['host']}:{place['path']}" if "path" in place else
+                                 f"held in brain: {short_id(entry['id'])}")
+    # Why it is replaced says so itself.
+    state = why if entry["state"] == "replaced" else STATES[entry["state"]] + (f": {why}" if why else "")
+    lines = [f"  {local(entry['changed_at'], zone):%Y-%m-%d}  {short_id(entry['id'])}  "
+             + (f"{entry['news']}: " if entry["news"] else "") + entry["title"]
+             + (f"  ({entry['project']})" if entry["project"] else ""), f"      {state}"]
+    if entry["remark"]:
+        lines.append(f"      {entry['remark']}")
+    return "\n".join([*lines, f"      {where}"])
+
+
+def artifacts(out, folded=True, zone=None):
+    """The list of artifacts in its order; FOLDED, the replaced and the parked are only counted."""
+    shown = [entry for entry in out["results"] if not folded or entry["state"] not in ("replaced", "parked")]
+    lines = [artifact(entry, zone) for entry in shown]
+    away = [f"{out['counts'][state]} {STATES[state]}" for state in ("replaced", "parked") if out["counts"][state]]
+    if folded and away:
+        lines.append(f"{' and '.join(away)}: brain artifacts --all")
+    return "\n".join(lines) or "no pages or builds"
 
 
 def local(at, zone=None):

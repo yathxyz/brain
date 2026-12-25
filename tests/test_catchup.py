@@ -398,9 +398,9 @@ def test_who_may_acknowledge_and_what(api):
         for other in (note, task, gone, unknown):
             refused = ack(api, other, token)
             assert refused.status == 404
-            assert refused.json()["error"] == f"no closing record {other['id']} within your clearance"
+            assert refused.json()["error"] == f"no record to acknowledge {other['id']} within your clearance"
     # Hidden from the token: refused as one that does not exist.
-    assert ack(api, hidden, "acknowledge").json()["error"] == f"no closing record {hidden['id']} within your clearance"
+    assert ack(api, hidden, "acknowledge").json()["error"] == f"no record to acknowledge {hidden['id']} within your clearance"
     done = ack(api, record, "acknowledge")
     assert done.status == 200 and done.json().keys() == {"id", "at"}
     assert ack(api, record, more=1).status == 400
@@ -410,7 +410,7 @@ def test_an_acknowledging_token_is_refused_on_every_other_route(api):
     """Walk the route table, so a route added later is refused by default."""
     some = make(api, word(), tags=[CLOSING])
     for method, template, _, handler in brain_server.ROUTES:
-        if handler is brain_server.acknowledge:
+        if handler in (brain_server.acknowledge, brain_server.answer_artifact):
             continue
         reply = api(method, template.replace("{ref}", some["id"]), token="acknowledge",
                     body={} if method in ("POST", "PATCH") else None)

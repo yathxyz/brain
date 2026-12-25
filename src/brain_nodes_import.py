@@ -14,7 +14,7 @@ import re
 import sys
 import time
 
-from brain_location import valid_host, valid_path
+from brain_location import one_spelling, valid_host, valid_path
 
 CSL_TYPES = {
     "article": "article-journal", "video": "motion_picture", "book": "book", "webpage": "webpage",
@@ -80,7 +80,7 @@ def csl(ref):
 
 def identifiers(nodes_id, refs, url):
     """Keys unique to one work. ISSNs and ISBNs are shared (a journal, a book's chapters): props only."""
-    out = [{"scheme": "nodes-id", "value": nodes_id}] + ([{"scheme": "url", "value": url}] if url else [])
+    out = [{"scheme": "nodes-id", "value": nodes_id}] + ([{"scheme": "url", "value": one_spelling(url)}] if url else [])
     for scheme, kind in (("citekey", "cite"), ("zotero-key", "zotero")):
         out += [{"scheme": scheme, "value": v} for v in refs.get(kind, [])]
     out += [{"scheme": "doi", "value": v.lower()} for v in refs.get("doi", [])]

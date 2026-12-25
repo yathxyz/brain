@@ -115,8 +115,9 @@
           type = lib.types.bool;
           default = false;
           description = ''
-            Whether the token only acknowledges the closing records of
-            finished agents: good for POST /v1/catchup/acknowledged and
+            Whether the token is only for the owner's buttons on what agents
+            finished: closing records read, pages and builds seen or answered
+            (POST /v1/catchup/acknowledged and /v1/artifacts/answered), and
             nothing else, no reading included. It needs owner trust.
           '';
         };

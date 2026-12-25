@@ -86,7 +86,9 @@ VISIBLE = {
                          f" JOIN {SEEN} s ON s.id = e.src JOIN {SEEN} d ON d.id = e.dst"
                          " WHERE NOT c.endpoint_tags && %(veil)s::text[]",
     "reviews": f"SELECT r::text AS x FROM review r JOIN {SEEN} n ON n.id = r.card_id",
-    "acknowledged": f"SELECT a::text AS x FROM acknowledged a JOIN {SEEN} n ON n.id = a.node_id",
+    # An artifact is seen up to a change, which in A may be a hidden one. No answer gives it.
+    "acknowledged": "SELECT (to_jsonb(a) - CASE WHEN n.kind = 'artifact' THEN 'digest' ELSE '' END)::text AS x"
+                    f" FROM acknowledged a JOIN {SEEN} n ON n.id = a.node_id",
 }
 
 
@@ -348,7 +350,7 @@ SECRET = "zebra quokka narwhal".split()  # In hidden records only.
 TAGS = "home week49 bio deck project closing-record Straße".split()
 ODD = ("", "0", "-1", "99999999999999999999", "x", "%", "null", "a b", "ü", "2026-13-45", "*", "now", "true", "1e3")
 ZONES = ("UTC", "Europe/Dublin", "Asia/Tokyo", "Nowhere/None")
-KINDS = "note task memory reference file flashcard session message line person agent process".split()
+KINDS = "artifact note task memory reference file flashcard session message line person agent process".split()
 STATES = "todo next waiting hold someday done cancelled".split()
 RECUR = ("+1w", "++1d", ".+2d", "+3h", "tue,thu", "dates:2026-12-01,2026-12-03,2026-12-08")
 DAV = ('<d:{0} xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">'
@@ -541,8 +543,8 @@ class Run:
             others = [tag for tag in TOKENS[token]["clearance"] if tag not in self.veil and tag != "log"]
             tags.append(rng.choice(others or ["home"]))
         kind = rng.choice("note note note html task task task reference file flashcard flashcard memory memory journal "
-                          "session zotero batch mcp".split())
-        if other and kind in ("html", "session", "zotero", "batch", "mcp"):
+                          "session zotero batch mcp artifact artifact artifact".split())
+        if other and kind in ("html", "session", "zotero", "batch", "mcp", "artifact"):
             kind = "note"
         visible = None if side == "a" else False
         names = [self.fresh_name(hidden=hidden)] if rng.random() < .4 else []
@@ -612,6 +614,13 @@ class Run:
             node = {"client_id": f"{'hid' if hidden else 'vis'}-{self.names}", "operations": [
                 {"op": "add", "title": f"{self.title(hidden)} {i}", "tags": tags, **self.task_fields()}
                 for i in range(rng.randint(1, 3))]}
+        elif kind == "artifact":
+            self.names += 1
+            path, node = "/v1/artifacts", {
+                "url": f"https://{'hid' if hidden else 'vis'}.example.org/{self.names}", "title": node["title"],
+                "tags": tags, "about": self.words(hidden, 9), "version": "1", **self.artifact_fields(hidden)}
+            if rng.random() < .5 and (row := self.pick("artifact", hidden=visible)):
+                node["replaces"] = [row["id"]]
         if kind == "mcp":
             args = {"kind": rng.choice(("note", "memory", "flashcard")), "title": node["title"], "body": self.text(hidden),
                     "tags": tags, "force": True, "links": links,
@@ -626,6 +635,16 @@ class Run:
         if other and answer and answer[0] == 200:
             self.differing[json.loads(answer[2])["id"]] = kind
         return answer
+
+    def artifact_fields(self, hidden=False):
+        """What is told of an artifact; its project may be a hidden one, which must not show."""
+        rng = self.rng
+        names = [name.partition(":")[2] for row in self.look() for name in row["names"] if name.startswith("project:")]
+        fields = {"project": rng.choice(names)} if names and rng.random() < .7 else {}
+        return {**fields, **rng.choice(({}, {}, {"state": "waits", "question": self.words(hidden)}, {"state": "parked"},
+                                        {"state": "outdated", "why": self.words(hidden)}, {"state": "current"},
+                                        {"state": None}, {"version": rng.choice("123")},
+                                        {"moved": {"version": rng.choice("123"), "revision": rng.randint(1, 4)}}))}
 
     def task_fields(self):
         rng, fields = self.rng, {}
@@ -649,6 +668,9 @@ class Run:
         if rng.random() < .3:
             body["expect_revision"] = row["revision"] - (rng.random() < .1)
         ref = rng.choice([row["id"], row["id"], *row["names"]])
+        if row["kind"] == "artifact" and rng.random() < .7:
+            return self.do("POST", "/v1/artifacts", {"id": ref, "about": self.words(hidden, 9),
+                                                     **self.artifact_fields(hidden)}, token=token, side=side)
         if row["kind"] == "task" and rng.random() < .8:
             if rng.random() < .6:
                 body = self.task_fields() or {"state": "done"}
@@ -666,6 +688,9 @@ class Run:
                                       ("goes_ahead_of", {"why": self.words()})))
             return self.do("POST", "/v1/edges", {"src": src["id"], "dst": dst["id"], "type": kind, "props": props},
                            token=token, side=side, headers={"X-Brain-Session": "s-one"})
+        if src["kind"] == dst["kind"] == "artifact" and rng.random() < .8:
+            return self.do("POST", "/v1/edges", {"src": src["id"], "dst": dst["id"], "type": "supersedes"},
+                           token=token, side=side)
         if dst["kind"] == "flashcard":
             return self.do("POST", f"/v1/decks/{src['id']}/cards", {"cards": [dst["id"]]}, token=token, side=side)
         body = {"src": src["id"], "dst": dst["id"], "type": rng.choice(("contains", "links_to", "about", "attached", "cites"))}
@@ -787,9 +812,12 @@ class Run:
             there = self.twins.sql("b", "SELECT max(seq) AS seq FROM change WHERE seq <= %s", (here,))[0]["seq"]
             if there:
                 return self.do("POST", "/v1/catchup/seen", {"cursor": str(here)}, other={"cursor": str(there)})
-        row = self.pick("note", hidden=False)
-        if row and "closing-record" in row["tags"]:
-            return self.do("POST", "/v1/catchup/acknowledged", {"id": row["id"], "cursor": str(self.cursors[-1]["seq"])})
+        row = self.pick("note", "artifact", hidden=False)
+        if row and (row["kind"] == "artifact" or "closing-record" in row["tags"]):
+            here = {"id": row["id"], "cursor": str(self.cursors[-1]["seq"])}
+            if row["kind"] == "artifact" and rng.random() < .4:
+                return self.do("POST", "/v1/artifacts/answered", here)
+            return self.do("POST", "/v1/catchup/acknowledged", here)
         return self.make("owner")
 
     def client_write(self):
@@ -852,7 +880,11 @@ class Run:
                      {"cards": [ref("flashcard")]}, {}),
             lambda: ("POST", "/v1/reviews", {"reviews": [review]}, {}),
             lambda: ("POST", "/v1/catchup/seen", {"cursor": self.cursor()}, {}),
-            lambda: ("POST", "/v1/catchup/acknowledged", {"id": ref("note"), "cursor": self.cursor()}, {}),
+            lambda: ("POST", "/v1/catchup/acknowledged", {"id": ref("note", "artifact"), "cursor": self.cursor()}, {}),
+            lambda: ("POST", "/v1/artifacts/answered", {"id": ref("artifact"), "cursor": self.cursor()}, {}),
+            lambda: ("POST", "/v1/artifacts", {"id": ref("artifact"), **self.artifact_fields()}, {}),
+            lambda: ("POST", "/v1/artifacts", {"id": ref("artifact"), "replaces": [ref("artifact")]}, {}),
+            lambda: ("POST", "/mcp", call("brain_artifact", {"id": ref("artifact"), **self.artifact_fields()}), {}),
             lambda: ("POST", "/v1/log/lines", {"text": self.words()}, {}),
             lambda: ("POST", "/v1/log/redo", {"lo": 0, "hi": 1}, {}),
             lambda: ("POST", "/v1/projection", {"path": "vis/1.org", "notes": []}, {}),
@@ -916,12 +948,16 @@ class Run:
         except ValueError:
             return
         url, query = urlsplit(path), dict(p.split("=", 1) for p in urlsplit(path).query.split("&") if "=" in p)
-        after = answer.get("next_cursor") or (answer.get("cursor") if url.path != "/v1/catchup" else None)
+        after = answer.get("next_cursor") or (answer.get("cursor") if url.path not in ("/v1/catchup", "/v1/artifacts") else None)
         if after and query.get("after") != str(after):
             queue(f"{url.path}?" + "&".join(f"{k}={v}" for k, v in {**query, "after": quote(str(after))}.items()), None)
         if url.path == "/v1/catchup" and answer.get("more"):
             queue(f"{url.path}?" + "&".join(f"{k}={v}" for k, v in {
                 **query, "before": answer["changes"][-1]["cursor"]}.items()), None)
+
+        if url.path == "/v1/artifacts" and answer.get("more"):
+            queue(f"{url.path}?" + "&".join(f"{k}={v}" for k, v in {
+                **query, "offset": int(query.get("offset", 0)) + len(answer["results"])}.items()), None)
 
     def a_read(self, token):
         """(method, path, body, headers) of a request that reads."""
@@ -951,6 +987,8 @@ class Run:
                                     "limit": self.limit()},
             "/v1/catchup": lambda: {"new": "1", "kind": rng.choice(KINDS), "tag": self.a_tag(), "limit": self.limit(),
                                     "before": self.cursor(), "after": self.cursor()},
+            "/v1/artifacts": lambda: {"news": "1", "state": rng.choice(("waits", "current,parked", "replaced")),
+                                      "limit": self.limit()},
             "/v1/log/blocks": dict, "/v1/log/zoom": lambda: {"lo": 0, "hi": rng.choice((1, 3, 7))},
             "/v1/log/recall": lambda: {"q": rng.choice(WORDS + SECRET)},
             "/v1/decks": dict, "/v1/cards": lambda: {"after": ref(), "limit": self.limit()},
@@ -958,7 +996,7 @@ class Run:
             "/v1/due": lambda: {"deck": self.whole(True), "limit": rng.choice((1, 3, 100)), "new": rng.randint(0, 9),
                                 "tz": rng.choice(ZONES)},
         }
-        ways = [*reads, *reads] + ["/v1/search", "/v1/catchup"] * 3
+        ways = [*reads, *reads] + ["/v1/search", "/v1/catchup", "/v1/artifacts"] * 3
         ways += ["node"] * 8 + ["item"] * 3 + ["like"] * 3 + ["html", "deck", "deck"]
         if token in ("laptop", "chatbots", "agents"):
             ways += ["mcp"] * 25 + ["dav"] * 9
@@ -1020,6 +1058,7 @@ class Run:
                              "state": rng.choice(("open", "all")), "tag": self.a_tag(), "query": self.query()}),
             ("brain_changes", {"new": rng.random() < .5, "kind": rng.choice(KINDS), "tag": self.a_tag(), "limit": self.limit(),
                                "before": self.cursor(), "after": self.cursor()}),
+            ("brain_artifacts", {"news": rng.random() < .5, "limit": self.limit()}), ("brain_artifacts", {}),
             ("brain_changes", {"new": True}), ("brain_decks", {}),
             ("brain_due", {"decks": [self.whole(True)], "limit": rng.choice((1, 3, 100)), "new": rng.randint(0, 9),
                            "tz": rng.choice(ZONES)}),
