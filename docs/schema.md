@@ -82,8 +82,9 @@ Decisions taken:
    summary (`live_id`), NULL while it is due. The line that completes a
    block adds its row, the migration added those of the lines before it,
    and a redo bumps the generation and clears `live_id`. Its rows are
-   under row-level security like the lines they cover: a row is seen only
-   where line `lo` is. The migration stops on any `block:` identifier a
+   under row-level security like the lines they cover: a row is seen by
+   whoever is cleared for `log`, the tag every line carries (migration
+   021). The migration stops on any `block:` identifier a
    writer gave a record before it.
 6. **A deck is an edge, a review a row** (migration 014). A deck is any
    record with a live `contains` edge to a flashcard, so a card is in as
