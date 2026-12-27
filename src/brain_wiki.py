@@ -172,8 +172,11 @@ MARKDOWN.validateLink = lambda url: True
 
 
 def excerpt(text):
-    """A piece of a Markdown text without the addresses of its links and the
-    marks of its headings; the piece may begin or end within a link."""
+    """A piece of a Markdown text without the addresses of its links, the marks
+    of its headings and strong words and the bars of its tables; the piece may
+    begin or end within a link."""
+    text = re.sub(r"\*\*|(?:^|(?<=\s))\|(?:[\s:|-]*\|)?(?=\s|$)", "", text)
+    text = re.sub(r"^([^\[\]]*)\]\([^()\s]*\)", r"\1", text)
     text = re.sub(r"!?\[([^\[\]]*)\]\([^()\s]*\)?", r"\1", text)
     text = re.sub(r"(^|\s)(?:brain:)?[0-9a-f-]{8,36}\)\s?", r"\1", text)
     return re.sub(r"(^|\s)#{1,6}\s", r"\1", re.sub(r"!?\[([^\[\]]{2,}?)(?= \.\.\. |$)", r"\1", text))
@@ -457,7 +460,8 @@ class Wiki:
                     found.setdefault(row["id"], (row, set()))[1].update({row["rel"].replace("_", " ")} - {"links to", "linked from"})
             groups = []
             for kind, plural in KINDS.items():
-                lines = [f"<li>{self.link(row)} <small>{e(', '.join(sorted(rels) + sorted({*row['tags']} - {*tags})))}</small></li>"
+                lines = [f"<li>{e(', '.join(sorted(rels)).capitalize() + ': ') if rels else ''}{self.link(row)}"
+                         f" <small>{e(', '.join(sorted({*row['tags']} - {*tags})))}</small></li>"
                          for row, rels in found.values() if row["kind"] == kind]
                 if lines:
                     groups.append(f'<dt>{plural}</dt><dd><ul class="list">{"".join(lines)}</ul></dd>')

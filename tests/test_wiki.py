@@ -107,7 +107,7 @@ def test_a_note_says_things_of_itself_and_its_neighbours_show_their_tags(wiki, b
     page = wiki.ask(f"/r/{trial['id']}").text
     assert "<dt>Expected</dt><dd>&lt;b&gt;again</dd>" in page and "<dt>Minutes</dt><dd>2.5</dd>" in page
     assert "unnamed" not in page and "Numbers" not in page and "Feel" not in page
-    assert "Marsh trial</a> <small>tried in, again-yes</small>" in wiki.ask(f"/r/{loop['id']}").text
+    assert "Tried in: <a href=\"/r/" + trial["id"] + "\">Marsh trial</a> <small>again-yes</small>" in wiki.ask(f"/r/{loop['id']}").text
 
 
 def test_task_reference_memory_and_card(wiki, add):
@@ -146,6 +146,8 @@ def test_an_excerpt_shows_no_addresses(wiki):
     assert brain_wiki.excerpt(f"begin with [the «watering»](brain:{one}). ## Areas - Drip «watering» ... {one}) - "
                                 f"[How long](brain:{one[:20]}") == "begin with the «watering». Areas - Drip «watering» ... - How long"
     assert brain_wiki.excerpt("every day ([Moreau") == "every day (Moreau"
+    assert brain_wiki.excerpt("step back](craft:peek). **In the marsh.** [x](y:z)") == "step back. In the marsh. x"
+    assert brain_wiki.excerpt("| Height | 42 | a|b |").split() == ["Height", "42", "a|b"]
     assert brain_wiki.excerpt("- [x] shut [ ] open a[1] (b)") == "- [x] shut [ ] open a[1] (b)"
 
 
