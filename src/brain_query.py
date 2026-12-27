@@ -109,9 +109,8 @@ def occurrence_bounds(value):
 
 
 def prefixed(token):
-    prefix, colon, value = token.partition(":")
-    prefix = prefix.lower()
-    return bool(colon and prefix in PREFIXES and (value or prefix in ("date", "link")))
+    prefix, colon, _ = token.partition(":")
+    return bool(colon and prefix.lower() in PREFIXES)
 
 
 def operator(token):
@@ -304,7 +303,7 @@ class Parser:
         if '"' in value:
             value = value[1:-1] if re.fullmatch(r'"[^"]+"', value) else ""
         if not value:
-            raise Invalid(f"{prefix}: takes one word, without quotes")
+            raise Invalid(f'{prefix}: takes one word, without quotes; "{prefix}:" in quotes finds the text itself')
         if prefix == "tag":
             self.params.append([fold(value)])
             return "n.tags @> %s::text[]", ""

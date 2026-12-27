@@ -40,7 +40,9 @@ def test_a_link_without_a_name_is_refused_and_not_searched_as_a_word(pool):
     for q in ("link:", "-link:", "a or -link:", 'link:"tried in"'):
         with pytest.raises(brain_query.Invalid):
             brain_query.parse(q)
-    assert pool("POST", "/v1/tag", body={"query": "-link:", "add": ["x"], "dry_run": True}).status == 400
+    for name in brain_query.PREFIXES:
+        assert pool("POST", "/v1/tag", body={"query": f"-{name}:", "add": ["t-all"]}).status == 400
+    assert not titles(pool, "tag:t-all")
 
 
 def test_a_token_for_tasks_does_not_learn_of_links(pool):
