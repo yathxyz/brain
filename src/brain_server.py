@@ -2961,7 +2961,7 @@ def filters(query, clauses, params):
 
 
 def check_relations(cur, names):
-    """Refuse a kind of link that does not exist: `-link:tryed_in` would else find every record."""
+    """Refuse a kind of link that does not exist: `-link:abuot` would else find every record."""
     if not names:
         return
     cur.execute("SELECT replace(name, ' ', '_') AS name FROM (SELECT name FROM edge_type UNION SELECT inverse FROM edge_type"
@@ -4737,8 +4737,7 @@ MCP_TASK_COLUMNS = (NODE_METADATA + f", {MCP_TAGS}, jsonb_build_object("
                     " CASE WHEN length(n.props->>'waiting_on') > 1024 THEN '[use brain_read_field field=props]'"
                     " ELSE n.props->>'waiting_on' END) AS props")
 WRITABLE_KINDS = ["memory", "note", "task", "reference", "flashcard", "file"]
-LINK_TYPES = ["about", "cites", "links_to", "contains", "attached", "supersedes", "similar_to", "waits_for",
-              "needs", "goes_with", "fights_with", "uses", "trial_of", "after", "supported_by", "contradicted_by"]
+LINK_TYPES = ["about", "cites", "links_to", "contains", "attached", "supersedes", "similar_to", "waits_for"]
 # The tags that hide a record, each with who sees one (make_server sets it).
 HIDING = {}
 QUERY_HELP = ("Words to find; \"quoted phrases\" and -exclusions work. tag:x finds what carries the tag x and "
@@ -4949,8 +4948,7 @@ def mcp_tools(caller):
             "description": "Connect two records: SRC TYPE DST. about: SRC is about DST. "
             "cites, links_to, contains (DST is part of SRC), supersedes (SRC replaces DST, which "
             "stays for history), similar_to, waits_for (task SRC may not start before task DST is done; "
-            "only the owner can end that). Between pages of a collection: needs, goes_with, fights_with, uses, "
-            "trial_of, after, supported_by, contradicted_by (DST is evidence against SRC). For media: FILE attached PARENT (a note or reference).",
+            "only the owner can end that). For media: FILE attached PARENT (a note or reference).",
             "inputSchema": {"type": "object", "required": ["src", "type", "dst"], "properties": {
                 "src": ref, "type": {"type": "string", "enum": LINK_TYPES}, "dst": ref, "key": edge_key,
             }},

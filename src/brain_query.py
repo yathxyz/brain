@@ -4,7 +4,7 @@
   tag:x                    records that carry the tag x
   kind:task                records of that kind
   task:20261201-151207      one task by ID (or by its old numeric alias)
-  link:tried_in            records with a link that reads so from their side (brain kinds lists them)
+  link:cited_by            records with a link that reads so from their side (brain kinds lists them)
   date:YYYY-MM-DD          UTC occurrence day (or YYYY-MM-DD..YYYY-MM-DD, inclusive)
   a b, a and b             both
   a or b                   either
@@ -354,7 +354,7 @@ def parse_meaning(text):
 
 
 def relation(name):
-    """How a link reads from one side, as it is written in a query: tried_in for "tried in"."""
+    """How a link reads from one side, as it is written in a query: cited_by for "cited by"."""
     return name.strip().lower().replace(" ", "_").replace("-", "_")
 
 

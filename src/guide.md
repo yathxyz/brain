@@ -280,8 +280,8 @@ find what to link and what is there twice:
     brain search growth cone              both words, stemmed and ranked
     brain search '"growth cone" -dish'    a phrase, and not a word
     brain search tag:home kind:task       tagged home, and a task
-    brain search tag:loop not link:tried_in   tagged loop, and nothing is linked as a trial of it
-    brain search tag:loop --links tried_in    under each, its trials with their tags
+    brain search tag:paper not link:cited_by  tagged paper, and nothing is linked as citing it
+    brain search tag:paper --links cited_by   under each, what cites it, with its tags
     brain search date:2026-12-10..2026-12-12  an occurrence on any of those UTC days
     brain search tag:a or tag:b           either; `and` binds tighter
     brain search not tag:done '(' x or y ')'

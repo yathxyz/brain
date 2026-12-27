@@ -397,7 +397,7 @@ The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
 | `tag:home` | records that carry the tag |
 | `kind:task` | records of that kind |
 | `task:20261201-151207` | one task by its time ID or old numeric alias |
-| `link:tried_in`, `-link:supported_by` | records with a link that reads so from their side, or with none; `/v1/kinds` lists how links read, `_` for a blank, and any other name is refused (400); a token for tasks cannot ask (403) |
+| `link:cited_by`, `-link:part_of` | records with a link that reads so from their side, or with none; `/v1/kinds` lists how links read, `_` for a blank, and any other name is refused (400); a token for tasks cannot ask (403) |
 | `date:2026-12-10`, `date:2026-12-10..2026-12-13` | `occurred_at` on a UTC day or inclusive range of UTC days |
 | `a b`, `a and b` | both |
 | `a or b` | either; `and` binds tighter |
@@ -419,7 +419,7 @@ words a `not` after a helping verb (`the server does not boot`) excludes nothing
 ranked by the words outside any `not`, then newest first. Messages, and
 the memory log's lines and summaries (§13), are left out unless the query
 asks for a kind (`-kind:task` asks for none).
-`links=tried_in,uses` on `/v1/search` gives each result `links`: where those of its links lead
+`links=cited_by,about` on `/v1/search` gives each result `links`: where those of its links lead
 (`rel`, `id`, `kind`, `title`, `tags`).
 Date operands require exactly `YYYY-MM-DD` in ASCII and a real Gregorian
 date. No open ends, reversed ranges, times or relative dates. The end
