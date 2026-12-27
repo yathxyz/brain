@@ -36,6 +36,22 @@ def test_a_kind_of_link_that_is_none_is_refused_everywhere(pool):
     assert pool("POST", "/v1/tag", body={"query": "-link:tryed_in", "add": ["x"], "dry_run": True}).status == 400
 
 
+def test_a_link_without_a_name_is_refused_and_not_searched_as_a_word(pool):
+    for q in ("link:", "-link:", "a or -link:", 'link:"tried in"'):
+        with pytest.raises(brain_query.Invalid):
+            brain_query.parse(q)
+    assert pool("POST", "/v1/tag", body={"query": "-link:", "add": ["x"], "dry_run": True}).status == 400
+
+
+def test_a_token_for_tasks_does_not_learn_of_links(pool):
+    task = pool.ok("POST", "/v1/nodes", body={"kind": "task", "title": "linksearch task"})["id"]
+    pool.ok("POST", "/v1/edges", body={"src": task, "type": "uses", "dst": pool.ids["loop one"]})
+    assert [t["id"] for t in pool.ok("GET", "/v1/tasks?q=link:uses")["tasks"]] == [task]
+    for q in ("link:uses", "not%20link:uses"):
+        assert pool("GET", f"/v1/tasks?q={q}", token="tasks").status == 403
+    assert pool("GET", "/v1/tasks?q=linksearch", token="tasks").status == 200
+
+
 def test_results_say_where_the_asked_links_lead(pool):
     one, two = sorted(titles(pool, "tag:t-loop", links="tried_in"), key=lambda r: r["title"])
     assert [(l["rel"], l["title"], l["tags"]) for l in one["links"]] == [("tried in", "linksearch trial", ["again-yes", "t-trial"])]

@@ -4000,7 +4000,10 @@ def list_tasks(cur, caller, query, body, *, columns=NODE_COLUMNS):
             clause, params, _, _ = brain_query.parse(text)
         except brain_query.Invalid as error:
             raise Fail(400, f"query: {error}") from None
-        check_relations(cur, brain_query.links(text))
+        asked = brain_query.links(text)
+        if asked and caller.tasks:
+            raise Fail(403, "this token is for tasks: a link may lead to another kind of record, so it cannot ask for one")
+        check_relations(cur, asked)
         clauses.append(clause)
     filters({k: v for k, v in query.items() if k != "kind"}, clauses, params)
     task_filters(query, clauses, params)

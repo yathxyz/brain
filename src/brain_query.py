@@ -111,7 +111,7 @@ def occurrence_bounds(value):
 def prefixed(token):
     prefix, colon, value = token.partition(":")
     prefix = prefix.lower()
-    return bool(colon and prefix in PREFIXES and (value or prefix == "date"))
+    return bool(colon and prefix in PREFIXES and (value or prefix in ("date", "link")))
 
 
 def operator(token):

@@ -397,7 +397,7 @@ The search language (`q` of `/v1/search` and `/v1/tasks`, `query` of
 | `tag:home` | records that carry the tag |
 | `kind:task` | records of that kind |
 | `task:20261201-151207` | one task by its time ID or old numeric alias |
-| `link:tried_in`, `-link:supported_by` | records with a link that reads so from their side, or with none; `/v1/kinds` lists how links read, `_` for a blank, and any other name is refused (400) |
+| `link:tried_in`, `-link:supported_by` | records with a link that reads so from their side, or with none; `/v1/kinds` lists how links read, `_` for a blank, and any other name is refused (400); a token for tasks cannot ask (403) |
 | `date:2026-12-10`, `date:2026-12-10..2026-12-13` | `occurred_at` on a UTC day or inclusive range of UTC days |
 | `a b`, `a and b` | both |
 | `a or b` | either; `and` binds tighter |
