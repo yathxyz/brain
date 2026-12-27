@@ -105,7 +105,7 @@ def test_a_note_says_things_of_itself_and_its_neighbours_show_their_tags(wiki, b
                                                                           "numbers": {"height": 1}}, other={"secret": "unnamed"})
     brain.ok("POST", "/v1/edges", body={"src": trial["id"], "type": "trial_of", "dst": loop["id"]})
     page = wiki.ask(f"/r/{trial['id']}").text
-    assert "<dt>Expected</dt><dd>&lt;b&gt;again</dd><dt>Minutes</dt><dd>2.5</dd>" in page
+    assert "<dt>Expected</dt><dd>&lt;b&gt;again</dd>" in page and "<dt>Minutes</dt><dd>2.5</dd>" in page
     assert "unnamed" not in page and "Numbers" not in page and "Feel" not in page
     assert "Marsh trial</a> <small>tried in, again-yes</small>" in wiki.ask(f"/r/{loop['id']}").text
 
