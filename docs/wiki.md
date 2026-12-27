@@ -25,6 +25,11 @@ own but the copy below. Its pages have no script.
 one address, `task:NUMBER` for a task and the id for the rest. A record that
 the wiki may not see is answered exactly as one that is not there.
 
+A note may say things of itself in single words (`expected: again`): the
+plain values under the prop that has the name of one of its tags are shown
+as fields. In the lists of links a record has the tags with it that the page
+itself does not have.
+
 Not shown: sessions and their messages, the memory log, people and agents
 have no page. A record without a title is in no list (`/v1/titles`). brain
 gives at most 500 links with a record, and the page says when it is at that

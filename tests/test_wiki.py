@@ -99,6 +99,17 @@ def test_a_note_with_links_from_both_sides(wiki, brain, add):
     assert wiki.ask(f"/r/{reeds['id']}").headers["Location"] == f"/r/task:{reeds['number']}"
 
 
+def test_a_note_says_things_of_itself_and_its_neighbours_show_their_tags(wiki, brain, add):
+    loop = add("note", "Marsh loop", tags=["marsh"])
+    trial = add("note", "Marsh trial", tags=["marsh", "again-yes"], marsh={"expected": "<b>again", "minutes": 2.5, "feel": True,
+                                                                          "numbers": {"height": 1}}, other={"secret": "unnamed"})
+    brain.ok("POST", "/v1/edges", body={"src": trial["id"], "type": "trial_of", "dst": loop["id"]})
+    page = wiki.ask(f"/r/{trial['id']}").text
+    assert "<dt>Expected</dt><dd>&lt;b&gt;again</dd><dt>Minutes</dt><dd>2.5</dd>" in page
+    assert "unnamed" not in page and "Numbers" not in page and "Feel" not in page
+    assert "Marsh trial</a> <small>tried in, again-yes</small>" in wiki.ask(f"/r/{loop['id']}").text
+
+
 def test_task_reference_memory_and_card(wiki, add):
     task = add("task", "Oil the hinge", state="todo", due="2027-03-04", priority="A")
     assert re.search(r"State.*todo.*Due.*4 March 2027.*Priority.*A", main(wiki.ask(f"/r/task:{task['number']}")), re.DOTALL)

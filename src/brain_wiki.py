@@ -416,7 +416,8 @@ class Wiki:
                 f' made {self.day(node["created_at"])}.']
         if node["tags"]:
             meta.append("Tags: " + ", ".join(f'<a href="/tag/{quote(tag, safe="")}">{e(tag)}</a>' for tag in node["tags"]))
-        fields = {"task": self.task_fields, "reference": self.reference_fields, "file": self.file_fields}.get(kind)
+        fields = {"task": self.task_fields, "reference": self.reference_fields, "file": self.file_fields,
+                  "note": self.note_fields}.get(kind)
         fields = [f"<dt>{label}</dt><dd>{value}</dd>" for label, value in (fields(node) if fields else []) if value]
         main = [f'<h1>{e(node["title"] or "Untitled")}</h1><p class="meta">{"<br>".join(meta)}</p>']
         if fields:
@@ -440,13 +441,14 @@ class Wiki:
             main += [text.contents(), text.html]
             if kind == "reference" and isinstance(props.get("abstract"), str):
                 main.append(f'<h2>Abstract</h2><p>{e(props["abstract"])}</p>')
-        main.append(self.links(node["links"]))
+        main.append(self.links(node["links"], node["tags"]))
         by = f', last written by {e(node["updated_by_title"])}' if node.get("updated_by_title") else ""
         return self.page(node["title"] or "Untitled", "\n".join(main),
                          foot=f'Record {e(name(node))}, version {node["revision"]}{by}.')
 
-    def links(self, links):
-        """What a record links to and what links to it, by kind, each record once with all that joins them."""
+    def links(self, links, tags):
+        """What a record links to and what links to it, by kind, each record once with all that joins them and
+        the tags it has beyond TAGS, those of the record itself."""
         out = []
         for heading, forward in (("Links from here", True), ("What links here", False)):
             found = {}
@@ -455,7 +457,7 @@ class Wiki:
                     found.setdefault(row["id"], (row, set()))[1].update({row["rel"].replace("_", " ")} - {"links to", "linked from"})
             groups = []
             for kind, plural in KINDS.items():
-                lines = [f"<li>{self.link(row)} <small>{e(', '.join(sorted(rels)))}</small></li>"
+                lines = [f"<li>{self.link(row)} <small>{e(', '.join(sorted(rels) + sorted({*row['tags']} - {*tags})))}</small></li>"
                          for row, rels in found.values() if row["kind"] == kind]
                 if lines:
                     groups.append(f'<dt>{plural}</dt><dd><ul class="list">{"".join(lines)}</ul></dd>')
@@ -464,6 +466,12 @@ class Wiki:
         if len(links) >= LINK_LIMIT:
             out.append(f"<p>These are {LINK_LIMIT} of this record's links; there may be more.</p>")
         return "\n".join(out)
+
+    def note_fields(self, node):
+        """What a note says of itself in single words: the plain values under the prop that has the name of one of its tags."""
+        return [(e(label.replace("_", " ").capitalize()), e(str(value))) for tag in node["tags"]
+                if isinstance(said := node["props"].get(tag), dict)
+                for label, value in said.items() if isinstance(value, (str, int, float)) and not isinstance(value, bool)]
 
     def task_fields(self, node):
         props = node["props"]
