@@ -127,7 +127,7 @@ def plain_words(token):
     words = [word for word in words if word]
     if excluded and words:
         return ["-" + (words[0] if len(words) == 1 and ":" not in words[0] else f'"{" ".join(words)}"')]
-    return words
+    return [f'"{word}"' if prefixed(word) else word for word in words]  # a piece of a word is no filter
 
 
 def tokens(text):

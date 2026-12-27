@@ -81,6 +81,8 @@ def test_a_prefix_without_a_value_is_refused(prefix):
         with pytest.raises(brain_query.Invalid, match="takes one word"):
             brain_query.parse(text)
     assert parse(f'"{prefix}:"')[0] == "TEXT"
+    for text in (f"https://example.org/a?b=1&{prefix}:", f"https://example.org/a?b=1&{prefix}:c"):
+        assert parse(text)[0] == "TEXT"
 
 
 def test_only_a_kind_that_is_asked_for_counts():

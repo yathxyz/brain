@@ -42,6 +42,7 @@ def test_a_link_without_a_name_is_refused_and_not_searched_as_a_word(pool):
             brain_query.parse(q)
     for name in brain_query.PREFIXES:
         assert pool("POST", "/v1/tag", body={"query": f"-{name}:", "add": ["t-all"]}).status == 400
+        assert pool("GET", f"/v1/search?q=not%20{name}:").status == pool("GET", f"/v1/tasks?q=not%20{name}:").status == 400
     assert not titles(pool, "tag:t-all")
 
 
