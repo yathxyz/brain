@@ -318,7 +318,7 @@ def test_a_deployment_on_change_clearance_upgrades_to_time_ids(cluster, service_
                                                                   "018-html-pages.sql", "019-task-waits.sql",
                                                                   "020-catching-up.sql", "021-log-block-clearance.sql",
                                                                   "022-search-names.sql", "023-wait-rule-after-all.sql",
-                                                                  "024-held-files.sql", "025-artifacts.sql"]
+                                                                  "024-held-files.sql", "025-artifacts.sql", "026-pool-links.sql"]
         brain_server.set_context(cur, config, SYSTEM, list(HIDING), "owner", "test")
         cur.execute("SELECT value, node_id FROM identifier WHERE scheme = 'url'")
         held = {r["value"]: r["node_id"] for r in cur.fetchall()}
