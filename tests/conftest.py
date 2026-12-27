@@ -56,6 +56,7 @@ TOKENS = {
                 "reviews": True},
     "acknowledge": {"actor": {"kind": "person", "name": "Yanni"}, "clearance": ["prv"], "trust": "owner",
                     "acknowledge": True},
+    "wiki": {"actor": {"kind": "agent", "name": "wiki@test"}, "clearance": [], "trust": "external", "readOnly": True},
 }
 
 

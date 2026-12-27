@@ -74,12 +74,23 @@ def test_a_quoted_tag_is_that_tag():
             brain_query.parse(text)
 
 
+@pytest.mark.parametrize("prefix", brain_query.PREFIXES)
+def test_a_prefix_without_a_value_is_refused(prefix):
+    """As a word it would exclude next to nothing: `-tag:` would find, and `brain tag` change, nearly every record."""
+    for text in (f"{prefix}:", f"-{prefix}:", f"not {prefix.upper()}:", f"a or -{prefix}:", f"-({prefix}:)"):
+        with pytest.raises(brain_query.Invalid, match="takes one word"):
+            brain_query.parse(text)
+    assert parse(f'"{prefix}:"')[0] == "TEXT"
+    for text in (f"https://example.org/a?b=1&{prefix}:", f"https://example.org/a?b=1&{prefix}:c"):
+        assert parse(text)[0] == "TEXT"
+
+
 def test_only_a_kind_that_is_asked_for_counts():
     assert [parse(text)[3] for text in ("kind:a", "-kind:a", "not not kind:a", "b or kind:a")] == [True, False, True, True]
 
 
 def test_a_colon_that_is_no_prefix_is_a_word():
-    for text in ("10:30", "tag:", "https://example.org/a"):
+    for text in ("10:30", "tags:", "https://example.org/a"):
         quoted = f'"{text}"'  # else full text would take it apart, and a `-` would exclude its first half alone
         assert parse(text) == ("TEXT", [quoted, quoted], quoted, False), text
 

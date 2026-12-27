@@ -4,6 +4,7 @@
   tag:x                    records that carry the tag x
   kind:task                records of that kind
   task:20261201-151207      one task by ID (or by its old numeric alias)
+  link:cited_by            records with a link that reads so from their side (brain kinds lists them)
   date:YYYY-MM-DD          UTC occurrence day (or YYYY-MM-DD..YYYY-MM-DD, inclusive)
   a b, a and b             both
   a or b                   either
@@ -26,7 +27,7 @@ import re
 import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 
-PREFIXES = ("tag", "kind", "task", "date")
+PREFIXES = ("tag", "kind", "task", "date", "link")
 OPERATORS = ("and", "or", "not")
 HELPING = set("am is are was were be been do does did has have had can could may might must shall should will would".split())
 TOKEN = re.compile(r'\(|\)|-(?=\()|-?"[^"]*"'
@@ -108,9 +109,8 @@ def occurrence_bounds(value):
 
 
 def prefixed(token):
-    prefix, colon, value = token.partition(":")
-    prefix = prefix.lower()
-    return bool(colon and prefix in PREFIXES and (value or prefix == "date"))
+    prefix, colon, _ = token.partition(":")
+    return bool(colon and prefix.lower() in PREFIXES)
 
 
 def operator(token):
@@ -127,7 +127,7 @@ def plain_words(token):
     words = [word for word in words if word]
     if excluded and words:
         return ["-" + (words[0] if len(words) == 1 and ":" not in words[0] else f'"{" ".join(words)}"')]
-    return words
+    return [f'"{word}"' if prefixed(word) else word for word in words]  # a piece of a word is no filter
 
 
 def tokens(text):
@@ -176,6 +176,7 @@ class Parser:
         self.asked = []
         self.said, self.others = [], 0  # words handed to full text; leaves of any other sort
         self.loose = []
+        self.links = set()
 
     def peek(self):
         return self.tokens[self.at] if self.at < len(self.tokens) else None
@@ -255,7 +256,7 @@ class Parser:
         flush()
         if not clauses:
             if not self.tokens:
-                raise Invalid("the query is empty: give words, tag:x, kind:x, task:ID, date:YYYY-MM-DD or * for everything")
+                raise Invalid("the query is empty: give words, tag:x, kind:x, link:x, task:ID, date:YYYY-MM-DD or * for everything")
             before = self.tokens[self.at - 1] if self.at else None
             raise Invalid("( ) holds nothing" if before == "(" else "`or` needs something on both sides")
         if len(clauses) == 1:
@@ -302,10 +303,14 @@ class Parser:
         if '"' in value:
             value = value[1:-1] if re.fullmatch(r'"[^"]+"', value) else ""
         if not value:
-            raise Invalid(f"{prefix}: takes one word, without quotes")
+            raise Invalid(f'{prefix}: takes one word, without quotes; "{prefix}:" in quotes finds the text itself')
         if prefix == "tag":
             self.params.append([fold(value)])
             return "n.tags @> %s::text[]", ""
+        if prefix == "link":
+            self.links.add(relation(value))
+            self.params.append(relation(value))
+            return "EXISTS (SELECT FROM neighbor nb WHERE nb.from_id = n.id AND replace(nb.rel, ' ', '_') = %s)", ""
         if prefix == "task":
             self.params.append(value)
             return ("(n.kind = 'task' AND EXISTS (SELECT FROM identifier i"
@@ -346,6 +351,16 @@ def parse_meaning(text):
     words are what to look for the meaning of, '' when no word is loose."""
     parser, clause, _ = _parsed(text, True)
     return clause, parser.params, " ".join(parser.asked) if parser.loose else "", parser.kinds
+
+
+def relation(name):
+    """How a link reads from one side, as it is written in a query: cited_by for "cited by"."""
+    return name.strip().lower().replace(" ", "_").replace("-", "_")
+
+
+def links(text):
+    """The kinds of link a query that can be read asks for."""
+    return _parsed(text, False)[0].links
 
 
 def loose(text):
