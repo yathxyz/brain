@@ -1,0 +1,151 @@
+/* Colours: Modus Operandi and Modus Vivendi Tinted 5.2.0 by Protesilaos Stavrou,
+   under the names they have there. Every text colour has 7:1 or more on --bg-main;
+   on --bg-dim and --bg-yellow-subtle only --fg-main does. */
+:root {
+  color-scheme: light dark;
+  --bg-main: #ffffff;
+  --bg-dim: #f2f2f2;
+  --bg-yellow-subtle: #fff576;  /* search words */
+  --border: #9f9f9f;
+  --fg-main: #000000;
+  --fg-alt: #193668;            /* dates, kinds, captions, h3 */
+  --yellow-faint: #624416;      /* h2 */
+  --blue-warmer: #3548cf;       /* links */
+  --magenta: #721045;           /* visited links */
+  --cyan-cooler: #005f5f;       /* code in a sentence */
+  --red-cooler: #a0132f;        /* overdue */
+}
+@media screen and (prefers-color-scheme: dark) {
+  :root {
+    --bg-main: #0d0e1c;
+    --bg-dim: #1d2235;
+    --bg-yellow-subtle: #4a4000;
+    --border: #61647a;
+    --fg-main: #ffffff;
+    --fg-alt: #c6daff;
+    --yellow-faint: #d2b580;
+    --blue-warmer: #79a8ff;
+    --magenta: #feacd0;
+    --cyan-cooler: #6ae4b9;
+    --red-cooler: #ff7f86;
+  }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  max-width: 43rem;
+  margin: 0 auto;
+  padding: 0 1rem 3rem;
+  background: var(--bg-main);
+  color: var(--fg-main);
+  font: 1.0625rem/1.55 system-ui, sans-serif;
+  overflow-wrap: break-word;
+}
+
+h1, h2, h3 { line-height: 1.25; text-wrap: balance; }
+h1 { margin: 1.5rem 0 .5rem; font-size: 1.7rem; }
+h2 { margin: 2.25rem 0 .5rem; font-size: 1.25rem; color: var(--yellow-faint); }
+h3 { margin: 1.75rem 0 .5rem; font-size: 1.0625rem; color: var(--fg-alt); }
+p, ul, ol, dl, pre, table, figure, blockquote { margin: 0 0 1rem; }
+ul, ol { padding-left: 1.5rem; }
+li { margin: .25rem 0; }
+li > ul, li > ol { margin: 0; }
+small, figcaption, footer, .meta, .notice { font-size: .9375rem; color: var(--fg-alt); }
+
+.meta time, small time { white-space: nowrap; }
+
+a { color: var(--blue-warmer); text-underline-offset: .15em; }
+a:visited { color: var(--magenta); }
+a:hover { text-decoration-thickness: .15em; }
+a[href^="http"]::after { content: "\2009\2197\FE0E"; }
+:focus-visible { outline: .15rem solid var(--blue-warmer); outline-offset: .15rem; }
+mark { background: var(--bg-yellow-subtle); color: var(--fg-main); }
+
+code, pre, kbd { font-family: ui-monospace, monospace; font-size: .9375em; }
+code { color: var(--cyan-cooler); }
+pre { padding: .75rem 1rem; background: var(--bg-dim); font-size: .875rem; overflow-x: auto; }
+pre code { color: inherit; font-size: inherit; }
+blockquote { padding-left: 1rem; border-left: .2rem solid var(--border); }
+img, video { display: block; max-width: 100%; height: auto; }
+figcaption { margin-top: .5rem; }
+table { display: block; overflow-x: auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: .4rem 1.25rem .4rem 0; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+td:last-child { min-width: 9rem; }
+hr { border: 0; border-top: 1px solid var(--border); }
+
+/* The steps of a task. */
+li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.5rem; padding-left: 1.75rem; }
+input[type=checkbox] {
+  appearance: none;
+  width: 1.1rem; height: 1.1rem; margin: 0 .35rem 0 -1.75rem;
+  border: 1px solid var(--fg-alt);
+  font: bold 1rem/1 system-ui, sans-serif; color: var(--fg-main); text-align: center; vertical-align: -.15rem;
+}
+input[type=checkbox]:checked::before { content: "\2713\FE0E"; }
+
+/* The top line, the same on every page. */
+header { display: flex; align-items: center; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid var(--border); }
+header a { padding: .6rem 0; white-space: nowrap; }
+form { display: flex; gap: .5rem; flex: 1; min-width: 0; max-width: 22rem; margin-left: auto; }
+input[type=search], button {
+  min-width: 0; min-height: 2.75rem; padding: 0 .75rem;
+  border: 1px solid var(--fg-alt); border-radius: 0;
+  background: var(--bg-main); color: var(--fg-main); font: inherit; font-size: 1rem;
+}
+input[type=search] { flex: 1; appearance: none; }
+.notice { margin: 0; padding: .5rem; background: var(--bg-dim); color: var(--fg-main); }
+
+/* Rows of records: a date or nothing, the title, the kind in a word. */
+.list { padding: 0; list-style: none; }
+.list li { margin: 0; padding: .3rem 0; }
+.list a, .links a, .toc a, dt a, summary { padding: .65rem 0; }
+.list li > time { display: inline-block; width: 4.25rem; }
+.list li:has(> time) { padding-left: 4.25rem; text-indent: -4.25rem; }
+.list li > time { text-indent: 0; color: var(--fg-alt); font-variant-numeric: tabular-nums; }
+.late { color: var(--red-cooler); font-weight: bold; }
+
+/* Names on the left, values on the right: areas, fields, links by kind. */
+dl { display: grid; grid-template-columns: 7rem 1fr; gap: .15rem 1rem; }
+dt { padding: .3rem 0; color: var(--fg-alt); }
+dd { margin: 0; padding: .3rem 0; min-width: 0; }
+dd > .list { margin: -.3rem 0; }
+.by-kind dt { font-weight: bold; }
+
+/* Links in one line: kinds, letters, pages, tags. */
+.links { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin: 0 0 .5rem; }
+.letters { gap: 0; }
+.letters a { min-width: 2.5rem; }
+.links [aria-current] { color: inherit; font-weight: bold; text-decoration: none; }
+
+/* An interactive page: #page:target fills the window, a link to #top ends it. */
+iframe { width: 100%; height: 70vh; border: 1px solid var(--border); background: #ffffff; }
+#page .links { margin: 0; }
+#page [href="#top"] { display: none; }
+#page:target { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg-main); }
+#page:target .links { padding: .5rem 1rem; }
+#page:target iframe { flex: 1; border-width: 1px 0 0; }
+#page:target [href="#page"] { display: none; }
+#page:target [href="#top"] { display: inline; }
+
+footer { margin-top: 3rem; padding-top: .75rem; border-top: 1px solid var(--border); }
+
+@media (max-width: 30rem) {
+  h1 { font-size: 1.45rem; }
+  dl { grid-template-columns: 5.5rem 1fr; }
+  .by-kind { grid-template-columns: 1fr; gap: 0; }
+  .by-kind dd { padding-left: 1rem; }
+  .by-kind dt { padding-top: .75rem; }
+}
+@media (pointer: coarse) {
+  .list li, .toc li { padding: .55rem 0; }
+  dd > .list { margin: -.3rem 0 0; }
+}
+@media print {
+  header, .toc, #page .links { display: none; }
+  body { max-width: none; font-size: 11pt; }
+  pre { white-space: pre-wrap; }
+  table { display: table; }
+  h2, h3, dt { break-after: avoid; }
+  pre, figure, tr { break-inside: avoid; }
+}

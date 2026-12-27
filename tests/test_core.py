@@ -474,6 +474,33 @@ def test_titles_finds_by_name(api):
     assert found("", limit=1) == [("memory", "A cone is not a zyx", None)]
 
 
+def test_titles_lists_every_node_page_by_page(api):
+    def page(after, token="owner", more=""):
+        return [r["id"] for r in api.ok("GET", f"/v1/titles?tag=wvu&limit=2&after={after}{more}", token=token)["results"]]
+
+    def every(change=lambda: None, **how):
+        seen, after = [], ""
+        while rows := page(after, **how):
+            seen, after = seen + rows, rows[-1]
+            change()
+        return seen
+
+    made = sorted(api.ok("POST", "/v1/nodes", body={"kind": kind, "title": f"Wvu {n}", "tags": tags})["id"]
+                  for n, (kind, tags) in enumerate([("note", ["wvu"])] * 4 + [("reference", ["wvu"]), ("note", ["wvu", "prv"])]))
+    hidden, = (r["id"] for r in api.ok("GET", "/v1/titles?tag=prv&q=wvu")["results"])
+    assert every() == made
+    # A node changed between two pages keeps its place.
+    assert every(lambda: api.ok("PATCH", f"/v1/nodes/{made[-2]}", body={"props": {"touched": True}})) == made
+    assert len(every(more="&kind=note")) == 5
+    # Without clearance the hidden node is in no page, and its id is a place like any other.
+    seen = [node for node in made if node != hidden]
+    assert every(token="laptop") == seen
+    assert page(hidden, token="laptop") == [node for node in seen if node > hidden][:2]
+    assert page("ffffffff-ffff-ffff-ffff-ffffffffffff") == []
+    for bad in ("after=nope", "after=&q=wvu", f"after={made[0]}&q=wvu"):
+        assert api("GET", f"/v1/titles?{bad}").status == 400
+
+
 def test_titles_says_where_a_projected_note_is(api):
     api.ok("POST", "/v1/projection", token="projector", body={
         "path": "t/qwv.org", "tags": ["own"], "notes": [{"id": "t-qwv", "title": "Qwv file note"}]})

@@ -13,6 +13,7 @@ endpoint on the service. To set it up, go to [Install](#install).
   guarantees.
 - [`docs/design/items-journal-media.md`](docs/design/items-journal-media.md):
   item parts, journal days and the plan for private media storage.
+- [`docs/wiki.md`](docs/wiki.md): the records in a browser, to read.
 - `brain guide` ([`src/guide.md`](src/guide.md)): the manual of the command
   line, written for agents and good for people.
 

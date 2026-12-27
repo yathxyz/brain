@@ -3159,21 +3159,29 @@ def titles(cur, caller, query, body):
     """Nodes by name, for a finder that narrows as its user types: every word
     of q is in the title, or every word is in one alias, in any order and
     whatever the case. A name that starts with q comes first, then shorter
-    names; without q, the nodes changed last."""
+    names; without q, the nodes changed last. With `after`, every node in id
+    order from there on, which no change made meanwhile disturbs."""
     words = unicodedata.normalize("NFC", query.get("q", [""])[0]).split()[:TITLE_WORDS]
     quote = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
     clauses, params = ["n.title IS NOT NULL"], []
     filters(query, clauses, params)
-    if "title" in query:
+    if query.get("title", [""])[0]:
         # This title exactly, case and all.
         clauses.append("normalize(n.title) = normalize(%s)")
         params.append(query["title"][0])
     if not query.get("kind", [None])[0]:
         # As in search.
         clauses.append(UNLOGGED)
-    order, first = "", []
-    if words:
-        order, first = "m.name NOT ILIKE %s, length(m.name),", [" ".join(words).translate(quote) + "%"]
+    order, first = "n.updated_at DESC, n.id", []
+    if "after" in query:
+        if words:
+            raise Fail(400, "after lists by id and q by how well a name fits: give one of them")
+        if query["after"][0]:
+            clauses.append("n.id > %s")
+            params.append(node_id(query["after"][0], "after"))
+        order = "n.id"
+    elif words:
+        order, first = f"m.name NOT ILIKE %s, length(m.name), {order}", [" ".join(words).translate(quote) + "%"]
     cur.execute(
         "SELECT n.id, n.kind, n.title, m.alias, n.tags, n.updated_at,"
         f" {TASK_NUMBER},"
@@ -3188,7 +3196,7 @@ def titles(cur, caller, query, body):
         "   ) c WHERE c.name ILIKE ALL (%s::text[])"
         "   ORDER BY c.alias IS NOT NULL, c.name LIMIT 1) m"
         f" WHERE {' AND '.join(clauses)}"
-        f" ORDER BY {order} n.updated_at DESC, n.id LIMIT %s",
+        f" ORDER BY {order} LIMIT %s",
         (["%" + word.translate(quote) + "%" for word in words], *params, *first, limit_param(query)),
     )
     return {"results": cur.fetchall()}
@@ -6125,7 +6133,7 @@ class Handler(BaseHTTPRequestHandler):
             caller = self.caller(handler, method in ("GET", "HEAD"))
             label = caller.label
             body = self.body(raw) if method in ("POST", "PATCH") else {}
-            query = parse_qs(url.query, keep_blank_values=handler in (read_item, due) or url.path == "/v1/journal")
+            query = parse_qs(url.query, keep_blank_values=handler in (read_item, due, titles) or url.path == "/v1/journal")
             if "scope" in body or "scope" in query:
                 raise Fail(400, NO_SCOPE)
             if handler in (add_node, edit_node):
