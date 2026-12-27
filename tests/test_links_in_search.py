@@ -1,0 +1,58 @@
+"""`link:` in a query, and `links` with a search's results (docs/API.md §4)."""
+
+import brain_query
+import pytest
+
+
+@pytest.fixture(scope="module")
+def pool(service):
+    from conftest import client
+    api = client(service)
+    ids = {}
+    for name, tags in (("loop one", ["t-loop"]), ("loop two", ["t-loop"]), ("trial", ["t-trial", "again-yes"]), ("lesson", ["t-lesson"])):
+        ids[name] = api.ok("POST", "/v1/nodes", body={"kind": "note", "title": f"linksearch {name}", "tags": tags})["id"]
+    for src, rel, dst in (("trial", "trial_of", "loop one"), ("lesson", "contradicted_by", "trial")):
+        api.ok("POST", "/v1/edges", body={"src": ids[src], "type": rel, "dst": ids[dst]})
+    api.ids = ids
+    return api
+
+
+def titles(api, q, **more):
+    query = "&".join(f"{k}={v}" for k, v in {"q": q.replace(" ", "%20"), "limit": 50, **more}.items())
+    return api.ok("GET", f"/v1/search?{query}")["results"]
+
+
+def test_a_link_reads_from_both_ends(pool):
+    assert [r["title"] for r in titles(pool, "tag:t-loop link:tried_in")] == ["linksearch loop one"]
+    assert [r["title"] for r in titles(pool, "tag:t-loop -link:tried_in")] == ["linksearch loop two"]
+    assert [r["title"] for r in titles(pool, "link:speaks_against tag:t-trial")] == ["linksearch trial"]
+    assert not titles(pool, "tag:t-loop link:trial_of")
+
+
+def test_a_kind_of_link_that_is_none_is_refused_everywhere(pool):
+    assert pool("GET", "/v1/search?q=tag:t-loop%20-link:tryed_in").status == 400
+    assert pool("GET", "/v1/search?q=tag:t-loop&links=tryed_in").status == 400
+    assert pool("GET", "/v1/tasks?q=-link:tryed_in").status == 400
+    assert pool("POST", "/v1/tag", body={"query": "-link:tryed_in", "add": ["x"], "dry_run": True}).status == 400
+
+
+def test_results_say_where_the_asked_links_lead(pool):
+    one, two = sorted(titles(pool, "tag:t-loop", links="tried_in"), key=lambda r: r["title"])
+    assert [(l["rel"], l["title"], l["tags"]) for l in one["links"]] == [("tried in", "linksearch trial", ["again-yes", "t-trial"])]
+    assert two["links"] == [] and "links" not in titles(pool, "tag:t-loop")[0]
+
+
+def test_a_hidden_end_is_no_link(pool):
+    hidden = pool.ok("POST", "/v1/nodes", body={"kind": "note", "title": "linksearch hidden", "tags": ["own"]})["id"]
+    pool.ok("POST", "/v1/edges", body={"src": hidden, "type": "trial_of", "dst": pool.ids["loop two"]})
+    assert len(titles(pool, "tag:t-loop link:tried_in")) == 2
+    found = pool("GET", "/v1/search?q=tag:t-loop&links=tried_in&limit=50", token="agents").json()["results"]
+    assert {r["title"]: len(r["links"]) for r in found} == {"linksearch loop one": 1, "linksearch loop two": 0}
+    assert len(pool("GET", "/v1/search?q=tag:t-loop%20link:tried_in", token="agents").json()["results"]) == 1
+
+
+def test_a_link_word_ranks_nothing_and_is_exact_by_meaning_too():
+    clause, params, words, kinds = brain_query.parse("stop link:tried_in")
+    assert params[-1] == "tried_in" and words == "stop" and not kinds
+    assert brain_query.parse_meaning("stop link:tried_in")[2] == "stop"
+    assert brain_query.links("a or not link:Tried-In") == {"tried_in"}

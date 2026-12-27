@@ -2960,6 +2960,16 @@ def filters(query, clauses, params):
         clauses.append("n.deleted_at IS NULL")
 
 
+def check_relations(cur, names):
+    """Refuse a kind of link that does not exist: `-link:tryed_in` would else find every record."""
+    if not names:
+        return
+    cur.execute("SELECT replace(name, ' ', '_') AS name FROM (SELECT name FROM edge_type UNION SELECT inverse FROM edge_type"
+                " WHERE NOT undirected AND inverse IS NOT NULL) known")
+    if unknown := sorted(set(names) - {row["name"] for row in cur.fetchall()}):
+        raise Fail(400, f"no link reads {', '.join(unknown)}; GET /v1/kinds (brain kinds) lists how they read")
+
+
 def matching(query, text, parse=brain_query.parse):
     """(clauses, params, words) for the records a query in brain's search
     language finds (brain_query), under the request's other filters."""
@@ -3056,6 +3066,8 @@ def search(cur, caller, query, body, *, mcp=False):
         raise Fail(400, "by must be both, words or meaning")
     text = brain_query.prose(text)
     clauses, params, words = matching(query, text)
+    shown = [brain_query.relation(name) for name in query.get("links", [""])[0].split(",") if name.strip()]
+    check_relations(cur, brain_query.links(text) | {*shown})
     near_clauses, near_params, asked = matching(query, text, brain_query.parse_meaning)
     rows, held, nearest, state = [], "words", {}, "none" if MEANING else "off"
     if by != "words":
@@ -3087,6 +3099,15 @@ def search(cur, caller, query, body, *, mcp=False):
             score[nid] += 1 / (FUSION + rank)
     results = [{**row, "similarity": round(nearest[nid][0], 3) if nid in nearest else None}
                for nid, row in sorted(found.items(), key=lambda item: -score[item[0]])]
+    if shown:
+        cur.execute("SELECT nb.from_id, nb.rel, n.id, n.kind, n.title, n.tags FROM neighbor nb JOIN node n ON n.id = nb.to_id"
+                    " WHERE nb.from_id = ANY (%s::uuid[]) AND replace(nb.rel, ' ', '_') = ANY (%s)"
+                    " ORDER BY nb.rel, n.title NULLS LAST, n.id", ([row["id"] for row in results], shown))
+        ends = defaultdict(list)
+        for link in cur.fetchall():
+            ends[link.pop("from_id")].append(link)
+        for row in results:
+            row["links"] = ends[row["id"]]
     return {"results": results, "meaning": state}
 
 
@@ -3129,6 +3150,7 @@ def retag(cur, caller, query, body):
     if opening and caller.trust != "owner":
         raise Fail(403, f"{', '.join(opening)} hides a record: it is dropped with owner trust, not {caller.trust}")
     clauses, params, _ = matching({}, text_field(body, "query", 4000, True))
+    check_relations(cur, brain_query.links(body["query"]))
     cur.execute(
         "SELECT n.id, n.tags @> %s::text[] AND NOT n.tags && %s::text[] AS reads_so,"
         " (n.trust > %s::trust AND n.kind <> 'task') OR (n.kind = 'note' AND n.props ? 'sources')"
@@ -3978,6 +4000,7 @@ def list_tasks(cur, caller, query, body, *, columns=NODE_COLUMNS):
             clause, params, _, _ = brain_query.parse(text)
         except brain_query.Invalid as error:
             raise Fail(400, f"query: {error}") from None
+        check_relations(cur, brain_query.links(text))
         clauses.append(clause)
     filters({k: v for k, v in query.items() if k != "kind"}, clauses, params)
     task_filters(query, clauses, params)
@@ -4711,7 +4734,8 @@ MCP_TASK_COLUMNS = (NODE_METADATA + f", {MCP_TAGS}, jsonb_build_object("
                     " CASE WHEN length(n.props->>'waiting_on') > 1024 THEN '[use brain_read_field field=props]'"
                     " ELSE n.props->>'waiting_on' END) AS props")
 WRITABLE_KINDS = ["memory", "note", "task", "reference", "flashcard", "file"]
-LINK_TYPES = ["about", "cites", "links_to", "contains", "attached", "supersedes", "similar_to", "waits_for"]
+LINK_TYPES = ["about", "cites", "links_to", "contains", "attached", "supersedes", "similar_to", "waits_for",
+              "needs", "goes_with", "fights_with", "uses", "trial_of", "after", "supported_by", "contradicted_by"]
 # The tags that hide a record, each with who sees one (make_server sets it).
 HIDING = {}
 QUERY_HELP = ("Words to find; \"quoted phrases\" and -exclusions work. tag:x finds what carries the tag x and "
@@ -4922,7 +4946,8 @@ def mcp_tools(caller):
             "description": "Connect two records: SRC TYPE DST. about: SRC is about DST. "
             "cites, links_to, contains (DST is part of SRC), supersedes (SRC replaces DST, which "
             "stays for history), similar_to, waits_for (task SRC may not start before task DST is done; "
-            "only the owner can end that). For media: FILE attached PARENT (a note or reference).",
+            "only the owner can end that). Between pages of a collection: needs, goes_with, fights_with, uses, "
+            "trial_of, after, supported_by, contradicted_by (DST is evidence against SRC). For media: FILE attached PARENT (a note or reference).",
             "inputSchema": {"type": "object", "required": ["src", "type", "dst"], "properties": {
                 "src": ref, "type": {"type": "string", "enum": LINK_TYPES}, "dst": ref, "key": edge_key,
             }},

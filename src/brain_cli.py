@@ -1179,12 +1179,13 @@ def command():
     commands.add_parser("kinds", help="node kinds, edge types and the tags that hide a record")
 
     p = commands.add_parser("search", help="search by words, tags, kind, task ID and UTC occurrence date")
-    p.add_argument("query", nargs="+", help="words, tag:x, kind:x, task:YYYYMMDD-HHMMSS, date:YYYY-MM-DD or "
+    p.add_argument("query", nargs="+", help="words, tag:x, kind:x, link:x, task:YYYYMMDD-HHMMSS, date:YYYY-MM-DD or "
                    "date:YYYY-MM-DD..YYYY-MM-DD (UTC occurrence days, inclusive); combine with and, or, not, ( ); "
                    "* finds everything")
     p.add_argument("--kind")
     p.add_argument("-n", "--limit", type=int, default=10)
     p.add_argument("--deleted", action="store_true", help="include deleted nodes")
+    p.add_argument("--links", metavar="X[,Y]", help="under each hit, where its links that read so lead (brain kinds)")
     p.add_argument("--by", choices=("both", "words", "meaning"),
                    help="by the words, by what they mean, or both (default); tags, kinds, dates, IDs, "
                    "\"phrases\" and -exclusions are exact in each")
@@ -1589,7 +1590,7 @@ def command():
     elif args.command in ("search", "recent"):
         query = {"limit": args.limit, "kind": args.kind}
         if args.command == "search":
-            query.update(q=" ".join(args.query), deleted="1" if args.deleted else None, by=args.by)
+            query.update(q=" ".join(args.query), deleted="1" if args.deleted else None, by=args.by, links=args.links)
         else:
             query.update(session=args.session, tag=args.tag)
         out = client.call("GET", f"/v1/{args.command}", query)

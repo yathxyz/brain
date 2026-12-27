@@ -54,7 +54,10 @@ def result(node):
     found = {"meaning": "  [by meaning]", "some words": "  [some of the words]"}.get(node.get("by"), "")
     line = (f"{record_ref(node)}  {node['kind']:<9} "
             f"{mark(node)}{one_line(node.get('title') or '(untitled)')}{tag_list(node)}{found}" + warning(node))
-    return line + "\n    " + " ".join(node["snippet"].split()) if node.get("snippet") else line
+    if node.get("snippet"):
+        line += "\n    " + " ".join(node["snippet"].split())
+    return line + "".join(f"\n    {link['rel']}: {record_ref(link)}  {one_line(link['title'] or '(untitled)')}{tag_list(link)}"
+                          for link in node.get("links", ()))
 
 
 def search_lines(out):

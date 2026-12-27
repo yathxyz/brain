@@ -280,6 +280,8 @@ find what to link and what is there twice:
     brain search growth cone              both words, stemmed and ranked
     brain search '"growth cone" -dish'    a phrase, and not a word
     brain search tag:home kind:task       tagged home, and a task
+    brain search tag:loop -link:tried_in      tagged loop, and nothing is linked as a trial of it
+    brain search tag:loop --links tried_in    under each, its trials with their tags
     brain search date:2026-12-10..2026-12-12  an occurrence on any of those UTC days
     brain search tag:a or tag:b           either; `and` binds tighter
     brain search not tag:done '(' x or y ')'
@@ -321,7 +323,7 @@ with a task-only token only visible tasks count.
 contacting a server or reading a token.
 
     brain wake [--lines N] [--max-bytes B] [--project P]
-    brain search <query> [--kind K] [-n N] [--by words|meaning|both]
+    brain search <query> [--kind K] [-n N] [--by words|meaning|both] [--links X,Y]
     brain like <id> [--kind K] [--tag T] [-n N]
     brain tag +TAG... -TAG... [--dry-run] -- <query>
     brain show <id|scheme:value> [--history]
